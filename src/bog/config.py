@@ -19,6 +19,10 @@ of the wrong shape, is refused with the file and the key named.
     "old-name" = "owner/new-name"     # each [<owner>/]<name>, in any letter case;
                                       # chains are followed, a cycle is refused
 
+    [engram.projects]                 # each engram project's scope in an import
+    "widget" = "repo:owner/widget"    # a repo scope, through the aliases above,
+    "portal" = "umbrella:acme"        # or any other scope
+
     [recall]
     mode = "worker"                   # worker or sync
     queries = true                    # the queries call
@@ -39,6 +43,8 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Literal, cast
+
+from bog.store.files import SCOPE_RE, SCOPE_SHAPES
 
 CONFIG_FILE = "config.toml"
 RecallMode = Literal["worker", "sync"]
@@ -85,6 +91,8 @@ class Config:
     aliases: Mapping[str, str] = field(default_factory=dict[str, str])
     remote: str = "origin"
     recall: Recall = Recall()
+    # engram project names, as written, and the scope each one's memories take.
+    engram_projects: Mapping[str, str] = field(default_factory=dict[str, str])
 
 
 class ConfigError(ValueError):
@@ -118,7 +126,7 @@ def load(path: Path) -> Config:
 
 
 def _config(data: dict[str, object]) -> Config:
-    _known(data, ("never_store", "models", "umbrellas", "aliases", "remote", "recall"), "")
+    _known(data, ("never_store", "models", "umbrellas", "aliases", "remote", "recall", "engram"), "")
     return Config(
         models=_models(data.get("models", {})),
         never_store=_patterns(data.get("never_store", [])),
@@ -126,6 +134,7 @@ def _config(data: dict[str, object]) -> Config:
         aliases=_aliases(data.get("aliases", {})),
         remote=_string(data.get("remote", "origin"), "remote"),
         recall=_recall(data.get("recall", {})),
+        engram_projects=_engram_projects(data.get("engram", {})),
     )
 
 
@@ -276,3 +285,16 @@ def _recall(value: object) -> Recall:
         budget_tokens=_positive_int(table.get("budget_tokens", default.budget_tokens), "recall.budget_tokens"),
         floor=None if floor is None else float(floor),
     )
+
+
+def _engram_projects(value: object) -> dict[str, str]:
+    table = _table(value, "engram")
+    _known(table, ("projects",), "engram.")
+    projects: dict[str, str] = {}
+    for name, scope in _table(table.get("projects", {}), "engram.projects").items():
+        key = f"engram.projects.{name}"
+        scope = _string(scope, key)
+        if not SCOPE_RE.fullmatch(scope):
+            raise ConfigError(f"{key} must be a scope: {SCOPE_SHAPES}")
+        projects[name] = scope
+    return projects
