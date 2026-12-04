@@ -13,7 +13,7 @@ import pytest
 from bog.mask import REDACTED, WITHHELD
 from bog.store import store as store_module
 from bog.store.files import Memory
-from bog.store.store import Draft, Store, StoreError, StoreWarning
+from bog.store.store import Draft, OutOfOrder, Store, StoreError, StoreWarning
 
 
 @pytest.fixture
@@ -553,3 +553,34 @@ def test_invalidate_refuses_a_time_outside_the_memory_s_life(
 def test_invalidate_an_unknown_memory_is_refused(store: Store, now: datetime) -> None:
     with pytest.raises(StoreError, match="no memory bog:7"):
         store.invalidate(7, now, now)
+
+
+def test_an_in_order_write_behind_the_head_is_refused_and_writes_nothing(
+    store: Store, root: Path, now: datetime
+) -> None:
+    holder = store.save(learning("alpha", key="topic/x"), now)
+    with pytest.raises(OutOfOrder, match=f"bog:{holder.id}") as refused:
+        store.save(learning("alpha", key="topic/x", created=now - timedelta(days=1)), now, in_order=True)
+    assert refused.value.head == holder
+    a = store.save(learning("beta"), now)
+    with pytest.raises(OutOfOrder):
+        store.supersede(a.id, learning("beta", created=now - timedelta(seconds=1)), now, in_order=True)
+    assert len(list((root / "memories").rglob("*.md"))) == 2
+    tie = store.save(learning("alpha", key="topic/x", created=now), now, in_order=True)
+    assert tie.supersedes == (holder.id,)
+
+
+def test_reserve_keeps_ids_below_a_floor_unused(store: Store, now: datetime) -> None:
+    store.save(learning(), now)
+    store.reserve(1000)
+    assert store.save(learning(), now).id == 1000
+    store.reserve(10)
+    assert store.save(learning(), now).id == 1001, "the counter never falls"
+
+
+def test_history_lists_every_memory_current_or_not(store: Store, now: datetime) -> None:
+    a = store.save(learning("alpha"), now)
+    b = store.supersede(a.id, learning("alpha"), now + timedelta(hours=1))
+    c = store.save(learning("gamma"), now)
+    store.invalidate(c.id, now, now)
+    assert sorted(m.id for m in store.history()) == [a.id, b.id, c.id]
