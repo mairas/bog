@@ -14,11 +14,14 @@ bog reads `~/.bog/config.toml`. Every key is optional; [`src/bog/config.py`](src
 
 ```toml
 # Text matching these regular expressions is never stored: it becomes [withheld].
-# Scopes are exempt: they hold only plain names, such as repo:[<owner>/]<name>.
+# Scopes hold only plain names, such as repo:[<owner>/]<name>, and are exempt,
+# except a path under home, dir:~/<path>: one that matches is refused.
 # Single quotes keep a pattern's backslashes as written.
 never_store = ['(?i)acme corp']
 
-# A repo is named by its remote as owner/name; with several remotes, this one.
+# A repo is named by its main worktree's path under home as dir:~/<path>, and
+# by its remote as repo:owner/name when it has one; with several remotes, this
+# one. A directory outside git is named by its own path.
 remote = "origin"
 
 [models]
@@ -32,10 +35,14 @@ extract = "sonnet"
 paths = ["~/work/acme"]
 owners = ["acme-corp"]
 
-# A renamed repo, or one that gained a remote: its old memories still match.
-# A repo renamed twice chains its aliases; a cycle is refused.
+# A renamed repo, a moved folder, or one that gained a remote: its old memories
+# still rank as the session's own. Aliases affect ranking only: a session keeps
+# the scopes it finds, so a key's next save supersedes what it would without
+# them. Both sides are full scopes, repo: or dir:. A repo renamed twice chains
+# its aliases; a cycle is refused.
 [aliases]
-"old-name" = "acme-corp/new-name"
+"repo:acme-corp/old-name" = "repo:acme-corp/new-name"
+"dir:~/work/widget" = "repo:acme-corp/widget"
 ```
 
 ## Development
