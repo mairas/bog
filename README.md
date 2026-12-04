@@ -1,2 +1,43 @@
 # bog
-Local memory service for Claude Code: markdown memories, recall at prompt and tool boundaries, background extraction.
+
+A local memory service for Claude Code. Memories are markdown files with a derived SQLite index, recalled into sessions at startup, at the prompt and at tool boundaries, and extracted in the background from session transcripts. Everything stays on the one machine: no service runs besides the background `claude` calls, and there is no embedding model.
+
+The design is in [mairas/bog#1](https://github.com/mairas/bog/issues/1).
+
+## Status
+
+Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. The store, recall and the Claude Code plugin do not exist yet, so there is nothing to install.
+
+## Configuration
+
+bog reads `~/.bog/config.toml`. Every key is optional; [`src/bog/config.py`](src/bog/config.py) documents the schema and its defaults.
+
+```toml
+# Text matching these regular expressions is never stored: it becomes [withheld].
+# Single quotes keep a pattern's backslashes as written.
+never_store = ['(?i)acme corp']
+
+[models]
+summary = "haiku"
+recall = "haiku"
+extract = "sonnet"
+
+[umbrellas.acme]
+paths = ["~/work/acme"]
+owners = ["acme-corp"]
+```
+
+## Development
+
+```sh
+./run sync        # create the venv with the dev extra
+./run test
+./run typecheck
+./run lint
+```
+
+`./run help` lists every command. [AGENTS.md](AGENTS.md) has the conventions.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).
