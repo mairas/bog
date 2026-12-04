@@ -213,6 +213,25 @@ class Store:
             )
             return self._write(self._checked(draft, now), old_id, now)
 
+    def invalidate(self, memory_id: int, at: datetime, now: datetime) -> Memory | None:
+        """End a current memory's valid time with no successor, as a deletion
+        does; None, with nothing changed, for a memory that is not current."""
+        if at.tzinfo is None:
+            raise StoreError(f"the invalidation time has no timezone: {at}")
+        if at > now:
+            raise StoreError(f"the invalidation time is later than now: {format_time(at)}")
+        with self._lock():
+            self.index.reconcile()
+            memory = self.index.get(memory_id)
+            if memory is None:
+                raise StoreError(f"no memory bog:{memory_id}")
+            if self._head(memory_id).id != memory_id or memory.invalidated_at is not None:
+                return None
+            if at < memory.created:
+                raise StoreError(f"the invalidation time is earlier than its created: {format_time(at)}")
+            self._mark_superseded(memory_id, None, at)
+            return self.index.get(memory_id)
+
     def reindex(self) -> int:
         """Rebuild the index from the files; the number of memories indexed."""
         with self._lock():
@@ -338,9 +357,10 @@ class Store:
             seen.add(successor.id)
             memory = successor
 
-    def _mark_superseded(self, memory_id: int, by: int, at: datetime) -> None:
+    def _mark_superseded(self, memory_id: int, by: int | None, at: datetime) -> None:
         """Set the supersession fields on the file as it is now, so a hand
-        edit made since the index last read it is kept."""
+        edit made since the index last read it is kept. With no successor,
+        only the invalidation time."""
         path = self.index.path(memory_id)
         if path is None:
             raise StoreError(f"no memory bog:{memory_id}")
@@ -353,7 +373,8 @@ class Store:
             if memory.id != memory_id:
                 raise StoreError(f"{path} now holds bog:{memory.id}")
             invalidated = at if memory.invalidated_at is None else memory.invalidated_at
-            tmp = write_temp(path, render(replace(memory, superseded_by=by, invalidated_at=invalidated)))
+            superseded_by = memory.superseded_by if by is None else by
+            tmp = write_temp(path, render(replace(memory, superseded_by=superseded_by, invalidated_at=invalidated)))
             if path.read_bytes() == raw:
                 os.replace(tmp, path)
                 self.index.update(path)
