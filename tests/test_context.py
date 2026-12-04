@@ -3,13 +3,17 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+from collections.abc import Iterator
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from bog import context
-from bog.config import Config, Umbrella
-from bog.context import detect, remote_identity
+from bog.config import Config, Umbrella, load
+from bog.context import Context, detect, remote_identity, search
+from bog.store.index import Hit
+from bog.store.store import Draft, Store
 
 
 @pytest.fixture(autouse=True)
@@ -318,3 +322,113 @@ def test_an_unreadable_build_file_still_names_its_language(work: Path) -> None:
 )
 def test_a_remote_url_becomes_owner_and_name(url: str, identity: str | None) -> None:
     assert remote_identity(url) == identity
+
+
+@pytest.fixture
+def store(work: Path) -> Iterator[Store]:
+    with Store(work / "store") as s:
+        yield s
+
+
+def save(store: Store, now: datetime, title: str, *scope: str, body: str = "") -> int:
+    return store.save(Draft("learning", title, "A summary", body, scope), now).id
+
+
+SESSION = Context(
+    ("repo:example-org/bog", "umbrella:client-a", "lang:python", "tool:uv"),
+    aliases={"recall-eval": "example-org/bog"},
+)
+
+
+def ids(hits: list[Hit]) -> list[int]:
+    return [h.memory.id for h in hits]
+
+
+def test_an_exact_repo_memory_ranks_above_an_equal_everywhere_memory(store: Store, now: datetime) -> None:
+    repo_id = save(store, now, "Retry the flaky upload", "repo:example-org/bog")
+    everywhere_id = save(store, now + timedelta(minutes=1), "Retry the flaky upload", "everywhere")
+    assert ids(store.search("flaky upload")) == [everywhere_id, repo_id]
+    assert ids(search(store, "flaky upload", SESSION)) == [repo_id, everywhere_id]
+
+
+def test_scope_tiers_order_equal_matches(store: Store, now: datetime) -> None:
+    scopes = [
+        ("repo:other-org/other",),
+        (),
+        ("everywhere",),
+        ("lang:python", "repo:other-org/other"),
+        ("umbrella:client-a",),
+        ("repo:Example-Org/Bog",),
+    ]
+    saved = [save(store, now + timedelta(minutes=i), "Pin the toolchain", *s) for i, s in enumerate(scopes)]
+    unmatched, unscoped, everywhere, lang, umbrella, repo = saved
+    assert ids(search(store, "toolchain", SESSION)) == [repo, umbrella, lang, everywhere, unscoped, unmatched]
+
+
+def test_an_alias_makes_an_old_identity_an_exact_repo_match(store: Store, now: datetime) -> None:
+    old = save(store, now, "Freeze the eval prompts", "repo:recall-eval")
+    everywhere = save(store, now + timedelta(minutes=1), "Freeze the eval prompts", "everywhere")
+    assert ids(search(store, "eval prompts", SESSION)) == [old, everywhere]
+
+
+def test_an_alias_matches_a_memory_scope_in_any_letter_case(store: Store, now: datetime) -> None:
+    old = save(store, now, "Freeze the eval prompts", "repo:Recall-Eval")
+    everywhere = save(store, now + timedelta(minutes=1), "Freeze the eval prompts", "everywhere")
+    assert ids(search(store, "eval prompts", SESSION)) == [old, everywhere]
+
+
+def test_a_twice_renamed_repos_oldest_identity_ranks_as_exact_repo(work: Path, store: Store, now: datetime) -> None:
+    path = work / "config.toml"
+    path.write_text(
+        '[aliases]\nfirst-name = "example-org/second-name"\n"example-org/second-name" = "example-org/bog"\n'
+    )
+    session = Context(("repo:example-org/bog",), load(path).aliases)
+    oldest = save(store, now, "Freeze the eval prompts", "repo:first-name")
+    everywhere = save(store, now + timedelta(minutes=1), "Freeze the eval prompts", "everywhere")
+    assert ids(search(store, "eval prompts", session)) == [oldest, everywhere]
+
+
+def test_a_strong_unmatched_memory_is_still_returned_first(store: Store, now: datetime) -> None:
+    weak = save(store, now, "Something else", "repo:example-org/bog", body="mentions the gasket once")
+    strong = save(store, now, "Gasket gasket torque", "repo:other-org/other")
+    assert ids(search(store, "gasket torque", SESSION)) == [strong, weak]
+
+
+def test_the_boost_reaches_past_the_unboosted_limit(store: Store, now: datetime) -> None:
+    repo = save(store, now, "Rotate logs", "repo:example-org/bog", body="rotate weekly")
+    everywhere = save(store, now, "Rotate logs rotate", "everywhere")
+    assert ids(store.search("rotate", limit=1)) == [everywhere]
+    assert ids(search(store, "rotate", SESSION, limit=1)) == [repo]
+
+
+def test_the_floor_drops_weak_hits_before_the_cut(store: Store, now: datetime) -> None:
+    weak = [
+        save(store, now + timedelta(minutes=i), f"Note {i}", "repo:example-org/bog", body="gasket") for i in range(3)
+    ]
+    strong = [
+        save(store, now + timedelta(minutes=10 + i), f"Gasket torque {i}", "repo:other-org/other", body="torque")
+        for i in range(2)
+    ]
+    rank = {h.memory.id: h.rank for h in store.search("gasket")}
+    floor = (rank[weak[0]] + rank[strong[0]]) / 2
+    assert ids(search(store, "gasket", SESSION, limit=2)) == weak[2:0:-1]
+    assert sorted(ids(search(store, "gasket", SESSION, limit=2, floor=floor))) == strong
+    assert all(h.rank <= floor for h in search(store, "gasket", SESSION, floor=floor))
+    assert search(store, "gasket", SESSION, floor=rank[strong[0]] * 2) == []
+
+
+def test_a_hit_at_the_floor_passes(store: Store, now: datetime) -> None:
+    only = save(store, now, "Prefer the wired link", "everywhere")
+    (hit,) = store.search("wired link")
+    assert ids(search(store, "wired link", SESSION, floor=hit.rank)) == [only]
+
+
+def test_the_hits_keep_their_bm25_rank(store: Store, now: datetime) -> None:
+    save(store, now, "Prefer the wired link", "repo:example-org/bog")
+    plain = store.search("wired link")
+    assert [h.rank for h in search(store, "wired link", SESSION)] == [h.rank for h in plain]
+
+
+def test_detect_carries_the_configured_aliases(work: Path) -> None:
+    config = Config(aliases={"recall-eval": "example-org/bog"})
+    assert dict(detect(work, config).aliases) == {"recall-eval": "example-org/bog"}

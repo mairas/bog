@@ -16,13 +16,16 @@ import os
 import re
 import subprocess
 import tomllib
-from collections.abc import Iterable, Iterator
-from dataclasses import dataclass
+from collections.abc import Iterable, Iterator, Mapping
+from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
 from bog.config import REPO_IDENTITY_RE, Config
+from bog.store.index import SEARCH_LIMIT, Hit
+from bog.store.store import Store
 from bog.transcripts import effective_cwd
 
 GIT_TIMEOUT_S = 5.0
@@ -42,11 +45,61 @@ KICAD_PROJECT_SUFFIX = ".kicad_pro"
 KICAD_SCOPES = ("tool:kicad",)
 # host:path, as git reads it: a colon with no slash before it.
 SCP_URL_RE = re.compile(r"(?:[^@/]+@)?[^/:]+:(.+)")
+# Multipliers on the bm25 score by a memory's best-matching scope; starting
+# values that the harness tunes. Bounded, so a strong text match outranks a
+# weak match in the session's own repo.
+REPO_BOOST = 2.0
+UMBRELLA_BOOST = 1.6
+LANG_TOOL_BOOST = 1.3
+EVERYWHERE_BOOST = 1.15
+NO_MATCH_BOOST = 1.0
+# Unboosted hits fetched per wanted hit, so that a boosted memory can rise
+# from below the cut.
+CANDIDATES_PER_HIT = 5
 
 
 @dataclass(frozen=True)
 class Context:
     scopes: tuple[str, ...]
+    # Casefolded old repo identities and the current ones, applied to
+    # memories' scopes.
+    aliases: Mapping[str, str] = field(default_factory=dict[str, str])
+
+    def boost(self, scope: Iterable[str]) -> float:
+        """The multiplier for a memory's scope: its best match with the session."""
+        own = {s.casefold() for s in self.scopes}
+        best = NO_MATCH_BOOST
+        for s in scope:
+            if s == "everywhere":
+                best = max(best, EVERYWHERE_BOOST)
+            elif s.startswith("repo:"):
+                identity = s.removeprefix("repo:")
+                if f"repo:{self.aliases.get(identity.casefold(), identity)}".casefold() in own:
+                    best = max(best, REPO_BOOST)
+            elif s.casefold() in own:
+                best = max(best, UMBRELLA_BOOST if s.startswith("umbrella:") else LANG_TOOL_BOOST)
+        return best
+
+
+def search(
+    store: Store,
+    query: str,
+    context: Context,
+    at: datetime | None = None,
+    limit: int = SEARCH_LIMIT,
+    floor: float | None = None,
+) -> list[Hit]:
+    """Store search reordered by scope match. No memory is dropped for its
+    scope; each hit keeps its bm25 rank. With a relevance floor, a hit passes
+    when its unboosted rank is at or below the floor (bm25 is negative, lower
+    is better); the rest are dropped before the cut to `limit`, so that weak
+    hits in the session's own repo cannot push strong ones out."""
+    hits = store.search(query, at, limit * CANDIDATES_PER_HIT)
+    if floor is not None:
+        hits = [h for h in hits if h.rank <= floor]
+    # bm25 is negative, lower is better: a boost above 1 moves a hit up.
+    ranked = sorted(hits, key=lambda h: h.rank * context.boost(h.memory.scope))
+    return ranked[:limit]
 
 
 def detect(cwd: str | os.PathLike[str], config: Config) -> Context:
@@ -68,7 +121,7 @@ def detect(cwd: str | os.PathLike[str], config: Config) -> Context:
     found = _build_scopes(_scan_dirs(directory, top))
     scopes.extend(sorted(s for s in found if s.startswith("lang:")))
     scopes.extend(sorted(s for s in found if s.startswith("tool:")))
-    return Context(tuple(scopes))
+    return Context(tuple(scopes), config.aliases)
 
 
 def remote_identity(url: str) -> str | None:
