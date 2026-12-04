@@ -54,6 +54,18 @@ def test_save_get_search_and_list(root: Path, capsys: pytest.CaptureFixture[str]
     assert code == 0 and out.splitlines()[0].startswith("bog:1  ")
 
 
+def test_a_dir_scope_with_spaces_round_trips(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    scope = "dir:~/My Projects/sääntö toimikunta"
+    bog(root, capsys, "save", "--kind", "note", "--title", "Meeting notes", "--scope", scope, "--key", "agenda")
+    code, out, _ = bog(root, capsys, "get", "1")
+    assert code == 0 and f"scope: ['{scope}']\n" in out
+    revised = bog(root, capsys, "supersede", "1", "--title", "Meeting notes, revised")
+    assert revised == (0, "bog:2 supersedes bog:1\n", "")
+    assert f"scope: ['{scope}']\n" in bog(root, capsys, "get", "2")[1]
+    code, out, _ = bog(root, capsys, "save", "--kind", "note", "--title", "Agenda", "--scope", scope, "--key", "agenda")
+    assert (code, out) == (0, "bog:3 supersedes bog:2\n")
+
+
 def test_a_body_from_stdin(root: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("sys.stdin", io.StringIO("From stdin.\n"))
     bog(root, capsys, "save", "--kind", "note", "--title", "t", "--body", "-")
@@ -134,6 +146,11 @@ def test_status_and_reindex(root: Path, capsys: pytest.CaptureFixture[str]) -> N
         (("restore", "7"), "no memory bog:7"),
         (("supersede", "7", "--title", "t"), "no memory bog:7"),
         (("save", "--kind", "rumour", "--title", "t"), "kind must be one of"),
+        (
+            ("save", "--kind", "note", "--title", "t", "--scope", "dir:~/w/../x"),
+            "is not dir:~/<path> with no trailing slash",
+        ),
+        (("save", "--kind", "note", "--title", "t", "--scope", "dir:/srv/x"), "dir:~/<path>"),
     ],
 )
 def test_errors_exit_1_with_a_message(

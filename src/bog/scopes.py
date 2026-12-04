@@ -2,9 +2,12 @@
 
 Scopes are matched in recall and name key spaces, so no URL or credential
 may enter one: a scope that does not fit a shape is refused, never masked.
-Names are Unicode letters and digits with `.`, `_` and `-`. Every scope is
-held in NFC, so a decomposed `ä` from a macOS filename and a composed one
-from a remote or the config are the same scope.
+Names are Unicode letters and digits with `.`, `_` and `-`. A `dir:` scope is
+a path under the home directory, written `dir:~/<path>`; its segments hold
+anything but `/` and control characters, and none is `.` or `..`, so that a
+scope names one directory however it was written. Every scope is held in
+NFC, so a decomposed `ä` from a macOS filename and a composed one from a
+remote or the config are the same scope.
 """
 
 from __future__ import annotations
@@ -15,8 +18,21 @@ import unicodedata
 NAME = r"[^\W_][\w.-]*"
 NAME_RE = re.compile(NAME)
 REPO_IDENTITY_RE = re.compile(rf"(?:{NAME}/)?{NAME}")
-SCOPE_RE = re.compile(rf"repo:{REPO_IDENTITY_RE.pattern}|(?:umbrella|lang|tool):{NAME}|everywhere")
-SHAPES = "repo:[<owner>/]<name>, umbrella:<name>, lang:<name>, tool:<name> or everywhere"
+REPO_PREFIX = "repo:"
+DIR_PREFIX = "dir:~/"
+DIR_SEGMENT = r"(?!\.\.?(?:/|\Z))[^/\x00-\x1f\x7f-\x9f]+"
+DIR_RE = re.compile(rf"dir:~(?:/{DIR_SEGMENT})+")
+SCOPE_RE = re.compile(rf"repo:{REPO_IDENTITY_RE.pattern}|{DIR_RE.pattern}|(?:umbrella|lang|tool):{NAME}|everywhere")
+SHAPES = "repo:[<owner>/]<name>, dir:~/<path>, umbrella:<name>, lang:<name>, tool:<name> or everywhere"
+DIR_SHAPE = "dir:~/<path> with no trailing slash, no empty, '.' or '..' segment and no control characters"
+# The scopes a key is unique within.
+KEY_SPACE_PREFIXES = (REPO_PREFIX, DIR_PREFIX)
+
+
+def shapes(scope: str) -> str:
+    """The shapes a refused scope is told it does not fit: a dir: scope's
+    own rules, which the list of every shape does not show."""
+    return DIR_SHAPE if scope.startswith("dir:") else SHAPES
 
 
 def normalize(text: str) -> str:
