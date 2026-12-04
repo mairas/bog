@@ -28,6 +28,10 @@ owners = ["my-handle"]
 old-name = "my-handle/new-name"
 "other-org/renamed" = "other-org/current"
 
+[engram.projects]
+widget = "repo:example-org/widget"
+"client-a-portal" = "umbrella:client-a"
+
 [recall]
 mode = "sync"
 queries = false
@@ -61,6 +65,7 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
         floor=None,
     )
     assert (config.never_store, config.umbrellas, dict(config.aliases)) == ((), (), {})
+    assert dict(config.engram_projects) == {}
     assert config.remote == "origin"
 
 
@@ -76,6 +81,7 @@ def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert dict(config.aliases) == {"old-name": "my-handle/new-name", "other-org/renamed": "other-org/current"}
     assert config.recall == Recall("sync", False, True, 3, 4, 7, 600, -1.5)
     assert config.remote == "upstream"
+    assert dict(config.engram_projects) == {"widget": "repo:example-org/widget", "client-a-portal": "umbrella:client-a"}
 
 
 def test_a_partial_file_keeps_the_other_defaults(work: Path) -> None:
@@ -159,6 +165,13 @@ def test_a_single_quoted_pattern_keeps_its_backslashes(work: Path) -> None:
         ('[aliases]\nold = "a/b/c"\n', "aliases.old must be [<owner>/]<name>"),
         ('[aliases]\n"a b" = "o/n"\n', "alias 'a b' must be [<owner>/]<name>"),
         ("remote = 1\n", "remote must be a non-empty string"),
+        ("[engram]\nproject = 1\n", "unknown key engram.project"),
+        ("engram = 1\n", "engram must be a table"),
+        ("[engram.projects]\nwidget = 1\n", "engram.projects.widget must be a non-empty string"),
+        (
+            '[engram.projects]\nwidget = "example-org/widget"\n',
+            "engram.projects.widget must be a scope: repo:[<owner>/]<name>",
+        ),
         ('remote = ""\n', "remote must be a non-empty string"),
         ('[recall]\nmode = "async"\n', "recall.mode must be one of worker, sync"),
         ('[recall]\nqueries = "yes"\n', "recall.queries must be true or false"),

@@ -13,7 +13,7 @@ import pytest
 from bog.mask import REDACTED, WITHHELD
 from bog.store import store as store_module
 from bog.store.files import Memory
-from bog.store.store import Draft, Store, StoreError, StoreWarning
+from bog.store.store import Draft, OutOfOrder, Store, StoreError, StoreWarning
 
 
 @pytest.fixture
@@ -514,3 +514,73 @@ def test_directories_are_0700_and_files_0600_under_a_permissive_umask(
     assert set(modes) >= expected | {"index.sqlite-wal", "index.sqlite-shm"}
     wrong = {name: oct(mode) for name, mode in modes.items() if mode != (0o700 if (root / name).is_dir() else 0o600)}
     assert wrong == {}
+
+
+def test_invalidate_ends_a_current_memory_without_a_successor(store: Store, now: datetime) -> None:
+    a = store.save(learning("alpha", key="topic/x"), now)
+    gone = store.invalidate(a.id, now + timedelta(hours=1), now + timedelta(hours=2))
+    assert gone is not None and (gone.invalidated_at, gone.superseded_by) == (now + timedelta(hours=1), None)
+    assert reread(store, a) == gone
+    assert current_ids(store, "alpha") == []
+    assert ids_at(store, "alpha", now + timedelta(minutes=59)) == [a.id]
+    assert ids_at(store, "alpha", now + timedelta(hours=1)) == []
+    b = store.save(learning("alpha", key="topic/x"), now + timedelta(hours=3))
+    assert b.supersedes == (), "an invalidated memory no longer holds its key"
+
+
+def test_invalidate_leaves_a_memory_that_is_not_current(store: Store, now: datetime) -> None:
+    a = store.save(learning("alpha"), now)
+    b = store.supersede(a.id, learning("alpha"), now + timedelta(hours=1))
+    assert store.invalidate(a.id, now + timedelta(hours=2), now + timedelta(hours=2)) is None
+    assert reread(store, a).invalidated_at == b.created
+    assert store.invalidate(b.id, now + timedelta(hours=2), now + timedelta(hours=2)) is not None
+    assert store.invalidate(b.id, now + timedelta(hours=3), now + timedelta(hours=3)) is None
+    assert reread(store, b).invalidated_at == now + timedelta(hours=2)
+
+
+@pytest.mark.parametrize(
+    ("offset", "message"), [(timedelta(seconds=-1), "earlier than its created"), (timedelta(days=2), "later than now")]
+)
+def test_invalidate_refuses_a_time_outside_the_memory_s_life(
+    store: Store, now: datetime, offset: timedelta, message: str
+) -> None:
+    a = store.save(learning("alpha"), now)
+    with pytest.raises(StoreError, match=message):
+        store.invalidate(a.id, now + offset, now + timedelta(days=1))
+    assert reread(store, a) == a
+
+
+def test_invalidate_an_unknown_memory_is_refused(store: Store, now: datetime) -> None:
+    with pytest.raises(StoreError, match="no memory bog:7"):
+        store.invalidate(7, now, now)
+
+
+def test_an_in_order_write_behind_the_head_is_refused_and_writes_nothing(
+    store: Store, root: Path, now: datetime
+) -> None:
+    holder = store.save(learning("alpha", key="topic/x"), now)
+    with pytest.raises(OutOfOrder, match=f"bog:{holder.id}") as refused:
+        store.save(learning("alpha", key="topic/x", created=now - timedelta(days=1)), now, in_order=True)
+    assert refused.value.head == holder
+    a = store.save(learning("beta"), now)
+    with pytest.raises(OutOfOrder):
+        store.supersede(a.id, learning("beta", created=now - timedelta(seconds=1)), now, in_order=True)
+    assert len(list((root / "memories").rglob("*.md"))) == 2
+    tie = store.save(learning("alpha", key="topic/x", created=now), now, in_order=True)
+    assert tie.supersedes == (holder.id,)
+
+
+def test_reserve_keeps_ids_below_a_floor_unused(store: Store, now: datetime) -> None:
+    store.save(learning(), now)
+    store.reserve(1000)
+    assert store.save(learning(), now).id == 1000
+    store.reserve(10)
+    assert store.save(learning(), now).id == 1001, "the counter never falls"
+
+
+def test_history_lists_every_memory_current_or_not(store: Store, now: datetime) -> None:
+    a = store.save(learning("alpha"), now)
+    b = store.supersede(a.id, learning("alpha"), now + timedelta(hours=1))
+    c = store.save(learning("gamma"), now)
+    store.invalidate(c.id, now, now)
+    assert sorted(m.id for m in store.history()) == [a.id, b.id, c.id]
