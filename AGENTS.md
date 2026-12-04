@@ -27,6 +27,8 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/store/index.py` | The derived SQLite and FTS5 index, reconciled from the files |
 | `src/bog/store/store.py` | Writes under the store lock (ids, keys, supersession, restore) and reads, current or as of a time |
 | `src/bog/context.py` | A session's context: the scopes its directory implies (repo from git, umbrellas from config, languages and tools from build files), and search reranked by scope match |
+| `src/bog/sources/projects.py` | engram project names and the scopes they map to: the config's `[engram.projects]`, `--map` overrides, repo aliases |
+| `src/bog/sources/engram.py` | `bog import-engram`: engram's observations and their versions as memory chains, read from an online-backup copy of its database |
 | `src/bog/cli.py` | The `bog` command |
 
 ## Rules that later changes keep
@@ -40,7 +42,8 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 - **Scope ranks, it never excludes.** `context.search` multiplies each hit's bm25 score by the best match between the memory's scopes and the session's: exact repo (through config aliases, in any letter case, each followed to the end of its chain) over umbrella over language or tool over everywhere over none. A strong text match in another repo still comes back. `Store.search` itself knows nothing of scope, and the hits keep their bm25 rank. The relevance floor judges that unboosted rank, and `context.search` applies it before cutting to the limit, so weak hits in the session's own repo cannot push strong ones out.
 - **The context reads git through its CLI and nothing else**: no network, no `insteadOf` rewriting. A repo is named by one remote's URL as `owner/name` (the configured `remote`, else `origin`, else the first by name), or by its main worktree's directory name; anything that fits no scope gives no repo scope rather than a scrubbed one.
 - **The store's directories are 0700 and its files 0600** whatever the caller's umask; the CLI also sets umask 077.
-- **Transcripts and the claude-mem archive are only read.**
+- **Transcripts, the claude-mem archive and engram's database are only read.** engram's is opened with `mode=ro` and copied with SQLite's online backup, which is consistent while engram holds it open in WAL mode; the import reads the copy.
+- **The engram import is idempotent on `source.engram_id` and `source.version`.** Each revision is one memory, valid from the time engram archived the one before it (the first from the observation's creation, a session summary's current row from its `updated_at`). Revisions are written in time order with `in_order`, so one earlier than the head of its key or chain is reported, never written: the store does not splice a backdated write into a chain. A project with no mapping stops a real run before it writes anything; nothing in the repository names a real project.
 - **Token budgets become characters at 2.5 a token** (`transcripts.CHARS_PER_TOKEN`).
 
 ## Code
@@ -56,7 +59,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
   - `work`: a throwaway directory under `/tmp`. Not `$TMPDIR`: inside a Claude Code session that is a scratchpad path, which the transcript rules exclude.
   - `now`: the fixed clock. Code that judges time takes the time as an argument.
   - `claude_stub`: a stub `claude` on a `PATH` that holds nothing else of the user's. It records argv, cwd, the worker marker, whether an API key reached it, stdin, the system prompt and file modes, and replies from queued specs. No test runs the real `claude`.
-- No test reads `~/.claude`, `~/.claude-mem` or `~/.bog`; tests that need a home set `HOME` to a directory under `work`.
+- No test reads `~/.claude`, `~/.claude-mem`, `~/.engram` or `~/.bog`; tests that need a home set `HOME` to a directory under `work`. engram fixtures are fresh SQLite files in engram's schema (`tests/sources/test_engram.py`) with synthetic rows.
 
 ## Public repository
 
