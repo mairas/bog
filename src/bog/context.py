@@ -1,0 +1,216 @@
+"""A session's context: the scopes its working directory implies.
+
+The repo is named by the main worktree's remote as `owner/name`, or by the
+main worktree's directory name when it has no remote whose URL fits a scope.
+Every worktree of a repo shares its remotes and main worktree, so all of them
+name the same repo. Umbrellas come from config rules, languages and tools
+from build files. Git is read through its CLI, never over the network; a
+directory outside git gets no repo scope.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import subprocess
+import tomllib
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass
+from pathlib import Path
+from typing import cast
+from urllib.parse import urlsplit
+
+from bog.config import REPO_IDENTITY_RE, Config
+from bog.transcripts import effective_cwd
+
+GIT_TIMEOUT_S = 5.0
+# Variables that would point git at another repository than the directory's.
+GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")
+# A file at a project's top, in one of its immediate subdirectories, or in a
+# directory between the top and the session's directory names these scopes.
+BUILD_FILES: dict[str, tuple[str, ...]] = {
+    "pyproject.toml": ("lang:python",),
+    "uv.lock": ("lang:python", "tool:uv"),
+    "package.json": ("lang:javascript",),
+    "platformio.ini": ("lang:cpp", "tool:platformio"),
+    "Cargo.toml": ("lang:rust", "tool:cargo"),
+    "go.mod": ("lang:go",),
+}
+KICAD_PROJECT_SUFFIX = ".kicad_pro"
+KICAD_SCOPES = ("tool:kicad",)
+# host:path, as git reads it: a colon with no slash before it.
+SCP_URL_RE = re.compile(r"(?:[^@/]+@)?[^/:]+:(.+)")
+
+
+@dataclass(frozen=True)
+class Context:
+    scopes: tuple[str, ...]
+
+
+def detect(cwd: str | os.PathLike[str], config: Config) -> Context:
+    directory = Path(effective_cwd(os.fspath(cwd)))
+    toplevel = _git(directory, "rev-parse", "--show-toplevel")
+    listing = _git(directory, "worktree", "list", "--porcelain")
+    main: Path | None = None
+    repo: str | None = None
+    if listing is not None:
+        first = listing.split("\n", 1)[0]
+        main = Path(first.removeprefix("worktree ")) if first.startswith("worktree ") else None
+        repo = _repo(directory, main, config)
+    top = Path(toplevel.strip()) if toplevel else None
+
+    scopes: list[str] = []
+    if repo is not None:
+        scopes.append(f"repo:{repo}")
+    scopes.extend(f"umbrella:{name}" for name in _umbrellas(config, repo, [directory, *([main] if main else [])]))
+    found = _build_scopes(_scan_dirs(directory, top))
+    scopes.extend(sorted(s for s in found if s.startswith("lang:")))
+    scopes.extend(sorted(s for s in found if s.startswith("tool:")))
+    return Context(tuple(scopes))
+
+
+def remote_identity(url: str) -> str | None:
+    """`owner/name` of a hosted remote's URL; None for a local path, a URL
+    that does not parse, or one whose last two path segments do not fit a
+    scope."""
+    if "://" in url:
+        # git accepts, or stores unchecked, hosts that urlsplit refuses.
+        try:
+            parts = urlsplit(url)
+            if parts.scheme == "file" or not parts.hostname:
+                return None
+        except ValueError:
+            return None
+        path = parts.path
+    else:
+        match = SCP_URL_RE.fullmatch(url)
+        if match is None:
+            return None
+        path = match.group(1)
+    segments = [s for s in path.split("/") if s]
+    if not segments:
+        return None
+    segments[-1] = segments[-1].removesuffix(".git")
+    identity = "/".join(segments[-2:])
+    return identity if REPO_IDENTITY_RE.fullmatch(identity) else None
+
+
+def _git(directory: Path, *args: str) -> str | None:
+    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(directory), *args],
+            capture_output=True,
+            encoding="utf-8",
+            errors="surrogateescape",
+            env=env,
+            timeout=GIT_TIMEOUT_S,
+            check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
+def _remotes(directory: Path) -> dict[str, str]:
+    """Each remote's first URL, as configured: no insteadOf rewriting, which
+    leaves owner and name where they are."""
+    output = _git(directory, "config", "--null", "--get-regexp", r"^remote\..*\.url$")
+    remotes: dict[str, str] = {}
+    for record in (output or "").split("\0"):
+        key, _, url = record.partition("\n")
+        if key:
+            remotes.setdefault(key.removeprefix("remote.").removesuffix(".url"), url)
+    return remotes
+
+
+def _repo(directory: Path, main: Path | None, config: Config) -> str | None:
+    remotes = _remotes(directory)
+    identity: str | None = None
+    if remotes:
+        name = config.remote if config.remote in remotes else min(remotes)
+        identity = remote_identity(remotes[name])
+    if identity is None:
+        identity = (main or directory).name.removesuffix(".git")
+    identity = config.aliases.get(identity.casefold(), identity)
+    return identity if REPO_IDENTITY_RE.fullmatch(identity) else None
+
+
+def _forms(path: Path) -> set[Path]:
+    return {path, Path(os.path.realpath(path))}
+
+
+def _umbrellas(config: Config, repo: str | None, dirs: Iterable[Path]) -> Iterator[str]:
+    owner = repo.split("/")[0].casefold() if repo and "/" in repo else None
+    places = {form for d in dirs for form in _forms(d)}
+    for umbrella in config.umbrellas:
+        roots = {form for p in umbrella.paths for form in _forms(p)}
+        by_path = any(p == r or r in p.parents for p in places for r in roots)
+        by_owner = owner is not None and owner in (o.casefold() for o in umbrella.owners)
+        if by_path or by_owner:
+            yield umbrella.name
+
+
+def _scan_dirs(directory: Path, top: Path | None) -> list[Path]:
+    if top is None:
+        return [directory]
+    dirs = [top]
+    with contextlib.suppress(OSError), os.scandir(top) as entries:
+        dirs.extend(Path(e.path) for e in entries if e.is_dir(follow_symlinks=False) and not e.name.startswith("."))
+    try:
+        below = Path(os.path.realpath(directory)).relative_to(top)
+    except ValueError:
+        return dirs
+    current = top
+    for part in below.parts:
+        current = current / part
+        dirs.append(current)
+    return dirs
+
+
+def _build_scopes(dirs: Iterable[Path]) -> set[str]:
+    scopes: set[str] = set()
+    for d in dirs:
+        try:
+            with os.scandir(d) as found:
+                entries = [e for e in found if e.is_file()]
+        except OSError:
+            continue
+        for entry in entries:
+            path = Path(entry.path)
+            if entry.name.endswith(KICAD_PROJECT_SUFFIX):
+                scopes.update(KICAD_SCOPES)
+            scopes.update(BUILD_FILES.get(entry.name, ()))
+            if entry.name == "pyproject.toml" and _uses_uv(path):
+                scopes.add("tool:uv")
+            elif entry.name == "package.json" and _uses_typescript(path):
+                scopes.add("lang:typescript")
+    return scopes
+
+
+# Both parsers recurse, so a deeply nested file exhausts the stack; tomllib also
+# raises a plain ValueError for an integer past Python's digit limit.
+def _uses_uv(pyproject: Path) -> bool:
+    try:
+        data = tomllib.loads(pyproject.read_text(encoding="utf-8"))
+    except (OSError, RecursionError, ValueError):
+        return False
+    tool = data.get("tool")
+    return isinstance(tool, dict) and "uv" in tool
+
+
+def _uses_typescript(package: Path) -> bool:
+    try:
+        data: object = json.loads(package.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, RecursionError, ValueError):
+        return False
+    if not isinstance(data, dict):
+        return False
+    manifest = cast(dict[str, object], data)
+    for key in ("dependencies", "devDependencies"):
+        deps = manifest.get(key)
+        if isinstance(deps, dict) and "typescript" in deps:
+            return True
+    return False
