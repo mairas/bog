@@ -38,7 +38,7 @@ def test_a_leaky_text_keeps_its_hosts_and_loses_its_secrets() -> None:
     assert "password=" in masked
 
 
-REDACTED_CASES = [
+MUST_REDACT = [
     # keyword values
     ("PGPASSWORD=s3cretvalue psql", "PGPASSWORD=[REDACTED] psql"),
     ("AUTH_TOKEN: abcdef123", "AUTH_TOKEN: [REDACTED]"),
@@ -50,6 +50,14 @@ REDACTED_CASES = [
     ('{"api_key": "a b"}', '{"api_key": [REDACTED]}'),
     ("psk=SuperWifi99", "psk=[REDACTED]"),
     ("wpa_passphrase=wifipass2024", "wpa_passphrase=[REDACTED]"),
+    ("SECRET_KEY=not-a-real-key-42", "SECRET_KEY=[REDACTED]"),
+    ("export JWT_SECRET_KEY=s3cretvalue", "export JWT_SECRET_KEY=[REDACTED]"),
+    ("SECRET_KEY_BASE=s3cretvalue", "SECRET_KEY_BASE=[REDACTED]"),
+    ("DB_PASS=s3cretvalue", "DB_PASS=[REDACTED]"),
+    ("'password' => 'hunter2secret',", "'password' => [REDACTED],"),
+    (tok("PresharedKey = Qm9nUHJlc2hhcmVk", "S2V5Rm9yVGVzdHNPbmx5MDEyMzQ="), "PresharedKey = [REDACTED]"),
+    # the key of the PublicKey line that must survive: only the keyword tells them apart
+    (tok("PrivateKey = yAnz5TF+lXXJte14", "tji3zlMNq+hd2rYUIgJBgB3fBmk="), "PrivateKey = [REDACTED]"),
     # provider tokens
     (tok("key sk_", "live_4eC39HqLyjWDarjtT1zdp7dc"), "key [REDACTED]"),
     (tok("key rk_", "test_51HabcdefghijKLMNOP"), "key [REDACTED]"),
@@ -79,15 +87,46 @@ REDACTED_CASES = [
     ("mail alice.b+x@example.com now", "mail [EMAIL] now"),
     ("wrote to alice@corp.example today", "wrote to [EMAIL] today"),
     ("a <PRIVATE>x\ny</private> b", "a [REDACTED] b"),
+    ("dsn postgres://user:pass@db.example:5432/app", "dsn postgres://user:[REDACTED]@db.example:5432/app"),
+    ("cache redis://:R3dispass@db.example:6379/0", "cache redis://:[REDACTED]@db.example:6379/0"),
+    ("postgres://app:Summer-2024@db.example.com/app", "postgres://app:[REDACTED]@db.example.com/app"),
+    ("https://deploy:pass.word9@git.example.net/r.git", "https://deploy:[REDACTED]@git.example.net/r.git"),
+    ("amqp://guest:pa+ss2024@mq.example.com/vhost", "amqp://guest:[REDACTED]@mq.example.com/vhost"),
+    ("postgres://app:p%40ssw0rd@db.example.com/app", "postgres://app:[REDACTED]@db.example.com/app"),
+    ("mongodb+srv://app:Pa$$-w0rd@cluster.example.net/db", "mongodb+srv://app:[REDACTED]@cluster.example.net/db"),
+    # webhook and provider tokens: Slack, Telegram, Discord, Twilio, Mailchimp, Azure
+    (
+        tok("hook https://hooks.slack.com/services/", "T0ABCDEFG/B0ABCDEFG/aBcDeFgHiJkLmNoPqRsTuVwX set"),
+        "hook https://hooks.slack.com/services/[REDACTED] set",
+    ),
+    (tok("bot 123456789:", "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1 set"), "bot [REDACTED] set"),
+    (
+        tok("https://api.telegram.org/bot123456789:", "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1/sendMessage"),
+        "https://api.telegram.org/bot[REDACTED]/sendMessage",
+    ),
+    (tok("discord MTk4NjIyNDgzNDcxOTI1MjQ4", ".Cl2FMQ.ZnCjm1XVW7vRze4b7Cq4se7kKWs ok"), "discord [REDACTED] ok"),
+    (tok("twilio SK", "0123456789abcdef0123456789abcdef ok"), "twilio [REDACTED] ok"),
+    (tok("mailchimp 0123456789abcdef0123456789abcdef", "-us12 ok"), "mailchimp [REDACTED] ok"),
+    (
+        tok("AccountName=acct;AccountKey=", "AbCdEfGhIjKlMnOp+/QrStUvWxYz0123456789==;EndpointSuffix=x"),
+        "AccountName=acct;AccountKey=[REDACTED];EndpointSuffix=x",
+    ),
+    # Docker and Square tokens
+    (tok("docker dckr_pat_", "AbCdEfGhIjKlMnOpQrStUvWxYz0 ok"), "docker [REDACTED] ok"),
+    (tok("square sq0atp-", "AbCdEfGhIjKlMnOpQrStUv ok"), "square [REDACTED] ok"),
+    # long mixed-case runs with a digit and no "=" padding: npm, Tailscale and unprefixed keys
+    (tok("publish with npm_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 ok"), "publish with [REDACTED] ok"),
+    (tok("join with tskey-auth-", "kAbC1dEfG2CNTRL-aBcDeFgHiJkLmNoPqRsTuVwXyZ012345 ok"), "join with [REDACTED] ok"),
+    (tok("peer aBcDeFgHiJkLmNoPqRsT", "uVwXyZ0123456789aBcDeFg ok"), "peer [REDACTED] ok"),
 ]
 
 
-@pytest.mark.parametrize(("given", "expected"), REDACTED_CASES)
+@pytest.mark.parametrize(("given", "expected"), MUST_REDACT)
 def test_secrets_are_masked(given: str, expected: str) -> None:
     assert mask(given) == expected
 
 
-KEPT_CASES = [
+MUST_SURVIVE = [
     "mysql -u root -p shop",
     "deployed to my-boat",
     "nas.corp.example is up",
@@ -121,10 +160,26 @@ KEPT_CASES = [
     "ssh admin@router.lan",
     "CLAUDE.local.md and settings.local.json",
     "commit fa79beb7c36aba266e35bceacd5b60cc50694010",
+    "fixed in fa79beb",
+    "digest 9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+    "session 123e4567-e89b-12d3-a456-426614174000",
+    "ID 123E4567-E89B-12D3-A456-426614174000",
+    "http://db.example:8080/status",
+    "https://my-boat.local:3443/x",
+    "postgres://user@db.example:5432/app",
+    "route via 203.0.113.5/24",
+    "listen on [2001:db8::2]:443",
+    "PublicKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=",
+    "peer aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789aBcDeFg=",
+    "md5 0123456789abcdef0123456789abcdef-used here",
+    "bypass=true",
+    "compass=northwest",
+    "--pass-through=yes",
+    "x => y",
 ]
 
 
-@pytest.mark.parametrize("text", KEPT_CASES)
+@pytest.mark.parametrize("text", MUST_SURVIVE)
 def test_hosts_addresses_and_identifiers_stay(text: str) -> None:
     assert mask(text) == text
 
