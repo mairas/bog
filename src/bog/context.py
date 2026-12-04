@@ -23,7 +23,8 @@ from pathlib import Path
 from typing import cast
 from urllib.parse import urlsplit
 
-from bog.config import REPO_IDENTITY_RE, Config
+from bog.config import Config
+from bog.scopes import REPO_IDENTITY_RE, fold, normalize
 from bog.store.index import SEARCH_LIMIT, Hit
 from bog.store.store import Store
 from bog.transcripts import effective_cwd
@@ -67,16 +68,16 @@ class Context:
 
     def boost(self, scope: Iterable[str]) -> float:
         """The multiplier for a memory's scope: its best match with the session."""
-        own = {s.casefold() for s in self.scopes}
+        own = {fold(s) for s in self.scopes}
         best = NO_MATCH_BOOST
         for s in scope:
             if s == "everywhere":
                 best = max(best, EVERYWHERE_BOOST)
             elif s.startswith("repo:"):
                 identity = s.removeprefix("repo:")
-                if f"repo:{self.aliases.get(identity.casefold(), identity)}".casefold() in own:
+                if fold(f"repo:{self.aliases.get(fold(identity), identity)}") in own:
                     best = max(best, REPO_BOOST)
-            elif s.casefold() in own:
+            elif fold(s) in own:
                 best = max(best, UMBRELLA_BOOST if s.startswith("umbrella:") else LANG_TOOL_BOOST)
         return best
 
@@ -146,7 +147,7 @@ def remote_identity(url: str) -> str | None:
     if not segments:
         return None
     segments[-1] = segments[-1].removesuffix(".git")
-    identity = "/".join(segments[-2:])
+    identity = normalize("/".join(segments[-2:]))
     return identity if REPO_IDENTITY_RE.fullmatch(identity) else None
 
 
@@ -186,8 +187,8 @@ def _repo(directory: Path, main: Path | None, config: Config) -> str | None:
         name = config.remote if config.remote in remotes else min(remotes)
         identity = remote_identity(remotes[name])
     if identity is None:
-        identity = (main or directory).name.removesuffix(".git")
-    identity = config.aliases.get(identity.casefold(), identity)
+        identity = normalize((main or directory).name.removesuffix(".git"))
+    identity = config.aliases.get(fold(identity), identity)
     return identity if REPO_IDENTITY_RE.fullmatch(identity) else None
 
 
@@ -196,12 +197,12 @@ def _forms(path: Path) -> set[Path]:
 
 
 def _umbrellas(config: Config, repo: str | None, dirs: Iterable[Path]) -> Iterator[str]:
-    owner = repo.split("/")[0].casefold() if repo and "/" in repo else None
+    owner = fold(repo.split("/")[0]) if repo and "/" in repo else None
     places = {form for d in dirs for form in _forms(d)}
     for umbrella in config.umbrellas:
         roots = {form for p in umbrella.paths for form in _forms(p)}
         by_path = any(p == r or r in p.parents for p in places for r in roots)
-        by_owner = owner is not None and owner in (o.casefold() for o in umbrella.owners)
+        by_owner = owner is not None and owner in (fold(o) for o in umbrella.owners)
         if by_path or by_owner:
             yield umbrella.name
 

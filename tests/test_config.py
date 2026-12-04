@@ -177,6 +177,11 @@ def test_an_invalid_setting_is_refused_with_its_key(work: Path, text: str, messa
     assert message in str(raised.value)
 
 
+def test_an_umbrella_name_may_hold_non_ascii_letters_and_is_read_composed(work: Path) -> None:
+    text = '[umbrellas."sa\u0308a\u0308nto\u0308toimikunta"]\nowners = ["yhdistys"]\n'
+    assert load(write(work, text)).umbrellas == (Umbrella("sääntötoimikunta", (), ("yhdistys",)),)
+
+
 def test_an_alias_chain_resolves_to_its_last_identity(work: Path) -> None:
     text = '[aliases]\nfirst = "example-org/second"\n"example-org/second" = "example-org/third"\n'
     text += '"example-org/third" = "example-org/current"\n'

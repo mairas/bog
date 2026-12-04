@@ -40,13 +40,11 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Literal, cast
 
+from bog.scopes import NAME_RE, REPO_IDENTITY_RE, fold, normalize
+
 CONFIG_FILE = "config.toml"
 RecallMode = Literal["worker", "sync"]
 RECALL_MODES: tuple[RecallMode, ...] = ("worker", "sync")
-# An umbrella's name becomes the scope umbrella:<name>.
-UMBRELLA_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
-# An alias's identities become scopes repo:[<owner>/]<name>.
-REPO_IDENTITY_RE = re.compile(rf"(?:{UMBRELLA_NAME_RE.pattern}/)?{UMBRELLA_NAME_RE.pattern}")
 
 
 @dataclass(frozen=True)
@@ -206,7 +204,8 @@ def _path(text: str, key: str) -> Path:
 def _umbrellas(value: object) -> tuple[Umbrella, ...]:
     umbrellas: list[Umbrella] = []
     for name, rules in _table(value, "umbrellas").items():
-        if not UMBRELLA_NAME_RE.fullmatch(name):
+        # The name becomes the scope umbrella:<name>.
+        if not NAME_RE.fullmatch(normalize(name)):
             raise ConfigError(f"umbrella name {name!r} must be letters, digits, '.', '_' or '-'")
         key = f"umbrellas.{name}"
         table = _table(rules, key)
@@ -215,7 +214,7 @@ def _umbrellas(value: object) -> tuple[Umbrella, ...]:
         owners = _strings(table.get("owners", []), f"{key}.owners")
         if not paths and not owners:
             raise ConfigError(f"{key} needs paths or owners")
-        umbrellas.append(Umbrella(name, paths, owners))
+        umbrellas.append(Umbrella(normalize(name), paths, owners))
     return tuple(umbrellas)
 
 
@@ -224,21 +223,21 @@ def _aliases(value: object) -> dict[str, str]:
     one lookup reaches the current identity of a repo renamed several times."""
     aliases: dict[str, str] = {}
     for old, new in _table(value, "aliases").items():
-        if not REPO_IDENTITY_RE.fullmatch(old):
+        if not REPO_IDENTITY_RE.fullmatch(normalize(old)):
             raise ConfigError(f"alias {old!r} must be [<owner>/]<name>")
-        new = _string(new, f"aliases.{old}")
+        new = normalize(_string(new, f"aliases.{old}"))
         if not REPO_IDENTITY_RE.fullmatch(new):
             raise ConfigError(f"aliases.{old} must be [<owner>/]<name>")
-        if old.casefold() in aliases:
-            raise ConfigError(f"alias {old.casefold()!r} is given twice")
-        aliases[old.casefold()] = new
+        if fold(old) in aliases:
+            raise ConfigError(f"alias {fold(old)!r} is given twice")
+        aliases[fold(old)] = new
     return {old: _alias_target(aliases, old) for old in aliases}
 
 
 def _alias_target(aliases: Mapping[str, str], old: str) -> str:
     chain = [old]
     target = aliases[old]
-    while (key := target.casefold()) in aliases:
+    while (key := fold(target)) in aliases:
         if key in chain:
             cycle = [*chain[chain.index(key) :], key]
             raise ConfigError(f"aliases form a cycle: {' -> '.join(cycle)}")

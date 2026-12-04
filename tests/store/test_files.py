@@ -88,6 +88,16 @@ def test_a_hand_written_file_with_crlf_line_ends_and_missing_optional_fields() -
     )
 
 
+def test_a_non_ascii_scope_round_trips() -> None:
+    m = memory(scope=("repo:yhdistys/sääntötoimikunta", "umbrella:sääntötoimikunta"))
+    assert parse(render(m)) == m
+
+
+def test_a_hand_written_decomposed_scope_is_read_composed() -> None:
+    text = render(memory(scope=("umbrella:sääntö",))).replace("sääntö", "sa\u0308a\u0308nto\u0308")
+    assert parse(text).scope == ("umbrella:sääntö",)
+
+
 def test_an_empty_body() -> None:
     m = memory(body="")
     assert render(m).endswith("---\n")

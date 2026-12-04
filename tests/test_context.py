@@ -12,6 +12,7 @@ import pytest
 from bog import context
 from bog.config import Config, Umbrella, load
 from bog.context import Context, detect, remote_identity, search
+from bog.scopes import fold
 from bog.store.index import Hit
 from bog.store.store import Draft, Store
 
@@ -318,6 +319,9 @@ def test_an_unreadable_build_file_still_names_its_language(work: Path) -> None:
         ("ssh://[git@host.invalid]/owner/repo", None),
         ("https://[bad/owner/repo", None),
         ("https://[foo]/owner/repo", None),
+        ("git@git.example:yhdistys/sääntötoimikunta.git", "yhdistys/sääntötoimikunta"),
+        ("https://git.example/yhdistys/sa\u0308a\u0308nto\u0308.git", "yhdistys/sääntö"),
+        ("https://git.example/yhdistys/sään tö", None),
     ],
 )
 def test_a_remote_url_becomes_owner_and_name(url: str, identity: str | None) -> None:
@@ -427,6 +431,27 @@ def test_the_hits_keep_their_bm25_rank(store: Store, now: datetime) -> None:
     save(store, now, "Prefer the wired link", "repo:example-org/bog")
     plain = store.search("wired link")
     assert [h.rank for h in search(store, "wired link", SESSION)] == [h.rank for h in plain]
+
+
+def test_scopes_match_across_unicode_normal_forms_and_letter_case() -> None:
+    session = Context(("umbrella:sääntö", "repo:yhdistys/työ"))
+    assert session.boost(["umbrella:SA\u0308A\u0308NTO\u0308"]) == context.UMBRELLA_BOOST
+    assert session.boost(["repo:Yhdistys/Tyo\u0308"]) == context.REPO_BOOST
+
+
+def test_a_folded_scope_is_composed_again_after_casefolding() -> None:
+    # U+01F0 has no capital, and casefolds to j and a combining caron.
+    assert fold("dir:~/w/\u01f0") == "dir:~/w/\u01f0"
+    assert fold("dir:~/w/J\u030c") == "dir:~/w/\u01f0"
+
+
+@pytest.mark.parametrize(
+    ("owner", "remote_owner"), [("sa\u0308a\u0308nto\u0308", "Sääntö"), ("Sääntö", "sa\u0308a\u0308nto\u0308")]
+)
+def test_an_umbrella_owner_matches_a_remote_across_normal_forms(work: Path, owner: str, remote_owner: str) -> None:
+    widget = repo(work / "widget", origin=f"git@git.example:{remote_owner}/widget.git")
+    config = Config(umbrellas=(Umbrella("yhdistys", owners=(owner,)),))
+    assert "umbrella:yhdistys" in detect(widget, config).scopes
 
 
 def test_detect_carries_the_configured_aliases(work: Path) -> None:

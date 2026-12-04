@@ -24,13 +24,12 @@ from pathlib import Path
 from types import TracebackType
 
 from bog.mask import scrub
+from bog.scopes import SCOPE_RE, SHAPES, normalize
 from bog.store.files import (
     CHECKPOINT_STATUSES,
     KINDS,
     LAYERS,
     MAX_ID,
-    SCOPE_RE,
-    SCOPE_SHAPES,
     Memory,
     MemoryFileError,
     SourceValue,
@@ -236,6 +235,7 @@ class Store:
             title=clean(draft.title),
             summary=clean(draft.summary),
             body=clean(draft.body),
+            scope=tuple(normalize(s) for s in draft.scope),
             tags=tags,
             key=clean(draft.key),
             source=source,
@@ -248,7 +248,7 @@ class Store:
             # A credential can fit the plain shape; masking would change it, so it is refused.
             masked = scrub(s, ())
             if not SCOPE_RE.fullmatch(s) or masked != s:
-                raise StoreError(f"scope {masked!r} is not {SCOPE_SHAPES}")
+                raise StoreError(f"scope {masked!r} is not {SHAPES}")
         if draft.kind == "checkpoint":
             if not CHECKPOINT_KEY_RE.fullmatch(draft.key):
                 raise StoreError(f"a checkpoint's key is wip/<slug>: {draft.key!r}")

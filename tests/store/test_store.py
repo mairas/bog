@@ -217,6 +217,13 @@ INVALID = {
     ),
     "credential in a scope": Draft(kind="note", title="t", scope=("tool:uv?token=" + "abc" + "def123",)),
     "token as a scope name": Draft(kind="note", title="t", scope=("tool:" + TOKEN,)),
+    "space in a non-ASCII name": Draft(kind="note", title="t", scope=("umbrella:sääntö toimikunta",)),
+    "user and host in a non-ASCII name": Draft(kind="note", title="t", scope=("repo:käyttäjä@palvelin.example/x",)),
+    "name starting with an underscore": Draft(kind="note", title="t", scope=("umbrella:_a",)),
+    "repo owner starting with an underscore": Draft(kind="note", title="t", scope=("repo:_a/x",)),
+    "query in a non-ASCII name": Draft(kind="note", title="t", scope=("tool:työkalu?avain=arvo",)),
+    "colon in a non-ASCII name": Draft(kind="note", title="t", scope=("lang:kieli:ä",)),
+    "name starting with a mark": Draft(kind="note", title="t", scope=("umbrella:\u0308a",)),
 }
 
 
@@ -237,10 +244,19 @@ def test_an_invalid_draft_is_refused_and_writes_nothing(store: Store, root: Path
         "lang:python",
         "tool:uv",
         "everywhere",
+        "repo:yhdistys/sääntötoimikunta",
+        "repo:Örebro-Föreningen/stadgar",
+        "umbrella:sääntötoimikunta",
+        "tool:työkalu_2",
     ],
 )
 def test_plain_scopes_are_accepted(store: Store, now: datetime, scope: str) -> None:
     assert store.save(Draft(kind="note", title="t", scope=(scope,)), now).scope == (scope,)
+
+
+def test_a_decomposed_scope_is_saved_composed(store: Store, now: datetime) -> None:
+    decomposed = "umbrella:sa\u0308a\u0308nto\u0308"
+    assert store.save(Draft(kind="note", title="t", scope=(decomposed,)), now).scope == ("umbrella:sääntö",)
 
 
 def test_a_refused_scope_is_not_echoed_with_its_credential(store: Store, now: datetime) -> None:
