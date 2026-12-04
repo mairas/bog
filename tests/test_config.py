@@ -10,6 +10,7 @@ from bog.mask import scrub
 
 FULL = """
 never_store = ["(?i)acme corp", "ACME-[0-9]+"]
+remote = "upstream"
 
 [models]
 summary = "claude-summary-test"
@@ -60,6 +61,7 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
         floor=None,
     )
     assert (config.never_store, config.umbrellas, dict(config.aliases)) == ((), (), {})
+    assert config.remote == "origin"
 
 
 def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -73,6 +75,7 @@ def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> N
     )
     assert dict(config.aliases) == {"old-name": "my-handle/new-name", "other-org/renamed": "other-org/current"}
     assert config.recall == Recall("sync", False, True, 3, 4, 7, 600, -1.5)
+    assert config.remote == "upstream"
 
 
 def test_a_partial_file_keeps_the_other_defaults(work: Path) -> None:
@@ -152,6 +155,11 @@ def test_a_single_quoted_pattern_keeps_its_backslashes(work: Path) -> None:
         ('[umbrellas."two words"]\nowners = ["x"]\n', "umbrella name 'two words'"),
         ('[umbrellas.acme]\nowners = "acme-corp"\n', "umbrellas.acme.owners must be a list of non-empty strings"),
         ("[aliases]\nold = 1\n", "aliases.old must be a non-empty string"),
+        ('[aliases]\nold = "https://git.example/o/n"\n', "aliases.old must be [<owner>/]<name>"),
+        ('[aliases]\nold = "a/b/c"\n', "aliases.old must be [<owner>/]<name>"),
+        ('[aliases]\n"a b" = "o/n"\n', "alias 'a b' must be [<owner>/]<name>"),
+        ("remote = 1\n", "remote must be a non-empty string"),
+        ('remote = ""\n', "remote must be a non-empty string"),
         ('[recall]\nmode = "async"\n', "recall.mode must be one of worker, sync"),
         ('[recall]\nqueries = "yes"\n', "recall.queries must be true or false"),
         ("[recall]\ncap = 0\n", "recall.cap must be a positive integer"),
@@ -159,9 +167,50 @@ def test_a_single_quoted_pattern_keeps_its_backslashes(work: Path) -> None:
         ("[recall]\ncap = true\n", "recall.cap must be a positive integer"),
         ("[recall]\nrequery_every = -1\n", "recall.requery_every must be a positive integer"),
         ('[recall]\nfloor = "low"\n', "recall.floor must be a number"),
+        ("[recall]\nfloor = nan\n", "recall.floor must be a number"),
+        ("[recall]\nfloor = -inf\n", "recall.floor must be a number"),
     ],
 )
 def test_an_invalid_setting_is_refused_with_its_key(work: Path, text: str, message: str) -> None:
     with pytest.raises(ConfigError, match="^" + re.escape(f"{work / 'config.toml'}: ")) as raised:
         load(write(work, text))
     assert message in str(raised.value)
+
+
+def test_an_alias_chain_resolves_to_its_last_identity(work: Path) -> None:
+    text = '[aliases]\nfirst = "example-org/second"\n"example-org/second" = "example-org/third"\n'
+    text += '"example-org/third" = "example-org/current"\n'
+    assert dict(load(write(work, text)).aliases) == {
+        "first": "example-org/current",
+        "example-org/second": "example-org/current",
+        "example-org/third": "example-org/current",
+    }
+
+
+def test_alias_keys_are_casefolded_and_targets_kept_as_written(work: Path) -> None:
+    text = '[aliases]\n"Example-Org/Old" = "Example-Org/Mid"\n"example-org/mid" = "Example-Org/New"\n'
+    assert dict(load(write(work, text)).aliases) == {
+        "example-org/old": "Example-Org/New",
+        "example-org/mid": "Example-Org/New",
+    }
+
+
+@pytest.mark.parametrize(
+    ("text", "cycle"),
+    [
+        ('[aliases]\nwidget = "widget"\n', "widget -> widget"),
+        ('[aliases]\nWidget = "widget"\n', "widget -> widget"),
+        ('[aliases]\nfirst = "o/second"\n"o/second" = "first"\n', "first -> o/second -> first"),
+        ('[aliases]\nentry = "o/a"\n"o/a" = "o/b"\n"o/b" = "o/a"\n', "o/a -> o/b -> o/a"),
+    ],
+)
+def test_an_alias_cycle_is_refused(work: Path, text: str, cycle: str) -> None:
+    with pytest.raises(ConfigError) as raised:
+        load(write(work, text))
+    assert str(raised.value) == f"{work / 'config.toml'}: aliases form a cycle: {cycle}"
+
+
+def test_alias_keys_that_differ_only_in_case_are_refused(work: Path) -> None:
+    with pytest.raises(ConfigError) as raised:
+        load(write(work, '[aliases]\n"Org/old" = "org/a"\n"org/old" = "org/b"\n'))
+    assert str(raised.value) == f"{work / 'config.toml'}: alias 'org/old' is given twice"
