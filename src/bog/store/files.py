@@ -22,6 +22,7 @@ KINDS = ("learning", "decision", "preference", "checkpoint", "summary", "note")
 # source.type; only the extracted layer is ever rebuilt.
 LAYERS = ("explicit", "engram", "summary", "extracted")
 CHECKPOINT_STATUSES = ("open", "done")
+REPO_PREFIX = "repo:"
 SCOPE_RE = re.compile(r"(?:repo|umbrella|lang|tool):\S+|everywhere")
 DELIMITER = "---\n"
 SLUG_CHARS = 60
@@ -53,6 +54,11 @@ class Memory:
     @property
     def layer(self) -> str:
         return cast(str, self.source["type"])
+
+    @property
+    def key_space(self) -> str:
+        """The repo scope a key is unique in; memories with none share ""."""
+        return next((s for s in self.scope if s.startswith(REPO_PREFIX)), "")
 
 
 class MemoryFileError(ValueError):
