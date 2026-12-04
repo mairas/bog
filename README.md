@@ -6,7 +6,7 @@ The design is in [mairas/bog#1](https://github.com/mairas/bog/issues/1).
 
 ## Status
 
-Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. The store, recall and the Claude Code plugin do not exist yet, so there is nothing to install.
+Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`). Recall and the Claude Code plugin do not exist yet, so there is nothing to install for Claude Code.
 
 ## Configuration
 
@@ -14,6 +14,7 @@ bog reads `~/.bog/config.toml`. Every key is optional; [`src/bog/config.py`](src
 
 ```toml
 # Text matching these regular expressions is never stored: it becomes [withheld].
+# Scopes are exempt: they hold only plain names, such as repo:[<owner>/]<name>.
 # Single quotes keep a pattern's backslashes as written.
 never_store = ['(?i)acme corp']
 

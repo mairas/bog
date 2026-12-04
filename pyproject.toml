@@ -7,7 +7,12 @@ readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
 license-files = ["LICENSE"]
-dependencies = []
+dependencies = [
+    "pyyaml>=6",
+]
+
+[project.scripts]
+bog = "bog.cli:main"
 
 [project.urls]
 Homepage = "https://github.com/mairas/bog"
@@ -17,6 +22,7 @@ dev = [
     "pytest>=8.3",
     "pyright>=1.1.414",
     "ruff>=0.17",
+    "types-pyyaml>=6.0.12.20261122",
 ]
 
 [build-system]
