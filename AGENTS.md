@@ -28,6 +28,8 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/store/index.py` | The derived SQLite and FTS5 index, reconciled from the files |
 | `src/bog/store/store.py` | Writes under the store lock (ids, keys, supersession, restore) and reads, current or as of a time |
 | `src/bog/context.py` | A session's context: the scopes its directory implies (repo or dir from git and the path, umbrellas from config, languages and tools from build files), and search reranked by scope match |
+| `src/bog/sources/projects.py` | engram project names and the scopes they map to: the config's `[engram.projects]` and `--map` overrides, used as written |
+| `src/bog/sources/engram.py` | `bog import-engram`: engram's observations and their versions as memory chains, read from an online-backup copy of its database |
 | `src/bog/cli.py` | The `bog` command |
 
 ## Rules that later changes keep
@@ -42,7 +44,8 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 - **The context reads git through its CLI and nothing else**: no network, no `insteadOf` rewriting. A repo is named by its main worktree's path as `dir:~/<path>` and, when one remote's URL fits a scope (the configured `remote`, else `origin`, else the first by name), also as `repo:owner/name`; a directory outside git is named by its own path. Paths are resolved through symlinks, and so is home, before one is made relative to the other. A path outside home, home itself, a directory that does not exist, a path holding `never_store` text, or anything that fits no scope gives no repo or dir scope rather than a scrubbed one, and so does a git that cannot run.
 - **Keys are unique per key space.** A keyed memory's key spaces are its repo and its dir scope, at most one of each, compared folded (NFC, any letter case); memories with neither share one key space. A keyed save supersedes the key's current holder in each of its key spaces in one write, so a checkpoint saved before a folder gained a remote is superseded by the next save there. Aliases do not join key spaces: they affect only ranking, and `detect` returns the scopes it finds without them.
 - **The store's directories are 0700 and its files 0600** whatever the caller's umask; the CLI also sets umask 077.
-- **Transcripts and the claude-mem archive are only read.**
+- **Transcripts, the claude-mem archive and engram's database are only read.** engram's is opened with `mode=ro` and copied with SQLite's online backup, which is consistent while engram holds it open in WAL mode; the import reads the copy.
+- **The engram import is idempotent on `source.engram_id` and `source.version`.** Each revision is one memory, valid from the time engram archived the one before it (the first from the observation's creation, a session summary's current row from its `updated_at`, or, deleted, from its last write before the deletion). A deleted observation's memory, and a `withdrawn` one's, is invalidated with no successor, and nothing is restored. The import supersedes only an observation's own memories, as engram keeps observations sharing a key live at once: one whose first revision finds its key held by another memory, imported from another observation or saved in bog, takes the key `<key>-engram-<id>` for its whole chain, and a rerun reads that choice back from its imported revisions. A revision already imported is never moved: when one's stored scope differs, folded, from the scope the current mapping gives, a real run lists them and writes nothing, so a chain never spans two scopes. Revisions are written in time order with `in_order`, so one earlier than the head of its chain is reported, never written: the store does not splice a backdated write into a chain. So is one that would supersede, or be earlier than, a memory from elsewhere that holds its key. A project with no mapping stops a real run before it writes anything, and a mapping to a `dir:` scope holding `never_store` text is refused when the mapping is loaded; nothing in the repository names a real project.
 - **Token budgets become characters at 2.5 a token** (`transcripts.CHARS_PER_TOKEN`).
 
 ## Code
@@ -58,7 +61,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
   - `work`: a throwaway directory under `/tmp`. Not `$TMPDIR`: inside a Claude Code session that is a scratchpad path, which the transcript rules exclude.
   - `now`: the fixed clock. Code that judges time takes the time as an argument.
   - `claude_stub`: a stub `claude` on a `PATH` that holds nothing else of the user's. It records argv, cwd, the worker marker, whether an API key reached it, stdin, the system prompt and file modes, and replies from queued specs. No test runs the real `claude`.
-- No test reads `~/.claude`, `~/.claude-mem` or `~/.bog`; tests that need a home set `HOME` to a directory under `work`.
+- No test reads `~/.claude`, `~/.claude-mem`, `~/.engram` or `~/.bog`; tests that need a home set `HOME` to a directory under `work`. engram fixtures are fresh SQLite files in engram's schema (`tests/sources/test_engram.py`) with synthetic rows.
 
 ## Public repository
 
