@@ -340,6 +340,7 @@ INVALID = {
             "with a NUL": "dir:~/w/a\x00b",
             "with DEL": "dir:~/w/a\x7fb",
             "with a C1 control": "dir:~/w/a\x85b",
+            "with an undecodable byte": "dir:~/w/a\udcffb",
             "absolute": "dir:/home/someone/x",
             "relative": "dir:w/x",
             "of another user's home": "dir:~someone/x",

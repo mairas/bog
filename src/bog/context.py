@@ -1,11 +1,19 @@
 """A session's context: the scopes its working directory implies.
 
-The repo is named by the main worktree's remote as `owner/name`, or by the
-main worktree's directory name when it has no remote whose URL fits a scope.
-Every worktree of a repo shares its remotes and main worktree, so all of them
-name the same repo. Umbrellas come from config rules, languages and tools
-from build files. Git is read through its CLI, never over the network; a
-directory outside git gets no repo scope.
+A repo is named by the main worktree's path under home as `dir:~/<path>`, and
+also by its remote as `repo:owner/name` when it has one whose URL fits a
+scope: a keyed memory saved with both supersedes one saved before the repo
+gained its remote. Every worktree of a repo shares its remotes and main
+worktree, so all of them name the same repo. A directory outside git is named
+by its own path under home; one that does not exist is named by nothing. Paths
+are resolved through symlinks before they are made relative to the resolved
+home, so one folder reached two ways has one scope; a path outside home has
+none. Config aliases leave these scopes as found, so a keyed save reaches
+every key space the checkout has; they map old scopes to current ones in
+ranking, and in finding a repo's umbrella by owner. Umbrellas come from config
+rules, languages and tools from build files. Git is read through
+its CLI, never over the network; when git cannot run, there is no repo or dir
+scope.
 """
 
 from __future__ import annotations
@@ -24,7 +32,8 @@ from typing import cast
 from urllib.parse import urlsplit
 
 from bog.config import Config
-from bog.scopes import KEY_SPACE_PREFIXES, REPO_IDENTITY_RE, REPO_PREFIX, fold, normalize
+from bog.mask import scrub
+from bog.scopes import DIR_PREFIX, DIR_RE, KEY_SPACE_PREFIXES, REPO_IDENTITY_RE, REPO_PREFIX, fold, normalize
 from bog.store.index import SEARCH_LIMIT, Hit
 from bog.store.store import Store
 from bog.transcripts import effective_cwd
@@ -69,12 +78,13 @@ class Context:
     def boost(self, scope: Iterable[str]) -> float:
         """The multiplier for a memory's scope: its best match with the session."""
         own = {fold(s) for s in self.scopes}
+        current = {fold(self.aliases.get(s, s)) for s in own}
         best = NO_MATCH_BOOST
         for s in scope:
             if s == "everywhere":
                 best = max(best, EVERYWHERE_BOOST)
             elif s.startswith(KEY_SPACE_PREFIXES):
-                if fold(self.aliases.get(fold(s), s)) in own:
+                if fold(self.aliases.get(fold(s), s)) in current:
                     best = max(best, REPO_BOOST)
             elif fold(s) in own:
                 best = max(best, UMBRELLA_BOOST if s.startswith("umbrella:") else LANG_TOOL_BOOST)
@@ -104,23 +114,29 @@ def search(
 
 def detect(cwd: str | os.PathLike[str], config: Config) -> Context:
     directory = Path(effective_cwd(os.fspath(cwd)))
-    toplevel = _git(directory, "rev-parse", "--show-toplevel")
-    listing = _git(directory, "worktree", "list", "--porcelain")
+    toplevel: str | None = None
     main: Path | None = None
-    repo: str | None = None
-    if listing is not None:
-        first = listing.split("\n", 1)[0]
-        main = Path(first.removeprefix("worktree ")) if first.startswith("worktree ") else None
-        repo = _repo(directory, main, config)
+    found: list[str | None] = []
+    try:
+        toplevel = _git(directory, "rev-parse", "--show-toplevel")
+        listing = _git(directory, "worktree", "list", "--porcelain")
+        if listing is None:
+            found = [_dir_scope(directory, config.never_store)]
+        else:
+            first = listing.split("\n", 1)[0]
+            main = Path(first.removeprefix("worktree ")) if first.startswith("worktree ") else None
+            found = [_repo(directory, config), _dir_scope(main or directory, config.never_store)]
+    except _GitUnavailable:
+        pass
+    projects = [s for s in found if s is not None]
+    current = [config.aliases.get(fold(s), s) for s in projects]
     top = Path(toplevel.strip()) if toplevel else None
 
-    scopes: list[str] = []
-    if repo is not None:
-        scopes.append(repo)
-    scopes.extend(f"umbrella:{name}" for name in _umbrellas(config, repo, [directory, *([main] if main else [])]))
-    found = _build_scopes(_scan_dirs(directory, top))
-    scopes.extend(sorted(s for s in found if s.startswith("lang:")))
-    scopes.extend(sorted(s for s in found if s.startswith("tool:")))
+    scopes = list(projects)
+    scopes.extend(f"umbrella:{name}" for name in _umbrellas(config, current, [directory, *([main] if main else [])]))
+    built = _build_scopes(_scan_dirs(directory, top))
+    scopes.extend(sorted(s for s in built if s.startswith("lang:")))
+    scopes.extend(sorted(s for s in built if s.startswith("tool:")))
     return Context(tuple(scopes), config.aliases)
 
 
@@ -150,7 +166,12 @@ def remote_identity(url: str) -> str | None:
     return identity if REPO_IDENTITY_RE.fullmatch(identity) else None
 
 
+class _GitUnavailable(Exception):
+    """Git did not run, so whether the directory is in a repo is unknown."""
+
+
 def _git(directory: Path, *args: str) -> str | None:
+    """Git's output; None when git ran and failed, as outside a repo."""
     env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
     try:
         result = subprocess.run(
@@ -163,7 +184,7 @@ def _git(directory: Path, *args: str) -> str | None:
             check=False,
         )
     except (OSError, subprocess.TimeoutExpired):
-        return None
+        raise _GitUnavailable from None
     return result.stdout if result.returncode == 0 else None
 
 
@@ -179,26 +200,40 @@ def _remotes(directory: Path) -> dict[str, str]:
     return remotes
 
 
-def _repo(directory: Path, main: Path | None, config: Config) -> str | None:
+def _repo(directory: Path, config: Config) -> str | None:
     remotes = _remotes(directory)
-    identity: str | None = None
-    if remotes:
-        name = config.remote if config.remote in remotes else min(remotes)
-        identity = remote_identity(remotes[name])
-    if identity is None:
-        identity = normalize((main or directory).name.removesuffix(".git"))
-    if not REPO_IDENTITY_RE.fullmatch(identity):
+    if not remotes:
         return None
-    scope = REPO_PREFIX + identity
-    return config.aliases.get(fold(scope), scope)
+    name = config.remote if config.remote in remotes else min(remotes)
+    identity = remote_identity(remotes[name])
+    return None if identity is None else REPO_PREFIX + identity
+
+
+def _dir_scope(path: Path, never_store: Iterable[re.Pattern[str]]) -> str | None:
+    """`dir:~/<path>` of the resolved path under the resolved home; None
+    outside home, at home itself, for a path that fits no scope or holds
+    never_store text, or for a directory that does not exist, which a scope
+    would outlive."""
+    if not path.is_dir():
+        return None
+    try:
+        home = Path(os.path.realpath(Path.home()))
+    except RuntimeError:
+        return None
+    try:
+        relative = Path(os.path.realpath(path)).relative_to(home)
+    except ValueError:
+        return None
+    scope = normalize(DIR_PREFIX + relative.as_posix())
+    return scope if DIR_RE.fullmatch(scope) and scrub(scope, never_store) == scope else None
 
 
 def _forms(path: Path) -> set[Path]:
     return {path, Path(os.path.realpath(path))}
 
 
-def _umbrellas(config: Config, repo: str | None, dirs: Iterable[Path]) -> Iterator[str]:
-    identity = repo.removeprefix(REPO_PREFIX) if repo and repo.startswith(REPO_PREFIX) else ""
+def _umbrellas(config: Config, projects: Iterable[str], dirs: Iterable[Path]) -> Iterator[str]:
+    identity = next((p.removeprefix(REPO_PREFIX) for p in projects if p.startswith(REPO_PREFIX)), "")
     owner = fold(identity.split("/")[0]) if "/" in identity else None
     places = {form for d in dirs for form in _forms(d)}
     for umbrella in config.umbrellas:
