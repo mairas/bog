@@ -682,3 +682,42 @@ def test_directories_are_0700_and_files_0600_under_a_permissive_umask(
     assert set(modes) >= expected | {"index.sqlite-wal", "index.sqlite-shm"}
     wrong = {name: oct(mode) for name, mode in modes.items() if mode != (0o700 if (root / name).is_dir() else 0o600)}
     assert wrong == {}
+
+
+def test_invalidate_ends_a_current_memory_without_a_successor(store: Store, now: datetime) -> None:
+    a = store.save(learning("alpha", key="topic/x"), now)
+    gone = store.invalidate(a.id, now + timedelta(hours=1), now + timedelta(hours=2))
+    assert gone is not None and (gone.invalidated_at, gone.superseded_by) == (now + timedelta(hours=1), None)
+    assert reread(store, a) == gone
+    assert current_ids(store, "alpha") == []
+    assert ids_at(store, "alpha", now + timedelta(minutes=59)) == [a.id]
+    assert ids_at(store, "alpha", now + timedelta(hours=1)) == []
+    b = store.save(learning("alpha", key="topic/x"), now + timedelta(hours=3))
+    assert b.supersedes == (), "an invalidated memory no longer holds its key"
+
+
+def test_invalidate_leaves_a_memory_that_is_not_current(store: Store, now: datetime) -> None:
+    a = store.save(learning("alpha"), now)
+    b = store.supersede(a.id, learning("alpha"), now + timedelta(hours=1))
+    assert store.invalidate(a.id, now + timedelta(hours=2), now + timedelta(hours=2)) is None
+    assert reread(store, a).invalidated_at == b.created
+    assert store.invalidate(b.id, now + timedelta(hours=2), now + timedelta(hours=2)) is not None
+    assert store.invalidate(b.id, now + timedelta(hours=3), now + timedelta(hours=3)) is None
+    assert reread(store, b).invalidated_at == now + timedelta(hours=2)
+
+
+@pytest.mark.parametrize(
+    ("offset", "message"), [(timedelta(seconds=-1), "earlier than its created"), (timedelta(days=2), "later than now")]
+)
+def test_invalidate_refuses_a_time_outside_the_memory_s_life(
+    store: Store, now: datetime, offset: timedelta, message: str
+) -> None:
+    a = store.save(learning("alpha"), now)
+    with pytest.raises(StoreError, match=message):
+        store.invalidate(a.id, now + offset, now + timedelta(days=1))
+    assert reread(store, a) == a
+
+
+def test_invalidate_an_unknown_memory_is_refused(store: Store, now: datetime) -> None:
+    with pytest.raises(StoreError, match="no memory bog:7"):
+        store.invalidate(7, now, now)
