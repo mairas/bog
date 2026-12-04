@@ -23,13 +23,20 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/mask.py` | The write-path filters: credential masking and never-store withholding |
 | `src/bog/prompts.py` | Frozen, versioned prompt files and the registry that holds them to one text per version |
 | `src/bog/config.py` | The `~/.bog/config.toml` schema |
+| `src/bog/store/files.py` | Memory files: the frontmatter schema, reading and writing |
+| `src/bog/store/index.py` | The derived SQLite and FTS5 index, reconciled from the files |
+| `src/bog/store/store.py` | Writes under the store lock (ids, keys, supersession, restore) and reads, current or as of a time |
+| `src/bog/cli.py` | The `bog` command |
 
 ## Rules that later changes keep
 
-- **Every write passes through `mask.scrub`**, whatever its source: explicit saves, imports, summaries, extraction, failure-log details. Hosts, IP and email addresses, paths and URLs survive it; credentials do not, and text matching the user's `never_store` patterns becomes `[withheld]`. A change to the mask is pinned by the must-survive and must-redact corpus in `tests/test_mask.py`.
+- **Every write passes through `mask.scrub`**, whatever its source: explicit saves, imports, summaries, extraction, failure-log details. Hosts, IP and email addresses, paths and URLs survive it; credentials do not, and text matching the user's `never_store` patterns becomes `[withheld]`. Scopes are refused rather than scrubbed: each is a plain `repo:[<owner>/]<name>`, `umbrella:<name>`, `lang:<name>`, `tool:<name>` or `everywhere`, which no URL or credential fits, and `never_store` does not apply to them. A change to the mask is pinned by the must-survive and must-redact corpus in `tests/test_mask.py`.
 - **Every background model call goes through `claude.ask`.** It runs `claude -p` with no tools, MCP servers or settings sources, sets `BOG_WORKER=1` so bog's own hooks stay inert, and removes `ANTHROPIC_API_KEY`, which would override the subscription login. Quota, auth, unavailable and timeout raise `Abort`; the caller records nothing for that unit of work.
 - **A prompt version names one text.** A prompt file starts with `version: <name>` and a blank line. Changing the text means a new version; `prompts.freeze` refuses the old version with a new text.
 - **Interactive means entrypoint `cli` or `claude-desktop`.** A transcript with any other entrypoint, or none, is not a source.
+- **Memory files are the truth; `index.sqlite` is a cache** that readers reconcile from the files. `bog reindex` rebuilds it; deleting `index.sqlite` is safe only while no bog process runs, since one holding it open makes every other opener fail. A memory is immutable once written except for `superseded_by` and `invalidated_at`: an update writes a new memory that supersedes the head of the old one's chain. A memory listed in another's `supersedes` counts as superseded even when its own file was never marked. Writers hold the store's one `flock`; readers never take it.
+- **Frontmatter is read with PyYAML's `BaseLoader` and coerced field by field**, never with `safe_load`, which turns `no`, `0123` and `1.10` into other values.
+- **The store's directories are 0700 and its files 0600** whatever the caller's umask; the CLI also sets umask 077.
 - **Transcripts and the claude-mem archive are only read.**
 - **Token budgets become characters at 2.5 a token** (`transcripts.CHARS_PER_TOKEN`).
 
