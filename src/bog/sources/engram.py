@@ -117,6 +117,7 @@ class Observation:
 @dataclass
 class Result:
     selected: int = 0  # observations the run considered
+    skipped: int = 0  # observations unchanged since --since
     written: int = 0  # memories written, or that a dry run would write
     already: int = 0  # revisions already in the store
     invalidated: int = 0
@@ -167,7 +168,7 @@ def _read_only(path: Path) -> sqlite3.Connection:
 def copied(source: Path) -> Generator[Path]:
     """A consistent private copy of the database, removed afterwards."""
     if not source.is_file():
-        raise FileNotFoundError(f"no engram database at {source}")
+        raise EngramError(f"no engram database at {source}")
     with tempfile.TemporaryDirectory(prefix="bog-engram-") as directory:
         target = Path(directory) / "engram.db"
         try:
@@ -318,7 +319,7 @@ def import_engram(
     with copied(db_path) as copy:
         observations, top_id = read(copy)
     selected = [o for o in observations if since is None or o.changed >= since]
-    result = Result(selected=len(selected))
+    result = Result(selected=len(selected), skipped=len(observations) - len(selected))
     scopes: dict[int, str] = {}
     unmapped: Counter[str] = Counter()
     for o in selected:
