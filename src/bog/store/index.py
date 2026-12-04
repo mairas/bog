@@ -292,6 +292,10 @@ class Index:
         )
         self._file_row(path, st, sha, memory.id, None)
 
+    def path(self, memory_id: int) -> Path | None:
+        row = self.db.execute("SELECT path FROM memories WHERE id = ?", (memory_id,)).fetchone()
+        return None if row is None else self.memories_dir / row[0]
+
     def get(self, memory_id: int) -> Memory | None:
         row = self.db.execute("SELECT text FROM memories WHERE id = ?", (memory_id,)).fetchone()
         return None if row is None else parse(row[0])

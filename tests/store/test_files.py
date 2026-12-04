@@ -119,6 +119,8 @@ BROKEN = {
     "written_at: 2026-03-10T12:00:00Z\nsource: {type: explicit}\nsupersedes: [99999999999999999999]\n---\n",
     "created before year 1 in UTC": "---\nid: 1\nkind: note\ntitle: x\ncreated: 0001-01-01T00:00:00+01:00\n"
     "written_at: 2026-03-10T12:00:00Z\nsource: {type: explicit}\n---\n",
+    "url scope": "---\nid: 1\nkind: note\ntitle: x\ncreated: 2026-03-10T12:00:00Z\n"
+    "written_at: 2026-03-10T12:00:00Z\nsource: {type: explicit}\nscope: ['repo:https://git.example/a/x']\n---\n",
     "created after year 9999 in UTC": "---\nid: 1\nkind: note\ntitle: x\ncreated: 9999-12-31T23:00:00-05:00\n"
     "written_at: 2026-03-10T12:00:00Z\nsource: {type: explicit}\n---\n",
 }
@@ -128,6 +130,18 @@ BROKEN = {
 def test_a_broken_file_is_refused_with_a_reason(text: str) -> None:
     with pytest.raises(MemoryFileError):
         parse(text)
+
+
+def test_a_refused_scope_is_reported_masked() -> None:
+    token = "ghp_" + "a1B2c3D4e5" * 3 + "f6G7h8"
+    text = (
+        "---\nid: 1\nkind: note\ntitle: x\ncreated: 2026-03-10T12:00:00Z\n"
+        f"written_at: 2026-03-10T12:00:00Z\nsource: {{type: explicit}}\nscope: ['repo:https://u:{token}@git.example/a/x']\n---\n"
+    )
+    with pytest.raises(MemoryFileError) as error:
+        parse(text)
+    assert "scope" in str(error.value)
+    assert token not in str(error.value)
 
 
 def test_the_filename_is_the_id_and_a_slug_of_the_title() -> None:
