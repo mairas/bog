@@ -7,7 +7,7 @@ from typing import cast
 
 import pytest
 
-from bog import claude
+from bog import claude, config
 from bog.claude import Abort, Answer, Invalid, ask, reply_object
 from tests.conftest import StubClaude
 
@@ -73,6 +73,16 @@ def test_the_call_is_isolated(claude_stub: StubClaude, monkeypatch: pytest.Monke
     assert tree and all(mode in ("0o700", "0o600") for mode in tree.values()), "every temp file is private"
     assert claude_stub.tmp_entries() == [], "temporary files are removed"
     assert os.environ["ANTHROPIC_API_KEY"], "the caller's environment is untouched"
+
+
+def test_a_job_runs_on_its_configured_model(claude_stub: StubClaude, work: Path) -> None:
+    path = work / "config.toml"
+    path.write_text('[models]\nrecall = "claude-recall-test"\n')
+    claude_stub.queue("{}")
+    ask("S", "M", reply_object, config.load(path).models.recall)
+    argv = cast(list[str], claude_stub.calls()[0]["argv"])
+    assert argv[:3] == ["-p", "--model", "claude-recall-test"]
+    assert argv[5:] == ISOLATION
 
 
 # --- failures that stop the run ----------------------------------------------------
