@@ -350,6 +350,10 @@ class Index:
         )
         return [parse(text) for (text,) in rows]
 
+    def history(self) -> list[Memory]:
+        """Every memory, current or not, by id."""
+        return [parse(text) for (text,) in self.db.execute("SELECT text FROM memories ORDER BY id")]
+
     def key_holders(self, key: str, key_spaces: tuple[str, ...]) -> list[Memory]:
         """The current memories holding a key in any of the key spaces, newest first."""
         rows = self.db.execute(

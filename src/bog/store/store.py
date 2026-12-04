@@ -93,6 +93,19 @@ class StoreError(ValueError):
     """A write the store refuses."""
 
 
+class OutOfOrder(StoreError):
+    """An in-order write whose valid time is earlier than a head it would
+    supersede, in any of its key spaces; `head` is the latest such. Written
+    anyway, it would be superseded on arrival while the head's predecessor
+    stayed valid until the head: two memories at once in between."""
+
+    def __init__(self, head: Memory, created: datetime) -> None:
+        super().__init__(
+            f"created {format_time(created)} is earlier than bog:{head.id}'s {format_time(head.created)}, the head"
+        )
+        self.head = head
+
+
 class StoreWarning(UserWarning):
     """A write that landed, with something its caller should know."""
 
@@ -161,6 +174,11 @@ class Store:
         self.index.reconcile()
         return self.index.memories(at, kind)
 
+    def history(self) -> list[Memory]:
+        """Every memory, current or not."""
+        self.index.reconcile()
+        return self.index.history()
+
     def status(self) -> Status:
         self.index.reconcile()
         memories, current = self.index.counts()
@@ -168,18 +186,19 @@ class Store:
 
     # Writing
 
-    def save(self, draft: Draft, now: datetime) -> Memory:
-        """Write a memory; one with a held key supersedes its holders."""
+    def save(self, draft: Draft, now: datetime, *, in_order: bool = False) -> Memory:
+        """Write a memory; one with a held key supersedes its holders. In
+        order, one earlier than any of those holders is refused with OutOfOrder."""
         draft = self._checked(draft, now)
         with self._lock():
             self.index.reconcile()
-            return self._write(draft, None, now)
+            return self._write(draft, None, now, in_order)
 
-    def supersede(self, old_id: int, draft: Draft, now: datetime) -> Memory:
+    def supersede(self, old_id: int, draft: Draft, now: datetime, *, in_order: bool = False) -> Memory:
         draft = self._checked(draft, now)
         with self._lock():
             self.index.reconcile()
-            return self._write(draft, old_id, now)
+            return self._write(draft, old_id, now, in_order)
 
     def revise(self, old_id: int, changes: Changes, now: datetime) -> Memory:
         """Supersede the head of a memory's chain with the head plus the
@@ -230,6 +249,13 @@ class Store:
                 raise StoreError(f"the invalidation time is earlier than its created: {format_time(at)}")
             self._mark_superseded(memory_id, None, at)
             return self.index.get(memory_id)
+
+    def reserve(self, below: int) -> None:
+        """Never allocate an id below this one."""
+        with self._lock():
+            counter = self.root / STATE_DIR / COUNTER_FILE
+            if self._counter(counter) < below:
+                write_atomic(counter, f"{below}\n")
 
     def reindex(self) -> int:
         """Rebuild the index from the files; the number of memories indexed."""
@@ -289,7 +315,7 @@ class Store:
             raise StoreError(f"source.type must be one of {', '.join(LAYERS)}")
         return draft
 
-    def _write(self, draft: Draft, target: int | None, now: datetime) -> Memory:
+    def _write(self, draft: Draft, target: int | None, now: datetime, in_order: bool = False) -> Memory:
         """With the lock held and the index reconciled. A keyed save
         supersedes the key's holder in each of its key spaces."""
         heads = [] if target is None else [self._head(target)]
@@ -301,6 +327,9 @@ class Store:
             if not heads:
                 heads = holders
         created = now if draft.created is None else draft.created
+        later = [h for h in heads if created < h.created]
+        if in_order and later:
+            raise OutOfOrder(max(later, key=lambda h: (h.created, h.id)), created)
         memory = Memory(
             id=self._next_id(),
             kind=draft.kind,
@@ -317,7 +346,6 @@ class Store:
         )
         # A tie goes to the new write: it is the later word on the matter.
         memory = replace(memory, supersedes=tuple(sorted(h.id for h in heads if created >= h.created)))
-        later = [h for h in heads if created < h.created]
         if later:
             # It lost the race to a later memory, or was backdated behind one.
             # It ends at the earliest, which takes over its key there; the chain
@@ -393,14 +421,17 @@ class Store:
     def _next_id(self) -> int:
         """Never reused: the counter only rises, and stays above every indexed id."""
         counter = self.root / STATE_DIR / COUNTER_FILE
+        memory_id = max(self._counter(counter), self.index.max_id() + 1)
+        if memory_id > MAX_ID:
+            raise StoreError(f"no ids left: the next id {memory_id} is past {MAX_ID}")
+        write_atomic(counter, f"{memory_id + 1}\n")
+        return memory_id
+
+    def _counter(self, counter: Path) -> int:
         try:
             text = counter.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             text = "1"
         if not text.isascii() or not text.isdigit():
             raise StoreError(f"{counter} does not hold a number: {text!r}")
-        memory_id = max(int(text), self.index.max_id() + 1)
-        if memory_id > MAX_ID:
-            raise StoreError(f"no ids left: the next id {memory_id} is past {MAX_ID}")
-        write_atomic(counter, f"{memory_id + 1}\n")
-        return memory_id
+        return int(text)
