@@ -1,0 +1,434 @@
+from __future__ import annotations
+
+import os
+import shutil
+import subprocess
+from collections.abc import Iterator
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import pytest
+
+from bog import context
+from bog.config import Config, Umbrella, load
+from bog.context import Context, detect, remote_identity, search
+from bog.store.index import Hit
+from bog.store.store import Draft, Store
+
+
+@pytest.fixture(autouse=True)
+def git_env(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HOME", str(work / "home"))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test Author")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "author@example.com")
+
+
+def git(cwd: Path, *args: str) -> None:
+    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+
+
+def repo(path: Path, **remotes: str) -> Path:
+    path.mkdir(parents=True)
+    git(path, "init", "-q", "-b", "main")
+    for name, url in remotes.items():
+        git(path, "remote", "add", name, url)
+    git(path, "commit", "-q", "--allow-empty", "-m", "start")
+    return path
+
+
+# Deeper than any recursive parser's stack.
+DEEP = 100_000
+
+
+def touch(path: Path, text: str = "") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text)
+
+
+def test_each_project_in_a_fixture_tree_gets_its_scopes(work: Path) -> None:
+    client = work / "client-a"
+    config = Config(
+        umbrellas=(Umbrella("client-a", paths=(client,)), Umbrella("hobby", owners=("Example-Org",))),
+        aliases={"recall-eval": "example-org/bog"},
+    )
+
+    widget = repo(client / "widget", origin="git@git.example:client-a/widget.git")
+    touch(widget / "pyproject.toml", '[project]\nname = "widget"\n')
+    touch(widget / "uv.lock")
+
+    tool = repo(work / "src" / "tool", origin="https://git.example/example-org/tool.git")
+    touch(tool / "package.json", '{"devDependencies": {"typescript": "^5"}}')
+    git(tool, "worktree", "add", "-q", str(work / "elsewhere" / "tool-feature"))
+
+    firmware = repo(work / "src" / "gauge", origin="ssh://git@git.example:2222/other-org/gauge")
+    touch(firmware / "firmware" / "platformio.ini", "[env:esp32]\n")
+    touch(firmware / "board" / "gauge.kicad_pro", "{}")
+    touch(firmware / "tools" / "deep" / "go.mod", "module x\n")
+    touch(firmware / ".venv" / "go.mod")
+    touch(firmware / "web" / "Cargo.toml")
+    (firmware / "web" / "src").mkdir()
+
+    eval_repo = repo(work / "src" / "recall-eval")
+    touch(eval_repo / "pyproject.toml", "[tool.uv]\npackage = false\n")
+
+    scratch = client / "notes"
+    scratch.mkdir()
+    plain = work / "plain"
+    plain.mkdir()
+
+    expected = {
+        widget: ("repo:client-a/widget", "umbrella:client-a", "lang:python", "tool:uv"),
+        widget / "src": ("repo:client-a/widget", "umbrella:client-a", "lang:python", "tool:uv"),
+        tool: ("repo:example-org/tool", "umbrella:hobby", "lang:javascript", "lang:typescript"),
+        work / "elsewhere" / "tool-feature": ("repo:example-org/tool", "umbrella:hobby"),
+        firmware: ("repo:other-org/gauge", "lang:cpp", "lang:rust", "tool:cargo", "tool:kicad", "tool:platformio"),
+        firmware / "web" / "src": (
+            "repo:other-org/gauge",
+            "lang:cpp",
+            "lang:rust",
+            "tool:cargo",
+            "tool:kicad",
+            "tool:platformio",
+        ),
+        firmware / "tools" / "deep": (
+            "repo:other-org/gauge",
+            "lang:cpp",
+            "lang:go",
+            "lang:rust",
+            "tool:cargo",
+            "tool:kicad",
+            "tool:platformio",
+        ),
+        eval_repo: ("repo:example-org/bog", "umbrella:hobby", "lang:python", "tool:uv"),
+        scratch: ("umbrella:client-a",),
+        plain: (),
+    }
+    (widget / "src").mkdir()
+    assert {d: detect(d, config).scopes for d in expected} == expected
+
+
+def test_two_worktrees_of_one_repo_name_the_same_repo(work: Path) -> None:
+    main = repo(work / "main-checkout")
+    git(main, "worktree", "add", "-q", str(work / "feature-checkout"))
+    assert detect(main, Config()).scopes == ("repo:main-checkout",)
+    assert detect(work / "feature-checkout", Config()).scopes == ("repo:main-checkout",)
+
+
+def test_a_deleted_worktree_stands_for_its_parent_repo(work: Path) -> None:
+    main = repo(work / "widget", origin="git@git.example:example-org/widget.git")
+    git(main, "worktree", "add", "-q", str(main / ".worktrees" / "feat"))
+    shutil.rmtree(main / ".worktrees" / "feat")
+    assert detect(main / ".worktrees" / "feat", Config()).scopes == ("repo:example-org/widget",)
+
+
+def test_a_missing_directory_gets_only_path_rules(work: Path) -> None:
+    config = Config(umbrellas=(Umbrella("client-a", paths=(work / "client-a",)),))
+    assert detect(work / "client-a" / "gone", config).scopes == ("umbrella:client-a",)
+    assert detect(work / "gone", config).scopes == ()
+
+
+def test_origin_wins_among_several_remotes_unless_configured(work: Path) -> None:
+    fork = repo(
+        work / "widget",
+        upstream="https://git.example/example-org/widget",
+        origin="https://git.example/fork-owner/widget",
+    )
+    assert detect(fork, Config()).scopes == ("repo:fork-owner/widget",)
+    assert detect(fork, Config(remote="upstream")).scopes == ("repo:example-org/widget",)
+
+
+def test_without_the_preferred_remote_the_first_by_name_is_used(work: Path) -> None:
+    single = repo(work / "single", upstream="https://git.example/example-org/single")
+    several = repo(
+        work / "several",
+        zeta="https://git.example/zeta-org/several",
+        beta="https://git.example/beta-org/several",
+    )
+    assert detect(single, Config()).scopes == ("repo:example-org/single",)
+    assert detect(several, Config()).scopes == ("repo:beta-org/several",)
+
+
+def test_a_remote_that_fits_no_scope_falls_back_to_the_directory_name(work: Path) -> None:
+    local = repo(work / "widget", origin="/srv/git/widget.git")
+    odd = repo(work / "odd", origin="https://git.example/example-org/wid get")
+    assert detect(local, Config()).scopes == ("repo:widget",)
+    assert detect(odd, Config()).scopes == ("repo:odd",)
+
+
+@pytest.mark.parametrize(
+    "url", ["ssh://[git@host.invalid]/owner/repo", "https://[bad/owner/repo", "https://[foo]/owner/repo"]
+)
+def test_a_remote_url_that_cannot_be_parsed_falls_back_to_the_directory_name(work: Path, url: str) -> None:
+    widget = repo(work / "client-a" / "widget", origin=url)
+    touch(widget / "go.mod", "module widget\n")
+    config = Config(umbrellas=(Umbrella("client-a", paths=(work / "client-a",)),))
+    assert detect(widget, config).scopes == ("repo:widget", "umbrella:client-a", "lang:go")
+
+
+def test_a_directory_name_that_fits_no_scope_gives_no_repo(work: Path) -> None:
+    assert detect(repo(work / "two words"), Config()).scopes == ()
+
+
+def test_a_detached_checkout_keeps_its_repo(work: Path) -> None:
+    main = repo(work / "widget", origin="git@git.example:example-org/widget.git")
+    git(main, "checkout", "-q", "--detach")
+    assert detect(main, Config()).scopes == ("repo:example-org/widget",)
+
+
+def test_a_bare_repository_and_its_worktree_name_the_repo(work: Path) -> None:
+    bare = work / "widget.git"
+    git(work, "init", "-q", "--bare", str(bare))
+    assert detect(bare, Config()).scopes == ("repo:widget",)
+    git(bare, "remote", "add", "origin", "git@git.example:example-org/widget.git")
+    git(bare, "worktree", "add", "-q", "--orphan", str(work / "widget-main"))
+    touch(work / "widget-main" / "go.mod", "module widget\n")
+    assert detect(bare, Config()).scopes == ("repo:example-org/widget",)
+    assert detect(work / "widget-main", Config()).scopes == ("repo:example-org/widget", "lang:go")
+
+
+def test_an_alias_rewrites_the_remote_identity(work: Path) -> None:
+    renamed = repo(work / "widget", origin="https://git.example/example-org/old-widget")
+    config = Config(aliases={"example-org/old-widget": "example-org/widget"})
+    assert detect(renamed, config).scopes == ("repo:example-org/widget",)
+
+
+def test_an_alias_matches_a_remote_in_any_letter_case(work: Path) -> None:
+    renamed = repo(work / "renamed", origin="https://git.example/Example-Org/Old-Widget")
+    kept = repo(work / "kept", origin="https://git.example/Example-Org/Widget")
+    config = Config(aliases={"example-org/old-widget": "example-org/widget"})
+    assert detect(renamed, config).scopes == ("repo:example-org/widget",)
+    assert detect(kept, config).scopes == ("repo:Example-Org/Widget",)
+
+
+def test_git_location_variables_do_not_redirect_detection(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    widget = repo(work / "widget", origin="https://git.example/example-org/widget")
+    other = repo(work / "other", origin="https://git.example/other-org/other")
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_WORK_TREE", str(other))
+    monkeypatch.setenv("GIT_COMMON_DIR", str(other / ".git"))
+    assert detect(widget, Config()).scopes == ("repo:example-org/widget",)
+
+
+def stub_git(work: Path, monkeypatch: pytest.MonkeyPatch, script: str | None) -> None:
+    """A PATH holding only a `git` running the script, or no git at all."""
+    bin_dir = work / "stub-bin"
+    bin_dir.mkdir()
+    if script is not None:
+        stub = bin_dir / "git"
+        stub.write_text(f"#!/bin/sh\n{script}\n")
+        stub.chmod(0o700)
+    monkeypatch.setenv("PATH", str(bin_dir))
+
+
+def test_without_git_only_path_rules_and_build_files_apply(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    widget = repo(work / "client-a" / "widget", origin="https://git.example/example-org/widget")
+    touch(widget / "go.mod", "module widget\n")
+    stub_git(work, monkeypatch, None)
+    config = Config(umbrellas=(Umbrella("client-a", paths=(work / "client-a",)),))
+    assert detect(widget, config).scopes == ("umbrella:client-a", "lang:go")
+
+
+def test_a_git_that_outlasts_the_timeout_gives_no_repo(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    widget = repo(work / "widget", origin="https://git.example/example-org/widget")
+    touch(widget / "go.mod", "module widget\n")
+    # exec, so the timeout kills the process holding the output pipes.
+    stub_git(work, monkeypatch, "exec /bin/sleep 30")
+    monkeypatch.setattr(context, "GIT_TIMEOUT_S", 0.2)
+    assert detect(widget, Config()).scopes == ("lang:go",)
+
+
+def test_an_umbrella_path_matches_through_a_symlink(work: Path) -> None:
+    (work / "real").mkdir()
+    (work / "link").symlink_to(work / "real")
+    project = work / "real" / "project"
+    project.mkdir()
+    config = Config(umbrellas=(Umbrella("client-a", paths=(work / "link",)),))
+    assert detect(project, config).scopes == ("umbrella:client-a",)
+    assert detect(work / "link" / "project", config).scopes == ("umbrella:client-a",)
+
+
+def test_a_worktree_outside_an_umbrella_path_takes_its_main_checkouts_umbrella(work: Path) -> None:
+    main = repo(work / "client-a" / "widget")
+    git(main, "worktree", "add", "-q", str(work / "trees" / "widget-feat"))
+    config = Config(umbrellas=(Umbrella("client-a", paths=(work / "client-a",)),))
+    assert detect(work / "trees" / "widget-feat", config).scopes == ("repo:widget", "umbrella:client-a")
+
+
+def test_a_directory_without_git_still_reads_its_build_files(work: Path) -> None:
+    touch(work / "scratch" / "Cargo.toml")
+    assert detect(work / "scratch", Config()).scopes == ("lang:rust", "tool:cargo")
+
+
+@pytest.mark.parametrize(
+    ("name", "content", "scopes"),
+    [
+        ("pyproject.toml", b"[tool.uv]\n\xff\xfe\n", ("lang:python",)),
+        ("pyproject.toml", b"[tool.uv\n", ("lang:python",)),
+        ("pyproject.toml", b"[project]\nname = 'x'\n", ("lang:python",)),
+        ("package.json", b'{"dependencies": {"typescript": "5"}, \xff}', ("lang:javascript",)),
+        ("package.json", b"[1, 2]", ("lang:javascript",)),
+        ("package.json", b'{"dependencies": ["typescript"]}', ("lang:javascript",)),
+        ("package.json", b'{"dependencies": {"typescript": "5"}}', ("lang:javascript", "lang:typescript")),
+        ("pyproject.toml", b"x = " + b"[" * DEEP + b"]" * DEEP + b"\n", ("lang:python",)),
+        ("pyproject.toml", b"x = " + b"1" * 5000 + b"\n", ("lang:python",)),
+        ("package.json", b'{"x": ' + b"[" * DEEP + b"]" * DEEP + b"}", ("lang:javascript",)),
+    ],
+)
+def test_a_build_file_that_cannot_be_read_still_names_its_language(
+    work: Path, name: str, content: bytes, scopes: tuple[str, ...]
+) -> None:
+    (work / name).write_bytes(content)
+    assert detect(work, Config()).scopes == scopes
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads any file")
+def test_an_unreadable_build_file_still_names_its_language(work: Path) -> None:
+    path = work / "pyproject.toml"
+    path.write_text("[tool.uv]\n")
+    path.chmod(0)
+    try:
+        assert detect(work, Config()).scopes == ("lang:python",)
+    finally:
+        path.chmod(0o600)
+
+
+@pytest.mark.parametrize(
+    ("url", "identity"),
+    [
+        ("git@git.example:example-org/widget.git", "example-org/widget"),
+        ("git.example:example-org/widget", "example-org/widget"),
+        ("ssh://git@git.example:2222/example-org/widget.git", "example-org/widget"),
+        ("https://git.example/example-org/widget", "example-org/widget"),
+        ("https://git.example/example-org/widget.git/", "example-org/widget"),
+        ("https://deploy@git.example/example-org/widget.git", "example-org/widget"),
+        ("git://git.example/example-org/widget.git", "example-org/widget"),
+        ("https://git.example/group/subgroup/widget.git", "subgroup/widget"),
+        ("https://git.example/widget.git", "widget"),
+        ("https://git.example/", None),
+        ("https://git.example/example-org/wid%20get", None),
+        ("https://git.example/example-org/.hidden", None),
+        ("https://git.example/example-org/.git", None),
+        ("/srv/git/widget.git", None),
+        ("file:///srv/git/widget.git", None),
+        ("../widget", None),
+        ("", None),
+        ("ssh://[git@host.invalid]/owner/repo", None),
+        ("https://[bad/owner/repo", None),
+        ("https://[foo]/owner/repo", None),
+    ],
+)
+def test_a_remote_url_becomes_owner_and_name(url: str, identity: str | None) -> None:
+    assert remote_identity(url) == identity
+
+
+@pytest.fixture
+def store(work: Path) -> Iterator[Store]:
+    with Store(work / "store") as s:
+        yield s
+
+
+def save(store: Store, now: datetime, title: str, *scope: str, body: str = "") -> int:
+    return store.save(Draft("learning", title, "A summary", body, scope), now).id
+
+
+SESSION = Context(
+    ("repo:example-org/bog", "umbrella:client-a", "lang:python", "tool:uv"),
+    aliases={"recall-eval": "example-org/bog"},
+)
+
+
+def ids(hits: list[Hit]) -> list[int]:
+    return [h.memory.id for h in hits]
+
+
+def test_an_exact_repo_memory_ranks_above_an_equal_everywhere_memory(store: Store, now: datetime) -> None:
+    repo_id = save(store, now, "Retry the flaky upload", "repo:example-org/bog")
+    everywhere_id = save(store, now + timedelta(minutes=1), "Retry the flaky upload", "everywhere")
+    assert ids(store.search("flaky upload")) == [everywhere_id, repo_id]
+    assert ids(search(store, "flaky upload", SESSION)) == [repo_id, everywhere_id]
+
+
+def test_scope_tiers_order_equal_matches(store: Store, now: datetime) -> None:
+    scopes = [
+        ("repo:other-org/other",),
+        (),
+        ("everywhere",),
+        ("lang:python", "repo:other-org/other"),
+        ("umbrella:client-a",),
+        ("repo:Example-Org/Bog",),
+    ]
+    saved = [save(store, now + timedelta(minutes=i), "Pin the toolchain", *s) for i, s in enumerate(scopes)]
+    unmatched, unscoped, everywhere, lang, umbrella, repo = saved
+    assert ids(search(store, "toolchain", SESSION)) == [repo, umbrella, lang, everywhere, unscoped, unmatched]
+
+
+def test_an_alias_makes_an_old_identity_an_exact_repo_match(store: Store, now: datetime) -> None:
+    old = save(store, now, "Freeze the eval prompts", "repo:recall-eval")
+    everywhere = save(store, now + timedelta(minutes=1), "Freeze the eval prompts", "everywhere")
+    assert ids(search(store, "eval prompts", SESSION)) == [old, everywhere]
+
+
+def test_an_alias_matches_a_memory_scope_in_any_letter_case(store: Store, now: datetime) -> None:
+    old = save(store, now, "Freeze the eval prompts", "repo:Recall-Eval")
+    everywhere = save(store, now + timedelta(minutes=1), "Freeze the eval prompts", "everywhere")
+    assert ids(search(store, "eval prompts", SESSION)) == [old, everywhere]
+
+
+def test_a_twice_renamed_repos_oldest_identity_ranks_as_exact_repo(work: Path, store: Store, now: datetime) -> None:
+    path = work / "config.toml"
+    path.write_text(
+        '[aliases]\nfirst-name = "example-org/second-name"\n"example-org/second-name" = "example-org/bog"\n'
+    )
+    session = Context(("repo:example-org/bog",), load(path).aliases)
+    oldest = save(store, now, "Freeze the eval prompts", "repo:first-name")
+    everywhere = save(store, now + timedelta(minutes=1), "Freeze the eval prompts", "everywhere")
+    assert ids(search(store, "eval prompts", session)) == [oldest, everywhere]
+
+
+def test_a_strong_unmatched_memory_is_still_returned_first(store: Store, now: datetime) -> None:
+    weak = save(store, now, "Something else", "repo:example-org/bog", body="mentions the gasket once")
+    strong = save(store, now, "Gasket gasket torque", "repo:other-org/other")
+    assert ids(search(store, "gasket torque", SESSION)) == [strong, weak]
+
+
+def test_the_boost_reaches_past_the_unboosted_limit(store: Store, now: datetime) -> None:
+    repo = save(store, now, "Rotate logs", "repo:example-org/bog", body="rotate weekly")
+    everywhere = save(store, now, "Rotate logs rotate", "everywhere")
+    assert ids(store.search("rotate", limit=1)) == [everywhere]
+    assert ids(search(store, "rotate", SESSION, limit=1)) == [repo]
+
+
+def test_the_floor_drops_weak_hits_before_the_cut(store: Store, now: datetime) -> None:
+    weak = [
+        save(store, now + timedelta(minutes=i), f"Note {i}", "repo:example-org/bog", body="gasket") for i in range(3)
+    ]
+    strong = [
+        save(store, now + timedelta(minutes=10 + i), f"Gasket torque {i}", "repo:other-org/other", body="torque")
+        for i in range(2)
+    ]
+    rank = {h.memory.id: h.rank for h in store.search("gasket")}
+    floor = (rank[weak[0]] + rank[strong[0]]) / 2
+    assert ids(search(store, "gasket", SESSION, limit=2)) == weak[2:0:-1]
+    assert sorted(ids(search(store, "gasket", SESSION, limit=2, floor=floor))) == strong
+    assert all(h.rank <= floor for h in search(store, "gasket", SESSION, floor=floor))
+    assert search(store, "gasket", SESSION, floor=rank[strong[0]] * 2) == []
+
+
+def test_a_hit_at_the_floor_passes(store: Store, now: datetime) -> None:
+    only = save(store, now, "Prefer the wired link", "everywhere")
+    (hit,) = store.search("wired link")
+    assert ids(search(store, "wired link", SESSION, floor=hit.rank)) == [only]
+
+
+def test_the_hits_keep_their_bm25_rank(store: Store, now: datetime) -> None:
+    save(store, now, "Prefer the wired link", "repo:example-org/bog")
+    plain = store.search("wired link")
+    assert [h.rank for h in search(store, "wired link", SESSION)] == [h.rank for h in plain]
+
+
+def test_detect_carries_the_configured_aliases(work: Path) -> None:
+    config = Config(aliases={"recall-eval": "example-org/bog"})
+    assert dict(detect(work, config).aliases) == {"recall-eval": "example-org/bog"}

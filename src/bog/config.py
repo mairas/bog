@@ -4,6 +4,7 @@ A missing file, table or key takes its default. An unknown key, or a value
 of the wrong shape, is refused with the file and the key named.
 
     never_store = ['(?i)acme corp']   # regexes, single-quoted; matching text is withheld
+    remote = "origin"                 # the remote that names a repo with several
 
     [models]                          # the model each background job runs on
     summary = "haiku"
@@ -14,8 +15,9 @@ of the wrong shape, is refused with the file and the key named.
     paths = ["~/work/acme"]           # repos under these directories
     owners = ["acme-corp"]            # repos whose remote these owners hold
 
-    [aliases]                         # an old repo identity and the current one
-    "old-name" = "owner/new-name"
+    [aliases]                         # an old repo identity and the current one,
+    "old-name" = "owner/new-name"     # each [<owner>/]<name>, in any letter case;
+                                      # chains are followed, a cycle is refused
 
     [recall]
     mode = "worker"                   # worker or sync
@@ -30,6 +32,7 @@ of the wrong shape, is refused with the file and the key named.
 
 from __future__ import annotations
 
+import math
 import re
 import tomllib
 from collections.abc import Iterable, Mapping
@@ -42,6 +45,8 @@ RecallMode = Literal["worker", "sync"]
 RECALL_MODES: tuple[RecallMode, ...] = ("worker", "sync")
 # An umbrella's name becomes the scope umbrella:<name>.
 UMBRELLA_NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*")
+# An alias's identities become scopes repo:[<owner>/]<name>.
+REPO_IDENTITY_RE = re.compile(rf"(?:{UMBRELLA_NAME_RE.pattern}/)?{UMBRELLA_NAME_RE.pattern}")
 
 
 @dataclass(frozen=True)
@@ -78,6 +83,7 @@ class Config:
     never_store: tuple[re.Pattern[str], ...] = ()
     umbrellas: tuple[Umbrella, ...] = ()
     aliases: Mapping[str, str] = field(default_factory=dict[str, str])
+    remote: str = "origin"
     recall: Recall = Recall()
 
 
@@ -112,12 +118,13 @@ def load(path: Path) -> Config:
 
 
 def _config(data: dict[str, object]) -> Config:
-    _known(data, ("never_store", "models", "umbrellas", "aliases", "recall"), "")
+    _known(data, ("never_store", "models", "umbrellas", "aliases", "remote", "recall"), "")
     return Config(
         models=_models(data.get("models", {})),
         never_store=_patterns(data.get("never_store", [])),
         umbrellas=_umbrellas(data.get("umbrellas", {})),
         aliases=_aliases(data.get("aliases", {})),
+        remote=_string(data.get("remote", "origin"), "remote"),
         recall=_recall(data.get("recall", {})),
     )
 
@@ -213,7 +220,31 @@ def _umbrellas(value: object) -> tuple[Umbrella, ...]:
 
 
 def _aliases(value: object) -> dict[str, str]:
-    return {old: _string(new, f"aliases.{old}") for old, new in _table(value, "aliases").items()}
+    """Casefolded old identities, each mapped to the end of its chain, so that
+    one lookup reaches the current identity of a repo renamed several times."""
+    aliases: dict[str, str] = {}
+    for old, new in _table(value, "aliases").items():
+        if not REPO_IDENTITY_RE.fullmatch(old):
+            raise ConfigError(f"alias {old!r} must be [<owner>/]<name>")
+        new = _string(new, f"aliases.{old}")
+        if not REPO_IDENTITY_RE.fullmatch(new):
+            raise ConfigError(f"aliases.{old} must be [<owner>/]<name>")
+        if old.casefold() in aliases:
+            raise ConfigError(f"alias {old.casefold()!r} is given twice")
+        aliases[old.casefold()] = new
+    return {old: _alias_target(aliases, old) for old in aliases}
+
+
+def _alias_target(aliases: Mapping[str, str], old: str) -> str:
+    chain = [old]
+    target = aliases[old]
+    while (key := target.casefold()) in aliases:
+        if key in chain:
+            cycle = [*chain[chain.index(key) :], key]
+            raise ConfigError(f"aliases form a cycle: {' -> '.join(cycle)}")
+        chain.append(key)
+        target = aliases[key]
+    return target
 
 
 def _recall(value: object) -> Recall:
@@ -230,7 +261,9 @@ def _recall(value: object) -> Recall:
             raise ConfigError(f"recall.{key} must be true or false")
         flags[key] = flag
     floor = table.get("floor")
-    if floor is not None and (not isinstance(floor, (int, float)) or isinstance(floor, bool)):
+    if floor is not None and (
+        not isinstance(floor, (int, float)) or isinstance(floor, bool) or not math.isfinite(floor)
+    ):
         raise ConfigError("recall.floor must be a number")
     every = table.get("requery_every")
     return Recall(

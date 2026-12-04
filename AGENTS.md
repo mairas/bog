@@ -26,6 +26,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/store/files.py` | Memory files: the frontmatter schema, reading and writing |
 | `src/bog/store/index.py` | The derived SQLite and FTS5 index, reconciled from the files |
 | `src/bog/store/store.py` | Writes under the store lock (ids, keys, supersession, restore) and reads, current or as of a time |
+| `src/bog/context.py` | A session's context: the scopes its directory implies (repo from git, umbrellas from config, languages and tools from build files), and search reranked by scope match |
 | `src/bog/cli.py` | The `bog` command |
 
 ## Rules that later changes keep
@@ -36,6 +37,8 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 - **Interactive means entrypoint `cli` or `claude-desktop`.** A transcript with any other entrypoint, or none, is not a source.
 - **Memory files are the truth; `index.sqlite` is a cache** that readers reconcile from the files. `bog reindex` rebuilds it; deleting `index.sqlite` is safe only while no bog process runs, since one holding it open makes every other opener fail. A memory is immutable once written except for `superseded_by` and `invalidated_at`: an update writes a new memory that supersedes the head of the old one's chain. A memory listed in another's `supersedes` counts as superseded even when its own file was never marked. Writers hold the store's one `flock`; readers never take it.
 - **Frontmatter is read with PyYAML's `BaseLoader` and coerced field by field**, never with `safe_load`, which turns `no`, `0123` and `1.10` into other values.
+- **Scope ranks, it never excludes.** `context.search` multiplies each hit's bm25 score by the best match between the memory's scopes and the session's: exact repo (through config aliases, in any letter case, each followed to the end of its chain) over umbrella over language or tool over everywhere over none. A strong text match in another repo still comes back. `Store.search` itself knows nothing of scope, and the hits keep their bm25 rank. The relevance floor judges that unboosted rank, and `context.search` applies it before cutting to the limit, so weak hits in the session's own repo cannot push strong ones out.
+- **The context reads git through its CLI and nothing else**: no network, no `insteadOf` rewriting. A repo is named by one remote's URL as `owner/name` (the configured `remote`, else `origin`, else the first by name), or by its main worktree's directory name; anything that fits no scope gives no repo scope rather than a scrubbed one.
 - **The store's directories are 0700 and its files 0600** whatever the caller's umask; the CLI also sets umask 077.
 - **Transcripts and the claude-mem archive are only read.**
 - **Token budgets become characters at 2.5 a token** (`transcripts.CHARS_PER_TOKEN`).
