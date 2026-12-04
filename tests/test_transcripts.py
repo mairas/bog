@@ -289,7 +289,7 @@ def test_truncated_and_malformed_lines_are_skipped(work: Path) -> None:
 
 def test_chunks_split_at_turn_boundaries() -> None:
     turns = [f"## User\nq{i}\n\n## Assistant\n" + "a" * 40 for i in range(5)]
-    budget = 35  # tokens -> 140 chars; two 65-char turns fit, three do not
+    budget = 56  # tokens -> 140 chars; two 65-char turns fit, three do not
     chunks = t.chunk(turns, budget_tokens=budget)
     assert chunks == ["\n\n".join(turns[0:2]) + "\n", "\n\n".join(turns[2:4]) + "\n", turns[4] + "\n"]
     assert all(len(c) <= budget * t.CHARS_PER_TOKEN for c in chunks)
@@ -298,15 +298,20 @@ def test_chunks_split_at_turn_boundaries() -> None:
 
 def test_an_oversize_turn_splits_at_lines_and_loses_nothing() -> None:
     big = ["## User\nq\n\n## Assistant\n" + "\n".join(["b" * 30] * 10)]
-    pieces = t.chunk(big, budget_tokens=25)  # 100 chars
+    pieces = t.chunk(big, budget_tokens=40)  # 100 chars
     assert len(pieces) > 1
     assert all(len(p) <= 100 for p in pieces)
     assert "".join(pieces).replace("\n", "") == big[0].replace("\n", "")
 
     huge = ["## User\n" + "z" * 250]
-    pieces = t.chunk(huge, budget_tokens=25)
+    pieces = t.chunk(huge, budget_tokens=40)
     assert all(len(p) <= 100 for p in pieces), "a single line over the budget is hard-split"
     assert "".join(pieces).replace("\n", "") == huge[0].replace("\n", "")
+
+
+def test_a_token_is_two_and_a_half_characters() -> None:
+    assert t.chunk(["x" * 249], budget_tokens=100) == ["x" * 249 + "\n"], "249 characters and a newline fit"
+    assert len(t.chunk(["x" * 250], budget_tokens=100)) == 2, "250 and a newline do not"
 
 
 def test_chunk_edges() -> None:
@@ -343,6 +348,7 @@ def build_listing_root(work: Path) -> tuple[Path, Path]:
     write_session(root, "-work-alpha", "s-sdk", quiet_session(entrypoint="sdk-cli"))
     write_session(root, "-work-alpha", "s-sdkts", quiet_session(entrypoint="sdk-ts"))
     write_session(root, "-work-alpha", "s-desktop", quiet_session(entrypoint="claude-desktop"))
+    write_session(root, "-work-alpha", "s-mcp", quiet_session(entrypoint="mcp"))
     noep = quiet_session()
     for e in noep.entries:
         del e["entrypoint"]
@@ -383,8 +389,9 @@ def test_listing_classifies_every_top_level_transcript(work: Path, now: datetime
     assert got == {
         "s-quiet": ("eligible", "alpha"),
         "s-busy": ("not-quiet", "alpha"),
-        "s-sdk": ("sdk-entrypoint", None),
-        "s-sdkts": ("sdk-entrypoint", None),
+        "s-sdk": ("non-interactive-entrypoint", None),
+        "s-sdkts": ("non-interactive-entrypoint", None),
+        "s-mcp": ("non-interactive-entrypoint", None),
         "s-desktop": ("eligible", "alpha"),
         "s-noep": ("no-entrypoint", None),
         "s-scratch": ("scratchpad-cwd", None),
@@ -409,10 +416,19 @@ def test_listing_classifies_every_top_level_transcript(work: Path, now: datetime
     assert stamps == sorted(stamps), "listing is oldest first"
 
 
-def test_scanning_stops_at_an_sdk_entrypoint(work: Path) -> None:
-    path = write_session(work, "p", "s-sdk", quiet_session(entrypoint="sdk-cli"))
+@pytest.mark.parametrize("entrypoint", ["sdk-cli", "mcp"])
+def test_scanning_stops_at_a_non_interactive_entrypoint(work: Path, entrypoint: str) -> None:
+    path = write_session(work, "p", "s", quiet_session(entrypoint=entrypoint))
     rest = iter(t.read_entries(path))
-    assert (t.scan(path, rest).entrypoint, len(list(rest))) == ("sdk-cli", 1)
+    assert (t.scan(path, rest).entrypoint, len(list(rest))) == (entrypoint, 1)
+
+
+@pytest.mark.parametrize(
+    ("entrypoint", "interactive"),
+    [("cli", True), ("claude-desktop", True), ("sdk-cli", False), ("sdk-ts", False), ("mcp", False), (None, False)],
+)
+def test_only_cli_and_desktop_sessions_are_interactive(entrypoint: str | None, interactive: bool) -> None:
+    assert t.is_interactive(entrypoint) is interactive
 
 
 def test_naive_timestamps_are_utc() -> None:
@@ -473,7 +489,7 @@ def test_an_archive_session_renders_one_section_per_observation(work: Path) -> N
     for unknown in ("nope", "x' OR '1'='1"):
         with pytest.raises(ValueError, match="unknown archive session"):
             t.archive_turns(db, unknown)
-    assert t.chunk(sections, budget_tokens=30)[1:] == [t.join_turns(sections[1:])], (
+    assert t.chunk(sections, budget_tokens=48)[1:] == [t.join_turns(sections[1:])], (
         "archive sections chunk like transcript turns"
     )
 

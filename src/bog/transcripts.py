@@ -16,7 +16,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypeGuard, cast
 
-CHARS_PER_TOKEN = 4
+CHARS_PER_TOKEN = 2.5
 # Haiku's window is 200k tokens. The chunk leaves room for the prompt, the
 # running summary, the reply, and the character estimate running low on code.
 CHUNK_TOKEN_BUDGET = 100_000
@@ -25,7 +25,8 @@ TARGET_MAX_CHARS = 200
 PLACEHOLDER = "-"
 
 MESSAGE_TYPES = ("user", "assistant")
-SDK_ENTRYPOINT_PREFIX = "sdk-"
+# A session a person ran; sdk-* and every other entrypoint, or none, is not one.
+INTERACTIVE_ENTRYPOINTS = ("cli", "claude-desktop")
 SCRATCHPAD_RE = re.compile(r"^(/private)?/tmp/claude-[^/]+/.+/scratchpad(/|$)")
 WORKTREES_DIR = "/.worktrees/"
 # Harness-generated text in user entries that no person typed.
@@ -289,15 +290,15 @@ class Info:
 
 def scan(path: StrPath, entries: Iterable[Entry] | None = None) -> Info:
     """Session metadata from a transcript, read from `entries` when given, else
-    from the file. Reading stops at an sdk-* entrypoint, leaving the other
-    fields incomplete."""
+    from the file. Reading stops at a non-interactive entrypoint, leaving the
+    other fields incomplete."""
     path = Path(path)
     info = Info(path=path, session_id=path.stem)
     for e in iter_entries(path) if entries is None else entries:
         entrypoint = _text(e.get("entrypoint"))
         if info.entrypoint is None and entrypoint:
             info.entrypoint = entrypoint
-            if entrypoint.startswith(SDK_ENTRYPOINT_PREFIX):
+            if not is_interactive(entrypoint):
                 return info
         cwd = _text(e.get("cwd"))
         if info.cwd is None and cwd:
@@ -337,12 +338,16 @@ def offline_resolver(session_id: str, cwd: str) -> str | None:
     return repo_name(cwd) or None
 
 
+def is_interactive(entrypoint: str | None) -> bool:
+    return entrypoint in INTERACTIVE_ENTRYPOINTS
+
+
 def static_exclusion(info: Info) -> str | None:
     """The exclusion reasons that need no clock, state or project."""
     if info.entrypoint is None:
         return "no-entrypoint"
-    if info.entrypoint.startswith(SDK_ENTRYPOINT_PREFIX):
-        return "sdk-entrypoint"
+    if not is_interactive(info.entrypoint):
+        return "non-interactive-entrypoint"
     if info.cwd and SCRATCHPAD_RE.match(info.cwd):
         return "scratchpad-cwd"
     if info.last_message_at is None:
