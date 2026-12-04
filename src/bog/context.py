@@ -24,7 +24,7 @@ from typing import cast
 from urllib.parse import urlsplit
 
 from bog.config import Config
-from bog.scopes import REPO_IDENTITY_RE, fold, normalize
+from bog.scopes import KEY_SPACE_PREFIXES, REPO_IDENTITY_RE, REPO_PREFIX, fold, normalize
 from bog.store.index import SEARCH_LIMIT, Hit
 from bog.store.store import Store
 from bog.transcripts import effective_cwd
@@ -62,7 +62,7 @@ CANDIDATES_PER_HIT = 5
 @dataclass(frozen=True)
 class Context:
     scopes: tuple[str, ...]
-    # Casefolded old repo identities and the current ones, applied to
+    # Folded old repo: and dir: scopes and the current ones, applied to
     # memories' scopes.
     aliases: Mapping[str, str] = field(default_factory=dict[str, str])
 
@@ -73,9 +73,8 @@ class Context:
         for s in scope:
             if s == "everywhere":
                 best = max(best, EVERYWHERE_BOOST)
-            elif s.startswith("repo:"):
-                identity = s.removeprefix("repo:")
-                if fold(f"repo:{self.aliases.get(fold(identity), identity)}") in own:
+            elif s.startswith(KEY_SPACE_PREFIXES):
+                if fold(self.aliases.get(fold(s), s)) in own:
                     best = max(best, REPO_BOOST)
             elif fold(s) in own:
                 best = max(best, UMBRELLA_BOOST if s.startswith("umbrella:") else LANG_TOOL_BOOST)
@@ -117,7 +116,7 @@ def detect(cwd: str | os.PathLike[str], config: Config) -> Context:
 
     scopes: list[str] = []
     if repo is not None:
-        scopes.append(f"repo:{repo}")
+        scopes.append(repo)
     scopes.extend(f"umbrella:{name}" for name in _umbrellas(config, repo, [directory, *([main] if main else [])]))
     found = _build_scopes(_scan_dirs(directory, top))
     scopes.extend(sorted(s for s in found if s.startswith("lang:")))
@@ -188,8 +187,10 @@ def _repo(directory: Path, main: Path | None, config: Config) -> str | None:
         identity = remote_identity(remotes[name])
     if identity is None:
         identity = normalize((main or directory).name.removesuffix(".git"))
-    identity = config.aliases.get(fold(identity), identity)
-    return identity if REPO_IDENTITY_RE.fullmatch(identity) else None
+    if not REPO_IDENTITY_RE.fullmatch(identity):
+        return None
+    scope = REPO_PREFIX + identity
+    return config.aliases.get(fold(scope), scope)
 
 
 def _forms(path: Path) -> set[Path]:
@@ -197,7 +198,8 @@ def _forms(path: Path) -> set[Path]:
 
 
 def _umbrellas(config: Config, repo: str | None, dirs: Iterable[Path]) -> Iterator[str]:
-    owner = fold(repo.split("/")[0]) if repo and "/" in repo else None
+    identity = repo.removeprefix(REPO_PREFIX) if repo and repo.startswith(REPO_PREFIX) else ""
+    owner = fold(identity.split("/")[0]) if "/" in identity else None
     places = {form for d in dirs for form in _forms(d)}
     for umbrella in config.umbrellas:
         roots = {form for p in umbrella.paths for form in _forms(p)}

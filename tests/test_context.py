@@ -53,7 +53,7 @@ def test_each_project_in_a_fixture_tree_gets_its_scopes(work: Path) -> None:
     client = work / "client-a"
     config = Config(
         umbrellas=(Umbrella("client-a", paths=(client,)), Umbrella("hobby", owners=("Example-Org",))),
-        aliases={"recall-eval": "example-org/bog"},
+        aliases={"repo:recall-eval": "repo:example-org/bog"},
     )
 
     widget = repo(client / "widget", origin="git@git.example:client-a/widget.git")
@@ -192,14 +192,14 @@ def test_a_bare_repository_and_its_worktree_name_the_repo(work: Path) -> None:
 
 def test_an_alias_rewrites_the_remote_identity(work: Path) -> None:
     renamed = repo(work / "widget", origin="https://git.example/example-org/old-widget")
-    config = Config(aliases={"example-org/old-widget": "example-org/widget"})
+    config = Config(aliases={"repo:example-org/old-widget": "repo:example-org/widget"})
     assert detect(renamed, config).scopes == ("repo:example-org/widget",)
 
 
 def test_an_alias_matches_a_remote_in_any_letter_case(work: Path) -> None:
     renamed = repo(work / "renamed", origin="https://git.example/Example-Org/Old-Widget")
     kept = repo(work / "kept", origin="https://git.example/Example-Org/Widget")
-    config = Config(aliases={"example-org/old-widget": "example-org/widget"})
+    config = Config(aliases={"repo:example-org/old-widget": "repo:example-org/widget"})
     assert detect(renamed, config).scopes == ("repo:example-org/widget",)
     assert detect(kept, config).scopes == ("repo:Example-Org/Widget",)
 
@@ -340,7 +340,7 @@ def save(store: Store, now: datetime, title: str, *scope: str, body: str = "") -
 
 SESSION = Context(
     ("repo:example-org/bog", "umbrella:client-a", "lang:python", "tool:uv"),
-    aliases={"recall-eval": "example-org/bog"},
+    aliases={"repo:recall-eval": "repo:example-org/bog", "dir:~/w/old-bog": "repo:example-org/bog"},
 )
 
 
@@ -384,12 +384,45 @@ def test_an_alias_matches_a_memory_scope_in_any_letter_case(store: Store, now: d
 def test_a_twice_renamed_repos_oldest_identity_ranks_as_exact_repo(work: Path, store: Store, now: datetime) -> None:
     path = work / "config.toml"
     path.write_text(
-        '[aliases]\nfirst-name = "example-org/second-name"\n"example-org/second-name" = "example-org/bog"\n'
+        '[aliases]\n"repo:first-name" = "repo:example-org/second-name"\n'
+        '"repo:example-org/second-name" = "repo:example-org/bog"\n'
     )
     session = Context(("repo:example-org/bog",), load(path).aliases)
     oldest = save(store, now, "Freeze the eval prompts", "repo:first-name")
     everywhere = save(store, now + timedelta(minutes=1), "Freeze the eval prompts", "everywhere")
     assert ids(search(store, "eval prompts", session)) == [oldest, everywhere]
+
+
+def test_an_alias_from_a_dir_scope_carries_the_repo_boost(store: Store, now: datetime) -> None:
+    old = save(store, now, "Freeze the eval prompts", "dir:~/W/Old-Bog")
+    everywhere = save(store, now + timedelta(minutes=1), "Freeze the eval prompts", "everywhere")
+    assert ids(search(store, "eval prompts", SESSION)) == [old, everywhere]
+
+
+def test_an_alias_from_a_repo_scope_to_a_dir_scope_carries_the_boost() -> None:
+    session = Context(("dir:~/w/widget",), aliases={"repo:example-org/widget": "dir:~/w/widget"})
+    assert session.boost(["repo:Example-Org/Widget"]) == context.REPO_BOOST
+
+
+@pytest.mark.parametrize(
+    ("memory", "boost"),
+    [
+        ("dir:~/w/widget", context.REPO_BOOST),
+        ("dir:~/W/Widget", context.REPO_BOOST),
+        ("dir:~/w/widget/src", context.NO_MATCH_BOOST),
+        ("dir:~/w", context.NO_MATCH_BOOST),
+        ("repo:widget", context.NO_MATCH_BOOST),
+    ],
+)
+def test_a_dir_scope_matches_exactly_in_any_letter_case(memory: str, boost: float) -> None:
+    assert Context(("dir:~/w/widget", "lang:python")).boost([memory]) == boost
+
+
+def test_a_dir_memory_ranks_as_an_exact_match(store: Store, now: datetime) -> None:
+    session = Context(("dir:~/w/widget", "umbrella:client-a"))
+    umbrella = save(store, now, "Pin the toolchain", "umbrella:client-a")
+    here = save(store, now + timedelta(minutes=1), "Pin the toolchain", "dir:~/w/widget")
+    assert ids(search(store, "toolchain", session)) == [here, umbrella]
 
 
 def test_a_strong_unmatched_memory_is_still_returned_first(store: Store, now: datetime) -> None:
@@ -455,5 +488,5 @@ def test_an_umbrella_owner_matches_a_remote_across_normal_forms(work: Path, owne
 
 
 def test_detect_carries_the_configured_aliases(work: Path) -> None:
-    config = Config(aliases={"recall-eval": "example-org/bog"})
-    assert dict(detect(work, config).aliases) == {"recall-eval": "example-org/bog"}
+    config = Config(aliases={"repo:recall-eval": "repo:example-org/bog"})
+    assert dict(detect(work, config).aliases) == {"repo:recall-eval": "repo:example-org/bog"}

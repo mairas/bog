@@ -15,9 +15,12 @@ of the wrong shape, is refused with the file and the key named.
     paths = ["~/work/acme"]           # repos under these directories
     owners = ["acme-corp"]            # repos whose remote these owners hold
 
-    [aliases]                         # an old repo identity and the current one,
-    "old-name" = "owner/new-name"     # each [<owner>/]<name>, in any letter case;
-                                      # chains are followed, a cycle is refused
+    [aliases]                         # an old scope and the current one, each
+                                      # repo:[<owner>/]<name> or dir:~/<path>,
+                                      # in any letter case; chains are followed,
+                                      # a cycle is refused
+    "repo:old-name" = "repo:owner/new-name"
+    "dir:~/w/widget" = "repo:owner/widget"
 
     [recall]
     mode = "worker"                   # worker or sync
@@ -40,11 +43,14 @@ from dataclasses import dataclass, field, fields
 from pathlib import Path
 from typing import Literal, cast
 
-from bog.scopes import NAME_RE, REPO_IDENTITY_RE, fold, normalize
+from bog.mask import scrub
+from bog.scopes import DIR_RE, DIR_SHAPE, NAME_RE, REPO_IDENTITY_RE, REPO_PREFIX, fold, normalize
 
 CONFIG_FILE = "config.toml"
 RecallMode = Literal["worker", "sync"]
 RECALL_MODES: tuple[RecallMode, ...] = ("worker", "sync")
+ALIAS_RE = re.compile(rf"repo:{REPO_IDENTITY_RE.pattern}|{DIR_RE.pattern}")
+ALIAS_SHAPES = "repo:[<owner>/]<name> or dir:~/<path>"
 
 
 @dataclass(frozen=True)
@@ -219,19 +225,28 @@ def _umbrellas(value: object) -> tuple[Umbrella, ...]:
 
 
 def _aliases(value: object) -> dict[str, str]:
-    """Casefolded old identities, each mapped to the end of its chain, so that
-    one lookup reaches the current identity of a repo renamed several times."""
+    """Folded old scopes, each mapped to the end of its chain, so that one
+    lookup reaches the current scope of a project renamed or moved several
+    times."""
     aliases: dict[str, str] = {}
     for old, new in _table(value, "aliases").items():
-        if not REPO_IDENTITY_RE.fullmatch(normalize(old)):
-            raise ConfigError(f"alias {old!r} must be [<owner>/]<name>")
-        new = normalize(_string(new, f"aliases.{old}"))
-        if not REPO_IDENTITY_RE.fullmatch(new):
-            raise ConfigError(f"aliases.{old} must be [<owner>/]<name>")
+        shown = scrub(old, ())
+        old = _alias_scope(old, f"alias {shown!r}")
+        new = _alias_scope(_string(new, f"aliases.{shown}"), f"aliases.{shown}")
         if fold(old) in aliases:
             raise ConfigError(f"alias {fold(old)!r} is given twice")
         aliases[fold(old)] = new
     return {old: _alias_target(aliases, old) for old in aliases}
+
+
+def _alias_scope(text: str, key: str) -> str:
+    """A scope as a memory may hold it: one that masking would change is refused."""
+    scope = normalize(text)
+    if REPO_IDENTITY_RE.fullmatch(scope):
+        raise ConfigError(f"{key} must be a full scope: write it as {scrub(REPO_PREFIX + scope, ())}")
+    if not ALIAS_RE.fullmatch(scope) or scrub(scope, ()) != scope:
+        raise ConfigError(f"{key} must be {DIR_SHAPE if scope.startswith('dir:') else ALIAS_SHAPES}")
+    return scope
 
 
 def _alias_target(aliases: Mapping[str, str], old: str) -> str:
