@@ -18,7 +18,7 @@ import tempfile
 import warnings
 from collections.abc import Generator, Iterable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
 from types import TracebackType
@@ -40,7 +40,7 @@ from bog.store.files import (
     parse,
     render,
 )
-from bog.store.index import MEMORIES_DIR, FileError, Hit, Index
+from bog.store.index import MEMORIES_DIR, SEARCH_LIMIT, FileError, Hit, Index
 
 PRIVATE_DIR, PRIVATE_FILE = 0o700, 0o600
 STATE_DIR = "state"
@@ -66,6 +66,21 @@ class Draft:
     status: str = ""
     created: datetime | None = None  # valid time; None is the save time
     source: Mapping[str, SourceValue] = field(default_factory=lambda: {"type": "explicit"})
+
+
+@dataclass(frozen=True)
+class Changes:
+    """Fields to change from a chain's head; None keeps the head's value."""
+
+    kind: str | None = None
+    title: str | None = None
+    summary: str | None = None
+    body: str | None = None
+    scope: tuple[str, ...] | None = None
+    tags: tuple[str, ...] | None = None
+    key: str | None = None
+    status: str | None = None
+    created: datetime | None = None  # valid time; None is the save time
 
 
 @dataclass(frozen=True)
@@ -139,9 +154,9 @@ class Store:
         self.index.reconcile()
         return self.index.get(memory_id)
 
-    def search(self, query: str, at: datetime | None = None, limit: int | None = None) -> list[Hit]:
+    def search(self, query: str, at: datetime | None = None, limit: int = SEARCH_LIMIT) -> list[Hit]:
         self.index.reconcile()
-        return self.index.search(query, at) if limit is None else self.index.search(query, at, limit)
+        return self.index.search(query, at, limit)
 
     def memories(self, at: datetime | None = None, kind: str | None = None) -> list[Memory]:
         self.index.reconcile()
@@ -166,6 +181,22 @@ class Store:
         with self._lock():
             self.index.reconcile()
             return self._write(draft, old_id, now)
+
+    def revise(self, old_id: int, changes: Changes, now: datetime) -> Memory:
+        """Supersede the head of a memory's chain with the head plus the
+        changes. The head is read under the lock, so an edit that lands
+        meanwhile is built on, not reverted."""
+        with self._lock():
+            self.index.reconcile()
+            head = self._head(old_id)
+            given: dict[str, object] = {
+                f.name: value for f in fields(changes) if (value := getattr(changes, f.name)) is not None
+            }
+            draft = replace(
+                Draft(head.kind, head.title, head.summary, head.body, head.scope, head.tags, head.key, head.status),
+                **given,
+            )
+            return self._write(self._checked(draft, now), old_id, now)
 
     def restore(self, old_id: int, now: datetime) -> Memory:
         """Write a copy of an older memory that supersedes its chain's head."""
@@ -243,7 +274,8 @@ class Store:
             holder = self.index.key_holder(draft.key, key_space(draft.scope))
             if holder is not None and head is not None and holder.id != head.id:
                 raise StoreError(f"key {draft.key} is held by bog:{holder.id}, outside the chain of bog:{target}")
-            head = head or holder
+            if head is None:
+                head = holder
         created = now if draft.created is None else draft.created
         memory = Memory(
             id=self._next_id(),
