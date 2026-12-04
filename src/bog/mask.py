@@ -1,31 +1,27 @@
-"""The write-path filters: credentials and email addresses masked.
+"""The write-path filters: credentials masked, and text matching the user's
+never-store patterns withheld.
 
-Host names, IP addresses, paths and URLs stay: memories stay on this
-machine, and a later session needs them to pick the work up.
+Host names, IP addresses, email addresses, paths and URLs stay: memories stay
+on this machine, and a later session needs them to pick the work up.
 """
 
 from __future__ import annotations
 
 import re
+from collections.abc import Iterable
 
 REDACTED = "[REDACTED]"
-EMAIL_PLACEHOLDER = "[EMAIL]"
-# Not an address: userinfo inside a URL, and the ssh targets an address can
-# look like, an scp-style user@host: remote or a user@host under a
-# local-network suffix.
-LOCAL_NETWORK_SUFFIXES = ("local", "lan", "home", "internal")
-EMAIL_RE = re.compile(
-    r"\b(?<![:/])[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*"
-    r"\.(?!(?:" + "|".join(LOCAL_NETWORK_SUFFIXES) + r")\b)[A-Za-z]{2,}\b(?!:|\.[A-Za-z0-9-])"
-)
+WITHHELD = "[withheld]"
+# Masked before any other rule, so that no rule cuts a block's opening tag
+# off and leaves its contents behind.
+PRIVATE_RE = re.compile(r"<private>.*?</private>", re.I | re.S)
 # The password in a URL's userinfo, with or without a user; the user and host
-# stay. It is masked before email addresses: the email rule would take the end
-# of a password with punctuation, and the host, for an address.
-URL_PASSWORD_RE = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^/\s:@]*:)[^/\s@]+(?=@)", re.I)
+# stay. Neither crosses a quote or an angle bracket, which end a URL that has
+# no path, as in JSON or a Python dict repr, before a later "@".
+URL_PASSWORD_RE = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^/\s:@\"'<>]*:)[^/\s@\"'<>]+(?=@)", re.I)
 # A command-line value: quoted, or a word that is not the next flag.
 FLAG_VALUE = r"(?:'[^'\n]*'|\"[^\"\n]*\"|(?!-)\S+)"
 SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
-    (re.compile(r"<private>.*?</private>", re.I | re.S), REDACTED),
     (re.compile(r"(\bhttps://hooks\.slack\.com/(?:services|workflows)/)[A-Za-z0-9/_-]+"), r"\1" + REDACTED),
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S), REDACTED),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), REDACTED),
@@ -67,13 +63,18 @@ SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     (re.compile(r"\b(bearer\s+)[A-Za-z0-9._~+/-]{16,}=*", re.I), r"\1" + REDACTED),
     # The keyword ends the name, though a longer one: PGPASSWORD=, GITHUB_TOKEN=,
     # MY_API_KEY=, DB_PASS=, but not max_tokens=, tokenizer: or bypass=. The
-    # value follows :, = or =>. A quoted value is masked whole; an unquoted one
-    # needs six characters and not only digits.
+    # name may be a quoted subscript, as in env["PGPASSWORD"]; an unquoted one,
+    # as in cache[token], is a variable and not the name. It may carry a
+    # type annotation, as in SECRET_KEY: str =. The value follows :, =, :=, ?=
+    # or, when quoted, =>: unquoted, => is an arrow function or a match arm. A
+    # quoted value is masked whole; an unquoted one needs six characters and
+    # not only digits.
     (
         re.compile(
             r"\b([A-Za-z0-9_]*?(?:password|passwd|pwd|passphrase|psk|secret|token|api[_-]?key|access[_-]?key"
             r"|account[_-]?key|private[_-]?key|preshared[_-]?key|secret[_-]?key(?:[_-]?base)?|client[_-]?secret"
-            r"|_pass)(?![A-Za-z0-9_-])[\"']?\s*(?:=>|[:=])\s*)"
+            r"|_pass)(?![A-Za-z0-9_-])(?:[\"']\]?)?"
+            r"(?:\s*:\s*[A-Za-z_][\w.\[\]]*(?=\s+(?::=|\?=|=)))?\s*(?:=>(?=\s*[\"'])|:=|\?=|=(?!>)|:)\s*)"
             r"(?:\"[^\"\n]*\"|'[^'\n]*'|(?![0-9]+(?![^\s\"',;]))[^\s\"',;]{6,})",
             re.I,
         ),
@@ -91,9 +92,23 @@ SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
 
 
 def mask(text: str) -> str:
-    """Replace email addresses and secret-shaped values with placeholders."""
+    """Replace secret-shaped values with placeholders."""
+    text = PRIVATE_RE.sub(REDACTED, text)
     text = URL_PASSWORD_RE.sub(r"\1" + REDACTED, text)
-    text = EMAIL_RE.sub(EMAIL_PLACEHOLDER, text)
     for pattern, replacement in SECRET_PATTERNS:
         text = pattern.sub(replacement, text)
     return text.strip()
+
+
+def withhold(text: str, never_store: Iterable[re.Pattern[str]]) -> str:
+    """Replace text matching any of the user's never-store patterns."""
+    for pattern in never_store:
+        text = pattern.sub(WITHHELD, text)
+    return text
+
+
+def scrub(text: str, never_store: Iterable[re.Pattern[str]]) -> str:
+    """The write-path filter: mask, then withhold. Masking first keeps a
+    never-store match inside a token from splitting it into pieces the
+    provider rules no longer recognise."""
+    return withhold(mask(text), never_store)

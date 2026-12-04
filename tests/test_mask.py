@@ -5,11 +5,12 @@ repository does not take the fixtures for leaked credentials."""
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
 
-from bog.mask import mask
+from bog.mask import mask, scrub, withhold
 
 
 def tok(*parts: str) -> str:
@@ -55,6 +56,15 @@ MUST_REDACT = [
     ("SECRET_KEY_BASE=s3cretvalue", "SECRET_KEY_BASE=[REDACTED]"),
     ("DB_PASS=s3cretvalue", "DB_PASS=[REDACTED]"),
     ("'password' => 'hunter2secret',", "'password' => [REDACTED],"),
+    (':password => "hunter2secret",', ":password => [REDACTED],"),
+    # subscripts, type annotations, := and ?=
+    ("app.config['SECRET_KEY'] = 'flask-dev-value'", "app.config['SECRET_KEY'] = [REDACTED]"),
+    ('os.environ["PGPASSWORD"] = "s3cretvalue"', 'os.environ["PGPASSWORD"] = [REDACTED]'),
+    ("ENV['DB_PASS'] = 'hunter2secret'", "ENV['DB_PASS'] = [REDACTED]"),
+    ('SECRET_KEY: str = "django-insecure-value"', "SECRET_KEY: str = [REDACTED]"),
+    ('const apiKey: string = "abc123def456";', "const apiKey: string = [REDACTED];"),
+    ('password := "hunter2secret"', "password := [REDACTED]"),
+    ("DB_PASSWORD ?= devpass123", "DB_PASSWORD ?= [REDACTED]"),
     (tok("PresharedKey = Qm9nUHJlc2hhcmVk", "S2V5Rm9yVGVzdHNPbmx5MDEyMzQ="), "PresharedKey = [REDACTED]"),
     # the key of the PublicKey line that must survive: only the keyword tells them apart
     (tok("PrivateKey = yAnz5TF+lXXJte14", "tji3zlMNq+hd2rYUIgJBgB3fBmk="), "PrivateKey = [REDACTED]"),
@@ -82,10 +92,8 @@ MUST_REDACT = [
     ("mysqldump -uroot -pDumpPw1 shop", "mysqldump -uroot -p[REDACTED] shop"),
     ("mysqladmin -pAdm1nPw status", "mysqladmin -p[REDACTED] status"),
     ("mariadb-dump -pX12345 shop", "mariadb-dump -p[REDACTED] shop"),
-    # URLs and addresses
+    # URLs and private blocks
     ("pull from https://deploy:Tr0ub4dor@git.example/r.git", "pull from https://deploy:[REDACTED]@git.example/r.git"),
-    ("mail alice.b+x@example.com now", "mail [EMAIL] now"),
-    ("wrote to alice@corp.example today", "wrote to [EMAIL] today"),
     ("a <PRIVATE>x\ny</private> b", "a [REDACTED] b"),
     ("dsn postgres://user:pass@db.example:5432/app", "dsn postgres://user:[REDACTED]@db.example:5432/app"),
     ("cache redis://:R3dispass@db.example:6379/0", "cache redis://:[REDACTED]@db.example:6379/0"),
@@ -94,6 +102,11 @@ MUST_REDACT = [
     ("amqp://guest:pa+ss2024@mq.example.com/vhost", "amqp://guest:[REDACTED]@mq.example.com/vhost"),
     ("postgres://app:p%40ssw0rd@db.example.com/app", "postgres://app:[REDACTED]@db.example.com/app"),
     ("mongodb+srv://app:Pa$$-w0rd@cluster.example.net/db", "mongodb+srv://app:[REDACTED]@cluster.example.net/db"),
+    # a private block that opens inside userinfo is withheld whole, not cut at its "@"
+    (
+        "https://deploy:<private>pw@git.example/r and the code 4471</private> ok",
+        "https://deploy:[REDACTED] ok",
+    ),
     # webhook and provider tokens: Slack, Telegram, Discord, Twilio, Mailchimp, Azure
     (
         tok("hook https://hooks.slack.com/services/", "T0ABCDEFG/B0ABCDEFG/aBcDeFgHiJkLmNoPqRsTuVwX set"),
@@ -172,10 +185,28 @@ MUST_SURVIVE = [
     "PublicKey = yAnz5TF+lXXJte14tji3zlMNq+hd2rYUIgJBgB3fBmk=",
     "peer aBcDeFgHiJkLmNoPqRsTuVwXyZ0123456789aBcDeFg=",
     "md5 0123456789abcdef0123456789abcdef-used here",
-    "bypass=true",
+    "bypass=enabled",
     "compass=northwest",
-    "--pass-through=yes",
+    "--pass-through=always",
     "x => y",
+    "tokens.map(token => token.trim())",
+    'Error::InvalidToken => write!(f, "invalid token"),',
+    "tokens[0] = first_token",
+    "x[token] == y",
+    "if (password == expected)",
+    "max_tokens := 4096",
+    "cache[token] = user_session",
+    "[api-key]: https://docs.example.com/api-keys",
+    "tokens.map(token=>token.trim())",
+    # email addresses, and the user@host shapes an email rule would take for one
+    "mail alice.b+x@example.com now",
+    "wrote to alice@corp.example today",
+    "ssh deploy@build.example.com",
+    "https://first.last@host.example.com/x",
+    "mailto:alice@example.com",
+    # a URL with no path does not reach across quotes to a later "@"
+    '{"url":"https://example.com","email":"bob@example.com"}',
+    "{'url':'https://example.com','email':'bob@example.com'}",
 ]
 
 
@@ -190,3 +221,25 @@ def test_ssh_config_is_never_read(work: Path, monkeypatch: pytest.MonkeyPatch) -
     (home / ".ssh" / "config").write_text("Host my-boat\n    HostName nas.corp.example\n")
     monkeypatch.setenv("HOME", str(home))
     assert mask("deployed to my-boat, nas.corp.example is up") == "deployed to my-boat, nas.corp.example is up"
+
+
+ACME = [re.compile(r"(?i)acme corp"), re.compile(r"ACME-\d+")]
+
+
+def test_never_store_text_is_withheld() -> None:
+    assert withhold("Visited ACME Corp about ACME-42 today", ACME) == "Visited [withheld] about [withheld] today"
+
+
+def test_without_never_store_patterns_nothing_changes() -> None:
+    text = "  Visited ACME Corp, token=abcdef123  \n"
+    assert withhold(text, []) == text
+
+
+def test_scrub_masks_and_withholds() -> None:
+    assert scrub("ACME-42 token=abcdef123 at my-boat.local", ACME) == "[withheld] token=[REDACTED] at my-boat.local"
+    assert scrub("PGPASSWORD=s3cretvalue psql", []) == "PGPASSWORD=[REDACTED] psql"
+
+
+def test_a_never_store_match_inside_a_token_leaves_it_masked_whole() -> None:
+    token = tok("ghp_", "abcdACMEfghijklmnopqrstuvwxyz0123")
+    assert scrub(f"push with {token} ok", [re.compile("ACME")]) == "push with [REDACTED] ok"
