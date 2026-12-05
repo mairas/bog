@@ -60,7 +60,6 @@ class Draft:
     body: str = ""
     scope: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
-    key: str = ""
     status: str = ""
     created: datetime | None = None  # valid time; None is the save time
     source: Mapping[str, SourceValue] = field(default_factory=lambda: {"type": "explicit"})
@@ -76,7 +75,6 @@ class Changes:
     body: str | None = None
     scope: tuple[str, ...] | None = None
     tags: tuple[str, ...] | None = None
-    key: str | None = None
     status: str | None = None
     created: datetime | None = None  # valid time; None is the save time
 
@@ -191,7 +189,7 @@ class Store:
                 f.name: value for f in fields(changes) if (value := getattr(changes, f.name)) is not None
             }
             draft = replace(
-                Draft(head.kind, head.title, head.summary, head.body, head.scope, head.tags, head.key, head.status),
+                Draft(head.kind, head.title, head.summary, head.body, head.scope, head.tags, head.status),
                 **given,
             )
             return self._write(self._checked(draft, now), old_id, now)
@@ -206,9 +204,7 @@ class Store:
             if old.invalidated_at is None and self._head(old_id).id == old_id:
                 raise StoreError(f"bog:{old_id} is already current")
             source = {"type": "explicit", "restored_from": str(old.id)}
-            draft = Draft(
-                old.kind, old.title, old.summary, old.body, old.scope, old.tags, old.key, old.status, None, source
-            )
+            draft = Draft(old.kind, old.title, old.summary, old.body, old.scope, old.tags, old.status, None, source)
             return self._write(self._checked(draft, now), old_id, now)
 
     def reindex(self) -> int:
@@ -236,7 +232,6 @@ class Store:
             body=clean(draft.body),
             scope=tuple(normalize(s) for s in draft.scope),
             tags=tags,
-            key=clean(draft.key),
             source=source,
         )
         if draft.kind not in KINDS:
@@ -279,7 +274,6 @@ class Store:
             source=dict(draft.source),
             scope=draft.scope,
             tags=draft.tags,
-            key=draft.key,
             status=draft.status,
             body=draft.body,
         )
