@@ -6,7 +6,7 @@ The design is in [mairas/bog#1](https://github.com/mairas/bog/issues/1).
 
 ## Status
 
-Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import-engram` imports engram's memories with their history. Recall and the Claude Code plugin do not exist yet, so there is nothing to install for Claude Code.
+Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. Recall and the Claude Code plugin do not exist yet, so there is nothing to install for Claude Code.
 
 ## Configuration
 
@@ -42,27 +42,39 @@ owners = ["acme-corp"]
 [aliases]
 "repo:acme-corp/old-name" = "repo:acme-corp/new-name"
 "dir:~/work/widget" = "repo:acme-corp/widget"
-
-# The scope of each engram project's memories in an engram import, used as
-# written: aliases affect ranking only and do not change an imported scope.
-[engram.projects]
-"widget" = "repo:acme-corp/widget"
-"notes" = "dir:~/work/notes"
-"portal" = "umbrella:acme"
 ```
 
-## Importing engram
+## Importing memories
 
-The import is a one-time cutover: run it once, after engram has stopped being written and every session that had engram's tools has ended, into a store with no memories. It refuses a store that holds any. To retry an interrupted import, delete the store's memories and run it again.
+`bog import` brings memories with their history from another system into bog. A converter for that system, kept outside bog, writes them as a JSON Lines file: one JSON object per line, a record, with these fields.
+
+| Field | Required | What it holds |
+|---|---|---|
+| `kind` | yes | `learning`, `decision`, `preference`, `checkpoint`, `summary` or `note` |
+| `title` | yes | the title |
+| `created` | yes | ISO 8601 with a timezone: the memory is valid from then |
+| `body` | no | the text; the summary line is derived from its first line with words |
+| `scope` | no | a list of scopes, each `repo:[<owner>/]<name>`, `dir:~/<path>`, `umbrella:<name>`, `lang:<name>`, `tool:<name>` or `everywhere` |
+| `tags` | no | a list of strings |
+| `status` | for a checkpoint | `open` or `done` |
+| `ended` | no | ISO 8601 with a timezone: the memory stops being valid then, with no successor |
+| `source` | no | an object of strings or lists of strings, kept in the memory's `source`; its `type` is `imported` |
+| `ref` | no | a name for the record, unique in the file |
+| `supersedes` | no | the `ref` of an earlier record, which this one replaces from its `created` |
+
+```json
+{"kind": "learning", "title": "Exporter port", "body": "Scrape on port 9100.", "scope": ["repo:acme-corp/widget"], "created": "2026-01-05T10:00:00Z", "ref": "port-1"}
+{"kind": "learning", "title": "Exporter port", "body": "Scrape on port 9101.", "scope": ["repo:acme-corp/widget"], "created": "2026-02-01T09:30:00Z", "supersedes": "port-1"}
+```
+
+The import is a one-time cutover: run it once, after the other system has stopped being written, into a store with no memories. It refuses a store that holds any, or a memory file it cannot read. To retry an interrupted import, delete the store's memories and run it again.
 
 ```sh
-bog import-engram --db ~/.engram/engram.db --dry-run
-bog import-engram --db ~/.engram/engram.db --map portal=umbrella:acme
+bog import memories.jsonl --dry-run
+bog import memories.jsonl --id-floor 10000
 ```
 
-The import reads engram's database through a private copy and never writes to it. Each revision of an engram memory becomes a memory in bog, superseded by the next at the time engram replaced it; a deleted one is invalidated at its deletion. Only the revisions of one engram memory chain; its topic key is kept in `source.topic_key`, so two engram memories that share one both stay current, as they are in engram. Global memories become `everywhere`, and session summaries record their session in `source.session` and are dated by their latest write (a deleted one by its latest write before the deletion). engram types without a kind of their own take the nearest (`discovery`, `pattern` and `bugfix` are learnings, `architecture` a decision); `wip` memories with a `wip/<slug>` topic key are checkpoints, open unless their text says `status: done`; `withdrawn` memories are notes, invalidated at their last write so that they are never current; any other type is a note.
-
-Every project with project or personal memories needs a scope, `repo:`, `dir:` or any other, from `[engram.projects]` or `--map NAME=SCOPE`, used as written; a run with an unmapped project lists it and writes nothing. A dry run prints counts by kind, project and scope, and the unmapped projects. A `dir:` scope holding `never_store` text is refused, in the config and in `--map`.
+Every line is checked before anything is written, against the same rules as any other write, and a line that fails is refused by its number. A record supersedes one that nothing else supersedes and that has no `ended`, and is created no earlier than it. Records are written in time order, so the history reads as the file states it at any time. Every field is masked and `never_store` text withheld as in any other write. `--id-floor N` starts the new memories' ids at `N`, above the other system's own, so the two never collide. A dry run prints the counts the real run prints, by kind and by scope, and writes nothing.
 
 ## Development
 
