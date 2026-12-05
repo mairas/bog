@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from bog.cli import main
 from bog.mask import REDACTED, WITHHELD
 from bog.sources.engram import EngramError, Result, import_engram, kind_of
 from bog.sources.projects import ProjectMap
@@ -553,9 +554,9 @@ def test_the_engram_database_is_only_read_and_its_wal_is_seen(store: Store, work
 def test_a_file_that_is_not_engram_s_database_is_refused(store: Store, work: Path, now: datetime) -> None:
     other = work / "other.db"
     sqlite3.connect(other).close()
-    with pytest.raises(ValueError, match="no observations, observation_versions, sessions table"):
+    with pytest.raises(EngramError, match="no observations, observation_versions, sessions table"):
         import_engram(store, other, PROJECTS, now)
-    with pytest.raises(FileNotFoundError):
+    with pytest.raises(EngramError, match="no engram database at"):
         import_engram(store, work / "absent.db", PROJECTS, now)
 
 
@@ -635,3 +636,97 @@ def test_a_dry_run_counts_what_the_real_run_writes(store: Store, engram: Engram,
     dry = run(store, engram, now, dry_run=True)
     assert counts(dry) == counts(run(store, engram, now))
     assert dry.written == 6
+
+
+def bog(work: Path, capsys: pytest.CaptureFixture[str], *args: str) -> tuple[int, str, str]:
+    code = main(["--root", str(work / "bog"), *args])
+    out, err = capsys.readouterr()
+    return code, out, err
+
+
+@pytest.fixture
+def configured(work: Path) -> None:
+    (work / "bog").mkdir()
+    (work / "bog" / "config.toml").write_text('[engram.projects]\nwidget = "repo:example-org/widget"\n')
+
+
+@pytest.mark.usefixtures("configured")
+def test_the_cli_dry_run_lists_counts_and_unmapped_projects(
+    engram: Engram, work: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    engram.save("Port", "Scrape on port 9100.", 0)
+    engram.save("Release", "On Fridays.", 1, type="decision", project="gadget")
+    engram.save("Terse", "Lead with the answer.", 2, type="preference", scope="global")
+    code, out, err = bog(work, capsys, "import-engram", "--db", str(engram.path), "--dry-run")
+    assert (code, err) == (0, "")
+    lines = out.splitlines()
+    assert "observations\t3" in lines
+    assert "would write\t2\twould invalidate\t0" in lines
+    assert "kind\tlearning\t1" in lines and "kind\tpreference\t1" in lines
+    assert f"project\twidget\t{WIDGET}\t2" in lines
+    assert f"scope\t{WIDGET}\t1" in lines and "scope\teverywhere\t1" in lines
+    assert "unmapped\tgadget\t1" in lines
+    assert files(work / "bog") == {}
+
+
+@pytest.mark.usefixtures("configured")
+def test_the_cli_stops_on_unmapped_projects_until_mapped(
+    engram: Engram, work: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    engram.save("Port", "Scrape on port 9100.", 0)
+    engram.save("Release", "On Fridays.", 1, type="decision", project="gadget")
+    code, out, err = bog(work, capsys, "import-engram", "--db", str(engram.path))
+    assert code == 1 and "unmapped\tgadget\t1" in out
+    assert "unmapped engram projects" in err and "--map" in err
+    assert files(work / "bog") == {}
+    code, out, err = bog(work, capsys, "import-engram", "--db", str(engram.path), "--map", f"gadget={GADGET}")
+    assert (code, err) == (0, "")
+    assert "wrote\t2\tinvalidated\t0" in out.splitlines()
+
+
+@pytest.mark.parametrize("dry_run", [(), ("--dry-run",)])
+def test_the_cli_refuses_a_map_to_a_dir_holding_never_store_text(
+    engram: Engram, work: Path, capsys: pytest.CaptureFixture[str], dry_run: tuple[str, ...]
+) -> None:
+    (work / "bog").mkdir()
+    (work / "bog" / "config.toml").write_text("never_store = ['(?i)client-a']\n")
+    engram.save("Pinout", "GPIO 4 drives the relay.", 0, project="board")
+    args = ("import-engram", "--db", str(engram.path), "--map", "board=dir:~/w/Client-A/board", *dry_run)
+    code, out, err = bog(work, capsys, *args)
+    assert (code, out) == (1, "")
+    assert err == "bog: 'dir:~/w/[withheld]/board' holds never_store text\n"
+    assert files(work / "bog") == {}
+
+
+@pytest.mark.parametrize(
+    ("args", "message"),
+    [
+        (("--map", "gadget"), "name=scope"),
+        (("--map", "gadget=example-org/gadget"), "is not a scope"),
+    ],
+)
+def test_the_cli_refuses_bad_arguments(
+    engram: Engram, work: Path, capsys: pytest.CaptureFixture[str], args: tuple[str, ...], message: str
+) -> None:
+    with pytest.raises(SystemExit) as exited:
+        bog(work, capsys, "import-engram", "--db", str(engram.path), *args)
+    assert exited.value.code == 2 and message in capsys.readouterr().err
+
+
+@pytest.mark.usefixtures("configured")
+def test_the_cli_refuses_a_store_that_holds_memories_in_one_line(
+    engram: Engram, work: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    engram.save("Port", "Scrape on port 9100.", 0)
+    assert bog(work, capsys, "import-engram", "--db", str(engram.path))[0] == 0
+    code, out, err = bog(work, capsys, "import-engram", "--db", str(engram.path))
+    assert (code, out) == (1, "")
+    assert err == (
+        "bog: the store is not empty: the engram import runs once, into a store with no memories"
+        " (to retry an interrupted import, delete its memories first)\n"
+    )
+
+
+def test_the_cli_names_a_missing_database(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, _, err = bog(work, capsys, "import-engram", "--db", str(work / "absent.db"))
+    assert code == 1 and "no engram database at" in err

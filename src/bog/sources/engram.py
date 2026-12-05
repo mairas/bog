@@ -151,7 +151,7 @@ def _read_only(path: Path) -> sqlite3.Connection:
 def copied(source: Path) -> Generator[Path]:
     """A consistent private copy of the database, removed afterwards."""
     if not source.is_file():
-        raise FileNotFoundError(f"no engram database at {source}")
+        raise EngramError(f"no engram database at {source}")
     with tempfile.TemporaryDirectory(prefix="bog-engram-") as directory:
         target = Path(directory) / "engram.db"
         try:

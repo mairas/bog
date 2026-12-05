@@ -12,6 +12,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from bog import config
+from bog.sources.engram import EngramError, Result, import_engram
+from bog.sources.projects import MappingError, ProjectMap, parse_map
 from bog.store.files import Memory, parse_time, render
 from bog.store.index import SEARCH_LIMIT
 from bog.store.store import Changes, Draft, Store, StoreError, StoreWarning
@@ -32,6 +34,13 @@ def timestamp(text: str) -> datetime:
     # Converting a time near year 1 or 9999 to UTC overflows.
     except (ValueError, OverflowError):
         raise argparse.ArgumentTypeError(f"not an ISO 8601 time with a timezone: {text}") from None
+
+
+def project_mapping(text: str) -> tuple[str, str]:
+    try:
+        return parse_map(text)
+    except MappingError as e:
+        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def line(memory: Memory) -> str:
@@ -74,6 +83,20 @@ def parser() -> argparse.ArgumentParser:
 
     restore = commands.add_parser("restore", help="save a copy of an older memory as the current one")
     restore.add_argument("id", type=memory_id)
+
+    engram = commands.add_parser(
+        "import-engram", help="import engram's memories with their history, once, into an empty store"
+    )
+    engram.add_argument("--db", type=Path, required=True, help="engram's database, only ever read")
+    engram.add_argument(
+        "--map",
+        type=project_mapping,
+        action="append",
+        default=[],
+        metavar="NAME=SCOPE",
+        help="an engram project's scope, over [engram.projects] in the config",
+    )
+    engram.add_argument("--dry-run", action="store_true", help="count what would be imported; write nothing")
 
     commands.add_parser("reindex", help="rebuild the index from the files")
     commands.add_parser("status", help="count the memories and list the files that cannot be read")
@@ -121,7 +144,32 @@ def written(memory: Memory) -> str:
     return f"bog:{memory.id}"
 
 
-def run(args: argparse.Namespace, store: Store) -> None:
+def engram_report(result: Result, projects: ProjectMap, dry_run: bool) -> int:
+    """Tab-separated counts on stdout, problems on stderr; 1 when anything was left out."""
+    print(f"observations\t{result.observations}")
+    write, invalidate = ("would write", "would invalidate") if dry_run else ("wrote", "invalidated")
+    print(f"{write}\t{result.written}\t{invalidate}\t{result.invalidated}")
+    for kind, n in sorted(result.by_kind.items()):
+        print(f"kind\t{kind}\t{n}")
+    for name, n in sorted(result.by_project.items()):
+        print(f"project\t{name}\t{projects.scope(name) or '-'}\t{n}")
+    for scope, n in sorted(result.by_scope.items()):
+        print(f"scope\t{scope}\t{n}")
+    for name, n in result.unmapped.items():
+        print(f"unmapped\t{name}\t{n}")
+    for problem in result.refused:
+        print(f"bog: refused: {problem}", file=sys.stderr)
+    if result.unmapped and not dry_run:
+        print(
+            "bog: unmapped engram projects, nothing imported: map each with --map NAME=SCOPE"
+            " or under [engram.projects] in the config",
+            file=sys.stderr,
+        )
+        return 1
+    return 1 if result.refused else 0
+
+
+def run(args: argparse.Namespace, store: Store, settings: config.Config) -> int:
     now = datetime.now(UTC)
     command: str = args.command
     if command == "get":
@@ -152,6 +200,11 @@ def run(args: argparse.Namespace, store: Store) -> None:
             print(f"{len(status.errors)} file{'s' if len(status.errors) > 1 else ''} with errors:")
             for error in status.errors:
                 print(f"  {error.path}: {error.error}")
+    elif command == "import-engram":
+        projects = ProjectMap.build(settings.engram_projects, args.map, settings.never_store)
+        result = import_engram(store, args.db, projects, now, dry_run=args.dry_run)
+        return engram_report(result, projects, args.dry_run)
+    return 0
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -163,14 +216,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             settings = config.load(root / config.CONFIG_FILE)
             with Store(root, settings.never_store) as store:
-                run(args, store)
-        except (config.ConfigError, StoreError) as e:
+                return run(args, store, settings)
+        except (config.ConfigError, StoreError, EngramError, MappingError) as e:
             print(f"bog: {e}", file=sys.stderr)
             return 1
         finally:
             for warning in caught:
                 print(f"bog: warning: {warning.message}", file=sys.stderr)
-    return 0
 
 
 if __name__ == "__main__":
