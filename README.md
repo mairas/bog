@@ -37,8 +37,7 @@ owners = ["acme-corp"]
 
 # A renamed repo, a moved folder, or one that gained a remote: its old memories
 # still rank as the session's own. Aliases affect ranking only: a session keeps
-# the scopes it finds, so a key's next save supersedes what it would without
-# them. Both sides are full scopes, repo: or dir:. A repo renamed twice chains
+# the scopes it finds. Both sides are full scopes, repo: or dir:. A repo renamed twice chains
 # its aliases; a cycle is refused.
 [aliases]
 "repo:acme-corp/old-name" = "repo:acme-corp/new-name"

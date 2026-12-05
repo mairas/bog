@@ -45,9 +45,9 @@ def test_the_file_is_frontmatter_then_the_body() -> None:
     "value", ["no", "0123", "1.10", "12:30:45", "fix: the bug", "yes", "null", "~", "2026-03-10", "a\n---\nb", "---"]
 )
 def test_yaml_lookalike_values_round_trip_unchanged(value: str) -> None:
-    m = memory(title=value, summary=value, tags=(value,), key=value, body=value)
+    m = memory(title=value, summary=value, tags=(value,), body=value)
     back = parse(render(m))
-    assert (back.title, back.summary, back.tags, back.key, back.body) == (value, value, (value,), value, value)
+    assert (back.title, back.summary, back.tags, back.body) == (value, value, (value,), value)
 
 
 def test_supersession_fields_round_trip() -> None:
@@ -87,6 +87,14 @@ def test_a_hand_written_file_with_crlf_line_ends_and_missing_optional_fields() -
         (),
         None,
     )
+
+
+def test_a_stored_key_is_read_and_dropped() -> None:
+    m = memory(kind="checkpoint", status="open")
+    text = render(m).replace("status: open\n", "key: wip/release\nstatus: open\n")
+    assert "key: wip/release\n" in text
+    assert parse(text) == m
+    assert "key:" not in render(parse(text))
 
 
 def test_a_non_ascii_scope_round_trips() -> None:

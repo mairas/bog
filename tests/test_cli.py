@@ -56,14 +56,12 @@ def test_save_get_search_and_list(root: Path, capsys: pytest.CaptureFixture[str]
 
 def test_a_dir_scope_with_spaces_round_trips(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
     scope = "dir:~/My Projects/sääntö toimikunta"
-    bog(root, capsys, "save", "--kind", "note", "--title", "Meeting notes", "--scope", scope, "--key", "agenda")
+    bog(root, capsys, "save", "--kind", "note", "--title", "Meeting notes", "--scope", scope)
     code, out, _ = bog(root, capsys, "get", "1")
     assert code == 0 and f"scope: ['{scope}']\n" in out
     revised = bog(root, capsys, "supersede", "1", "--title", "Meeting notes, revised")
     assert revised == (0, "bog:2 supersedes bog:1\n", "")
     assert f"scope: ['{scope}']\n" in bog(root, capsys, "get", "2")[1]
-    code, out, _ = bog(root, capsys, "save", "--kind", "note", "--title", "Agenda", "--scope", scope, "--key", "agenda")
-    assert (code, out) == (0, "bog:3 supersedes bog:2\n")
 
 
 def test_a_body_from_stdin(root: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch) -> None:
@@ -75,11 +73,11 @@ def test_a_body_from_stdin(root: Path, capsys: pytest.CaptureFixture[str], monke
 def test_supersede_takes_what_it_is_not_given_from_the_old_memory(
     root: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    bog(root, capsys, "save", "--kind", "decision", "--title", "Old", "--summary", "alpha", "--key", "topic/a")
+    bog(root, capsys, "save", "--kind", "decision", "--title", "Old", "--summary", "alpha")
     code, out, _ = bog(root, capsys, "supersede", "1", "--summary", "beta")
     assert (code, out) == (0, "bog:2 supersedes bog:1\n")
     new = bog(root, capsys, "get", "2")[1]
-    assert "kind: decision\ntitle: Old\nsummary: beta\n" in new and "key: topic/a\n" in new
+    assert "kind: decision\ntitle: Old\nsummary: beta\n" in new
     assert bog(root, capsys, "search", "alpha")[1] == ""
     code, out, _ = bog(root, capsys, "search", "alpha", "--at", "2000-01-01T00:00:00Z")
     assert (code, out) == (0, "")
@@ -102,24 +100,22 @@ def test_restore(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
     assert bog(root, capsys, "search", "alpha")[1].startswith("bog:3  ")
 
 
-def test_a_backdated_save_reports_it_was_written_superseded(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
-    bog(root, capsys, "save", "--kind", "note", "--title", "t", "--key", "k")
-    code, out, _ = bog(
-        root, capsys, "save", "--kind", "note", "--title", "t", "--key", "k", "--created", "2000-01-01T00:00:00Z"
-    )
+def test_a_backdated_update_reports_it_was_written_superseded(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bog(root, capsys, "save", "--kind", "note", "--title", "t")
+    code, out, _ = bog(root, capsys, "supersede", "1", "--created", "2000-01-01T00:00:00Z")
     assert (code, out) == (0, "bog:2 is superseded by bog:1, which is later\n")
 
 
 def test_a_save_whose_head_cannot_be_marked_warns_and_exits_0(
     root: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    bog(root, capsys, "save", "--kind", "note", "--title", "t", "--key", "k")
+    bog(root, capsys, "save", "--kind", "note", "--title", "t")
 
     def fail(*_: object) -> None:
         raise OSError("disk full")
 
     monkeypatch.setattr(Store, "_mark_superseded", fail)
-    code, out, err = bog(root, capsys, "save", "--kind", "note", "--title", "t", "--key", "k")
+    code, out, err = bog(root, capsys, "supersede", "1", "--title", "t")
     assert (code, out) == (0, "bog:2 supersedes bog:1\n")
     assert err == "bog: warning: bog:2 is saved, but bog:1 is not marked superseded by it: disk full\n"
 

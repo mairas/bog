@@ -19,7 +19,7 @@ from typing import cast
 import yaml
 
 from bog.mask import scrub
-from bog.scopes import KEY_SPACE_PREFIXES, SCOPE_RE, fold, normalize, shapes
+from bog.scopes import SCOPE_RE, normalize, shapes
 
 KINDS = ("learning", "decision", "preference", "checkpoint", "summary", "note")
 # source.type; only the extracted layer is ever rebuilt.
@@ -44,10 +44,9 @@ class Memory:
     source: Mapping[str, SourceValue]
     scope: tuple[str, ...] = ()
     tags: tuple[str, ...] = ()
-    key: str = ""
     status: str = ""
-    # When it stopped being current: its superseder's created, or, for a save
-    # backdated behind several holders, the earliest of theirs.
+    # When it stopped being current: its superseder's created, or, for a
+    # write backdated behind its chain's head, the head's.
     invalidated_at: datetime | None = None
     supersedes: tuple[int, ...] = ()
     superseded_by: int | None = None
@@ -57,16 +56,6 @@ class Memory:
     @property
     def layer(self) -> str:
         return cast(str, self.source["type"])
-
-    @property
-    def key_spaces(self) -> tuple[str, ...]:
-        return key_spaces(self.scope)
-
-
-def key_spaces(scope: tuple[str, ...]) -> tuple[str, ...]:
-    """The repo and dir scopes a key is unique in, folded as scopes are
-    matched; memories with neither share ""."""
-    return tuple(fold(s) for s in scope if s.startswith(KEY_SPACE_PREFIXES)) or ("",)
 
 
 class MemoryFileError(ValueError):
@@ -110,7 +99,6 @@ def render(memory: Memory) -> str:
         "summary": memory.summary,
         "scope": list(memory.scope),
         "tags": list(memory.tags),
-        "key": memory.key,
         "status": memory.status,
         "created": format_time(memory.created),
         "written_at": format_time(memory.written_at),
@@ -159,7 +147,6 @@ FIELDS = (
     "summary",
     "scope",
     "tags",
-    "key",
     "status",
     "created",
     "written_at",
@@ -169,11 +156,14 @@ FIELDS = (
     "contradicts",
     "source",
 )
+# Fields that files from earlier versions may hold and that mean nothing now:
+# read and dropped, so those files still load rather than become error rows.
+RETIRED_FIELDS = ("key",)
 
 
 def _memory(data: dict[str, object], body: str) -> Memory:
     for name in data:
-        if name not in FIELDS:
+        if name not in FIELDS and name not in RETIRED_FIELDS:
             raise MemoryFileError(f"unknown field {name}")
     kind = _text(data, "kind", required=True)
     if kind not in KINDS:
@@ -194,7 +184,6 @@ def _memory(data: dict[str, object], body: str) -> Memory:
         source=_source(data.get("source")),
         scope=scope,
         tags=_texts(data, "tags"),
-        key=_text(data, "key"),
         status=_text(data, "status"),
         invalidated_at=_time(invalidated, "invalidated_at") if invalidated else None,
         supersedes=tuple(_int(v, "supersedes") for v in _texts(data, "supersedes")),

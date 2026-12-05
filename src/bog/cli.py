@@ -62,11 +62,10 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--body", help="the body, or - to read it from stdin")
         command.add_argument("--scope", action="append", help="repo:, dir:~/, umbrella:, lang:, tool: or everywhere")
         command.add_argument("--tag", action="append")
-        command.add_argument("--key")
         command.add_argument("--status", help="a checkpoint's open or done")
         command.add_argument("--created", type=timestamp, help="valid time (default: now)")
 
-    content(commands.add_parser("save", help="save a memory; one with a held key supersedes its holder"), True)
+    content(commands.add_parser("save", help="save a memory that starts a new chain"), True)
     supersede = commands.add_parser(
         "supersede", help="save a memory that replaces the head of a memory's chain; fields not given are the head's"
     )
@@ -95,7 +94,6 @@ def changes(args: argparse.Namespace) -> Changes:
         body=body,
         scope=None if scope is None else tuple(scope),
         tags=None if tags is None else tuple(tags),
-        key=args.key,
         status=args.status,
         created=args.created,
     )
@@ -110,7 +108,6 @@ def draft(args: argparse.Namespace) -> Draft:
         body=given.body or "",
         scope=given.scope or (),
         tags=given.tags or (),
-        key=given.key or "",
         status=given.status or "",
         created=given.created,
     )

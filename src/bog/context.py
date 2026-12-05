@@ -2,18 +2,15 @@
 
 A repo is named by the main worktree's path under home as `dir:~/<path>`, and
 also by its remote as `repo:owner/name` when it has one whose URL fits a
-scope: a keyed memory saved with both supersedes one saved before the repo
-gained its remote. Every worktree of a repo shares its remotes and main
-worktree, so all of them name the same repo. A directory outside git is named
-by its own path under home; one that does not exist is named by nothing. Paths
-are resolved through symlinks before they are made relative to the resolved
-home, so one folder reached two ways has one scope; a path outside home has
-none. Config aliases leave these scopes as found, so a keyed save reaches
-every key space the checkout has; they map old scopes to current ones in
+scope. Every worktree of a repo shares its remotes and main worktree, so all
+of them name the same repo. A directory outside git is named by its own path
+under home; one that does not exist is named by nothing. Paths are resolved
+through symlinks before they are made relative to the resolved home, so one
+folder reached two ways has one scope; a path outside home has none. Config
+aliases leave these scopes as found; they map old scopes to current ones in
 ranking, and in finding a repo's umbrella by owner. Umbrellas come from config
-rules, languages and tools from build files. Git is read through
-its CLI, never over the network; when git cannot run, there is no repo or dir
-scope.
+rules, languages and tools from build files. Git is read through its CLI,
+never over the network; when git cannot run, there is no repo or dir scope.
 """
 
 from __future__ import annotations
@@ -33,7 +30,7 @@ from urllib.parse import urlsplit
 
 from bog.config import Config
 from bog.mask import scrub
-from bog.scopes import DIR_PREFIX, DIR_RE, KEY_SPACE_PREFIXES, REPO_IDENTITY_RE, REPO_PREFIX, fold, normalize
+from bog.scopes import DIR_PREFIX, DIR_RE, REPO_IDENTITY_RE, REPO_PREFIX, fold, normalize
 from bog.store.index import SEARCH_LIMIT, Hit
 from bog.store.store import Store
 from bog.transcripts import effective_cwd
@@ -83,7 +80,7 @@ class Context:
         for s in scope:
             if s == "everywhere":
                 best = max(best, EVERYWHERE_BOOST)
-            elif s.startswith(KEY_SPACE_PREFIXES):
+            elif s.startswith((REPO_PREFIX, DIR_PREFIX)):
                 if fold(self.aliases.get(fold(s), s)) in current:
                     best = max(best, REPO_BOOST)
             elif fold(s) in own:

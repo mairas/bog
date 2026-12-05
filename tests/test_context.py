@@ -170,23 +170,6 @@ def test_aliases_leave_the_scopes_a_checkout_is_detected_with(home: Path) -> Non
         assert detect(main, config).scopes == found
 
 
-def test_a_save_under_a_dir_to_repo_alias_supersedes_the_checkpoint_from_before_the_remote(
-    home: Path, store: Store, now: datetime
-) -> None:
-    def checkpoint(minute: int, scope: tuple[str, ...]) -> int:
-        draft = Draft(kind="checkpoint", title="Release", key="wip/release", status="open", scope=scope)
-        return store.save(draft, now + timedelta(minutes=minute)).id
-
-    main = repo(home / "w" / "widget")
-    before_remote = checkpoint(0, detect(main, Config()).scopes)
-    git(main, "remote", "add", "origin", "git@git.example:example-org/widget.git")
-    config = Config(aliases={"dir:~/w/widget": "repo:example-org/widget"})
-    after_remote = checkpoint(1, detect(main, config).scopes)
-    assert [m.id for m in store.memories(kind="checkpoint")] == [after_remote]
-    old = store.get(before_remote)
-    assert old is not None and old.superseded_by == after_remote
-
-
 def test_a_directory_outside_git_is_scoped_by_its_path(home: Path) -> None:
     (home / "notes" / "2026").mkdir(parents=True)
     assert detect(home / "notes", Config()).scopes == ("dir:~/notes",)
