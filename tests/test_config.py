@@ -29,10 +29,6 @@ owners = ["my-handle"]
 "repo:other-org/renamed" = "repo:other-org/current"
 "dir:~/w/Old Name" = "repo:my-handle/new-name"
 
-[engram.projects]
-widget = "repo:example-org/widget"
-"client-a-portal" = "umbrella:client-a"
-
 [recall]
 mode = "sync"
 queries = false
@@ -66,7 +62,6 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
         floor=None,
     )
     assert (config.never_store, config.umbrellas, dict(config.aliases)) == ((), (), {})
-    assert dict(config.engram_projects) == {}
     assert config.remote == "origin"
 
 
@@ -86,7 +81,6 @@ def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> N
     }
     assert config.recall == Recall("sync", False, True, 3, 4, 7, 600, -1.5)
     assert config.remote == "upstream"
-    assert dict(config.engram_projects) == {"widget": "repo:example-org/widget", "client-a-portal": "umbrella:client-a"}
 
 
 def test_a_partial_file_keeps_the_other_defaults(work: Path) -> None:
@@ -182,17 +176,6 @@ def test_a_single_quoted_pattern_keeps_its_backslashes(work: Path) -> None:
         ('[aliases]\n"o/old" = "repo:o/n"\n', "alias 'o/old' must be a full scope: write it as repo:o/old"),
         ('[aliases]\n"repo:old" = "o/new"\n', "aliases.repo:old must be a full scope: write it as repo:o/new"),
         ("remote = 1\n", "remote must be a non-empty string"),
-        ("[engram]\nproject = 1\n", "unknown key engram.project"),
-        ("engram = 1\n", "engram must be a table"),
-        ("[engram.projects]\nwidget = 1\n", "engram.projects.widget must be a non-empty string"),
-        (
-            '[engram.projects]\nwidget = "example-org/widget"\n',
-            "engram.projects.widget must be a scope: repo:[<owner>/]<name>",
-        ),
-        (
-            '[engram.projects]\nnotes = "dir:~/w/../notes"\n',
-            "engram.projects.notes must be a scope: dir:~/<path> with no trailing slash",
-        ),
         ('remote = ""\n', "remote must be a non-empty string"),
         ('[recall]\nmode = "async"\n', "recall.mode must be one of worker, sync"),
         ('[recall]\nqueries = "yes"\n', "recall.queries must be true or false"),
@@ -214,29 +197,6 @@ def test_an_invalid_setting_is_refused_with_its_key(work: Path, text: str, messa
 def test_an_umbrella_name_may_hold_non_ascii_letters_and_is_read_composed(work: Path) -> None:
     text = '[umbrellas."sa\u0308a\u0308nto\u0308toimikunta"]\nowners = ["yhdistys"]\n'
     assert load(write(work, text)).umbrellas == (Umbrella("sääntötoimikunta", (), ("yhdistys",)),)
-
-
-def test_an_engram_project_may_map_to_a_dir_scope_read_composed(work: Path) -> None:
-    text = '[engram.projects]\nnotes = "dir:~/w/Muistiot/sa\u0308a\u0308nto\u0308"\n'
-    assert dict(load(write(work, text)).engram_projects) == {"notes": "dir:~/w/Muistiot/sääntö"}
-
-
-def test_a_credential_shaped_engram_scope_is_refused_without_echoing_it(work: Path) -> None:
-    password = "hunter" + "22"
-    with pytest.raises(ConfigError) as raised:
-        load(write(work, f'[engram.projects]\nnotes = "dir:~/w/password={password}"\n'))
-    assert "engram.projects.notes must be a scope: dir:~/<path>" in str(raised.value)
-    assert password not in str(raised.value)
-
-
-def test_an_engram_dir_scope_holding_never_store_text_is_refused_masked(work: Path) -> None:
-    text = "never_store = ['(?i)client-a']\n[engram.projects]\nboard = \"dir:~/w/Client-A/board\"\n"
-    with pytest.raises(ConfigError) as raised:
-        load(write(work, text))
-    assert "engram.projects.board holds never_store text: 'dir:~/w/[withheld]/board'" in str(raised.value)
-    assert "Client-A" not in str(raised.value)
-    other = "never_store = ['(?i)client-a']\n[engram.projects]\nportal = \"umbrella:client-a\"\n"
-    assert dict(load(write(work, other)).engram_projects) == {"portal": "umbrella:client-a"}, "only dir: scopes"
 
 
 def test_an_alias_chain_resolves_to_its_last_scope(work: Path) -> None:

@@ -22,11 +22,6 @@ of the wrong shape, is refused with the file and the key named.
     "repo:old-name" = "repo:owner/new-name"
     "dir:~/w/widget" = "repo:owner/widget"
 
-    [engram.projects]                 # each engram project's scope in an import,
-    "widget" = "repo:owner/widget"    # used as written: the aliases above do
-    "notes" = "dir:~/w/notes"         # not apply; a dir scope holding never_store
-    "portal" = "umbrella:acme"        # text is refused
-
     [recall]
     mode = "worker"                   # worker or sync
     queries = true                    # the queries call
@@ -50,16 +45,13 @@ from typing import Literal, cast
 
 from bog.mask import scrub
 from bog.scopes import (
-    DIR_PREFIX,
     DIR_RE,
     DIR_SHAPE,
     NAME_RE,
     REPO_IDENTITY_RE,
     REPO_PREFIX,
-    SCOPE_RE,
     fold,
     normalize,
-    shapes,
 )
 
 CONFIG_FILE = "config.toml"
@@ -105,8 +97,6 @@ class Config:
     aliases: Mapping[str, str] = field(default_factory=dict[str, str])
     remote: str = "origin"
     recall: Recall = Recall()
-    # engram project names, as written, and the scope each one's memories take.
-    engram_projects: Mapping[str, str] = field(default_factory=dict[str, str])
 
 
 class ConfigError(ValueError):
@@ -140,7 +130,7 @@ def load(path: Path) -> Config:
 
 
 def _config(data: dict[str, object]) -> Config:
-    _known(data, ("never_store", "models", "umbrellas", "aliases", "remote", "recall", "engram"), "")
+    _known(data, ("never_store", "models", "umbrellas", "aliases", "remote", "recall"), "")
     never_store = _patterns(data.get("never_store", []))
     return Config(
         models=_models(data.get("models", {})),
@@ -149,7 +139,6 @@ def _config(data: dict[str, object]) -> Config:
         aliases=_aliases(data.get("aliases", {})),
         remote=_string(data.get("remote", "origin"), "remote"),
         recall=_recall(data.get("recall", {})),
-        engram_projects=_engram_projects(data.get("engram", {}), never_store),
     )
 
 
@@ -310,19 +299,3 @@ def _recall(value: object) -> Recall:
         budget_tokens=_positive_int(table.get("budget_tokens", default.budget_tokens), "recall.budget_tokens"),
         floor=None if floor is None else float(floor),
     )
-
-
-def _engram_projects(value: object, never_store: tuple[re.Pattern[str], ...]) -> dict[str, str]:
-    table = _table(value, "engram")
-    _known(table, ("projects",), "engram.")
-    projects: dict[str, str] = {}
-    for name, scope in _table(table.get("projects", {}), "engram.projects").items():
-        key = f"engram.projects.{name}"
-        scope = normalize(_string(scope, key))
-        if not SCOPE_RE.fullmatch(scope) or scrub(scope, ()) != scope:
-            raise ConfigError(f"{key} must be a scope: {shapes(scope)}")
-        # The store refuses such a scope on every write; a dry run would not show it.
-        if scope.startswith(DIR_PREFIX) and (withheld := scrub(scope, never_store)) != scope:
-            raise ConfigError(f"{key} holds never_store text: {withheld!r}")
-        projects[name] = scope
-    return projects

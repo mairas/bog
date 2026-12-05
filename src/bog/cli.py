@@ -12,10 +12,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 from bog import config
-from bog.importer import ImportFileError, import_file
-from bog.importer import Result as ImportResult
-from bog.sources.engram import EngramError, Result, import_engram
-from bog.sources.projects import MappingError, ProjectMap, parse_map
+from bog.importer import ImportFileError, Result, import_file
 from bog.store.files import MAX_ID, Memory, parse_time, render
 from bog.store.index import SEARCH_LIMIT
 from bog.store.store import Changes, Draft, Store, StoreError, StoreWarning
@@ -42,13 +39,6 @@ def id_floor(text: str) -> int:
     if not text.isascii() or not text.isdigit() or not 0 < int(text) <= MAX_ID:
         raise argparse.ArgumentTypeError(f"not an id: {text}")
     return int(text)
-
-
-def project_mapping(text: str) -> tuple[str, str]:
-    try:
-        return parse_map(text)
-    except MappingError as e:
-        raise argparse.ArgumentTypeError(str(e)) from None
 
 
 def line(memory: Memory) -> str:
@@ -99,20 +89,6 @@ def parser() -> argparse.ArgumentParser:
     imports.add_argument("--id-floor", type=id_floor, metavar="N", help="the lowest id the import may give")
     imports.add_argument("--dry-run", action="store_true", help="count what would be imported; write nothing")
 
-    engram = commands.add_parser(
-        "import-engram", help="import engram's memories with their history, once, into an empty store"
-    )
-    engram.add_argument("--db", type=Path, required=True, help="engram's database, only ever read")
-    engram.add_argument(
-        "--map",
-        type=project_mapping,
-        action="append",
-        default=[],
-        metavar="NAME=SCOPE",
-        help="an engram project's scope, over [engram.projects] in the config",
-    )
-    engram.add_argument("--dry-run", action="store_true", help="count what would be imported; write nothing")
-
     commands.add_parser("reindex", help="rebuild the index from the files")
     commands.add_parser("status", help="count the memories and list the files that cannot be read")
     return p
@@ -159,7 +135,7 @@ def written(memory: Memory) -> str:
     return f"bog:{memory.id}"
 
 
-def import_report(result: ImportResult, dry_run: bool) -> None:
+def import_report(result: Result, dry_run: bool) -> None:
     """Tab-separated counts, the same in a dry run as in the real one."""
     write, invalidate = ("would write", "would invalidate") if dry_run else ("wrote", "invalidated")
     print(f"{write}\t{result.written}\t{invalidate}\t{result.invalidated}")
@@ -169,32 +145,7 @@ def import_report(result: ImportResult, dry_run: bool) -> None:
         print(f"scope\t{scope}\t{n}")
 
 
-def engram_report(result: Result, projects: ProjectMap, dry_run: bool) -> int:
-    """Tab-separated counts on stdout, problems on stderr; 1 when anything was left out."""
-    print(f"observations\t{result.observations}")
-    write, invalidate = ("would write", "would invalidate") if dry_run else ("wrote", "invalidated")
-    print(f"{write}\t{result.written}\t{invalidate}\t{result.invalidated}")
-    for kind, n in sorted(result.by_kind.items()):
-        print(f"kind\t{kind}\t{n}")
-    for name, n in sorted(result.by_project.items()):
-        print(f"project\t{name}\t{projects.scope(name) or '-'}\t{n}")
-    for scope, n in sorted(result.by_scope.items()):
-        print(f"scope\t{scope}\t{n}")
-    for name, n in result.unmapped.items():
-        print(f"unmapped\t{name}\t{n}")
-    for problem in result.refused:
-        print(f"bog: refused: {problem}", file=sys.stderr)
-    if result.unmapped and not dry_run:
-        print(
-            "bog: unmapped engram projects, nothing imported: map each with --map NAME=SCOPE"
-            " or under [engram.projects] in the config",
-            file=sys.stderr,
-        )
-        return 1
-    return 1 if result.refused else 0
-
-
-def run(args: argparse.Namespace, store: Store, settings: config.Config) -> int:
+def run(args: argparse.Namespace, store: Store) -> int:
     now = datetime.now(UTC)
     command: str = args.command
     if command == "get":
@@ -227,10 +178,6 @@ def run(args: argparse.Namespace, store: Store, settings: config.Config) -> int:
                 print(f"  {error.path}: {error.error}")
     elif command == "import":
         import_report(import_file(store, args.file, now, args.id_floor, args.dry_run), args.dry_run)
-    elif command == "import-engram":
-        projects = ProjectMap.build(settings.engram_projects, args.map, settings.never_store)
-        result = import_engram(store, args.db, projects, now, dry_run=args.dry_run)
-        return engram_report(result, projects, args.dry_run)
     return 0
 
 
@@ -243,8 +190,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             settings = config.load(root / config.CONFIG_FILE)
             with Store(root, settings.never_store) as store:
-                return run(args, store, settings)
-        except (config.ConfigError, StoreError, ImportFileError, EngramError, MappingError) as e:
+                return run(args, store)
+        except (config.ConfigError, StoreError, ImportFileError) as e:
             print(f"bog: {e}", file=sys.stderr)
             return 1
         finally:

@@ -138,7 +138,7 @@ def main_fixture() -> T:
         ts(86),
     )
     s.tool(ts(86), "Agent", description="Review the diff", prompt="long prompt", subagent_type="x")
-    s.tool(ts(86), "mcp__engram__mem_save", title="A title", content="body")
+    s.tool(ts(86), "mcp__notes__save", title="A title", content="body")
     s.tool(ts(86), "TaskList")
     s.text(ts(85), "Done:\n- one\n- two")
     s.user("Summary of earlier conversation", ts(85), isCompactSummary=True, isVisibleInTranscriptOnly=True)
@@ -175,7 +175,7 @@ Fixed.
 
 ## Assistant
 Agent: Review the diff
-mcp__engram__mem_save: A title
+mcp__notes__save: A title
 TaskList
 Done:
 - one
