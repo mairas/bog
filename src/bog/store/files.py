@@ -23,7 +23,7 @@ from bog.scopes import SCOPE_RE, normalize, shapes
 
 KINDS = ("learning", "decision", "preference", "checkpoint", "summary", "note")
 # source.type; only the extracted layer is ever rebuilt.
-LAYERS = ("explicit", "engram", "summary", "extracted")
+LAYERS = ("explicit", "engram", "imported", "summary", "extracted")
 CHECKPOINT_STATUSES = ("open", "done")
 DELIMITER = "---\n"
 SLUG_CHARS = 60
