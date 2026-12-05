@@ -6,7 +6,7 @@ The design is in [mairas/bog#1](https://github.com/mairas/bog/issues/1).
 
 ## Status
 
-Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. Recall and the Claude Code plugin do not exist yet, so there is nothing to install for Claude Code.
+Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import-engram` imports engram's memories with their history. Recall and the Claude Code plugin do not exist yet, so there is nothing to install for Claude Code.
 
 ## Configuration
 
@@ -42,7 +42,27 @@ owners = ["acme-corp"]
 [aliases]
 "repo:acme-corp/old-name" = "repo:acme-corp/new-name"
 "dir:~/work/widget" = "repo:acme-corp/widget"
+
+# The scope of each engram project's memories in an engram import, used as
+# written: aliases affect ranking only and do not change an imported scope.
+[engram.projects]
+"widget" = "repo:acme-corp/widget"
+"notes" = "dir:~/work/notes"
+"portal" = "umbrella:acme"
 ```
+
+## Importing engram
+
+The import is a one-time cutover: run it once, after engram has stopped being written and every session that had engram's tools has ended, into a store with no memories. It refuses a store that holds any. To retry an interrupted import, delete the store's memories and run it again.
+
+```sh
+bog import-engram --db ~/.engram/engram.db --dry-run
+bog import-engram --db ~/.engram/engram.db --map portal=umbrella:acme
+```
+
+The import reads engram's database through a private copy and never writes to it. Each revision of an engram memory becomes a memory in bog, superseded by the next at the time engram replaced it; a deleted one is invalidated at its deletion. Only the revisions of one engram memory chain; its topic key is kept in `source.topic_key`, so two engram memories that share one both stay current, as they are in engram. Global memories become `everywhere`, and session summaries record their session in `source.session` and are dated by their latest write (a deleted one by its latest write before the deletion). engram types without a kind of their own take the nearest (`discovery`, `pattern` and `bugfix` are learnings, `architecture` a decision); `wip` memories with a `wip/<slug>` topic key are checkpoints, open unless their text says `status: done`; `withdrawn` memories are notes, invalidated at their last write so that they are never current; any other type is a note.
+
+Every project with project or personal memories needs a scope, `repo:`, `dir:` or any other, from `[engram.projects]` or `--map NAME=SCOPE`, used as written; a run with an unmapped project lists it and writes nothing. A dry run prints counts by kind, project and scope, and the unmapped projects. A `dir:` scope holding `never_store` text is refused, in the config and in `--map`.
 
 ## Development
 
