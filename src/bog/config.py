@@ -59,12 +59,23 @@ RecallMode = Literal["worker", "sync"]
 RECALL_MODES: tuple[RecallMode, ...] = ("worker", "sync")
 ALIAS_RE = re.compile(rf"repo:{REPO_IDENTITY_RE.pattern}|{DIR_RE.pattern}")
 ALIAS_SHAPES = "repo:[<owner>/]<name> or dir:~/<path>"
+# Starting values for recall, kept conservative: few memories, no pick call
+# and no floor until the harness measures what the store's bm25 scores mean.
+# The harness's figures replace them.
+DEFAULT_RECALL_MODEL = "haiku"
+DEFAULT_RECALL_MODE: RecallMode = "worker"
+DEFAULT_QUERIES = True
+DEFAULT_PICK = False
+DEFAULT_REQUERY_MAX = 2
+DEFAULT_CAP = 5
+DEFAULT_BUDGET_TOKENS = 500
+DEFAULT_FLOOR: float | None = None
 
 
 @dataclass(frozen=True)
 class Models:
     summary: str = "haiku"
-    recall: str = "haiku"
+    recall: str = DEFAULT_RECALL_MODEL
     extract: str = "sonnet"
 
 
@@ -77,16 +88,14 @@ class Umbrella:
 
 @dataclass(frozen=True)
 class Recall:
-    """Starting values; the harness's figures replace them."""
-
-    mode: RecallMode = "worker"
-    queries: bool = True
-    pick: bool = False
+    mode: RecallMode = DEFAULT_RECALL_MODE
+    queries: bool = DEFAULT_QUERIES
+    pick: bool = DEFAULT_PICK
     requery_every: int | None = None
-    requery_max: int = 2
-    cap: int = 5
-    budget_tokens: int = 500
-    floor: float | None = None
+    requery_max: int = DEFAULT_REQUERY_MAX
+    cap: int = DEFAULT_CAP
+    budget_tokens: int = DEFAULT_BUDGET_TOKENS
+    floor: float | None = DEFAULT_FLOOR
 
 
 @dataclass(frozen=True)
