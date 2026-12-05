@@ -8,7 +8,7 @@ on this machine, and a later session needs them to pick the work up.
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 
 REDACTED = "[REDACTED]"
 WITHHELD = "[withheld]"
@@ -21,13 +21,25 @@ PRIVATE_RE = re.compile(r"<private>.*?</private>", re.I | re.S)
 URL_PASSWORD_RE = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^/\s:@\"'<>]*:)[^/\s@\"'<>]+(?=@)", re.I)
 # A command-line value: quoted, or a word that is not the next flag.
 FLAG_VALUE = r"(?:'[^'\n]*'|\"[^\"\n]*\"|(?!-)\S+)"
-SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
+# An "sk-" key has an upper-case letter, a run of 20 alphanumerics, or a
+# segment of eight or more with a digit, as hex and UUID tails do; a
+# lower-case slug such as a topic key, even one with "v2" in it, has none.
+# Judged after the match, since a lookahead at every "sk-" is quadratic.
+SK_KEY_RE = re.compile(r"[A-Z]|[A-Za-z0-9]{20}|(?<![A-Za-z0-9])(?=[A-Za-z0-9]{8})[A-Za-z0-9]*\d")
+
+
+def _mask_sk_key(match: re.Match[str]) -> str:
+    return REDACTED if SK_KEY_RE.search(match[0], 3) else match[0]
+
+
+SECRET_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str]]] = [
     (re.compile(r"(\bhttps://hooks\.slack\.com/(?:services|workflows)/)[A-Za-z0-9/_-]+"), r"\1" + REDACTED),
     (re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?-----END [A-Z0-9 ]*PRIVATE KEY-----", re.S), REDACTED),
     (re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}"), REDACTED),
+    (re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"), _mask_sk_key),
     (
         re.compile(
-            r"\b(?:sk-[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
+            r"\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}"
             r"|xox[abprs]-[A-Za-z0-9-]{10,}|glpat-[A-Za-z0-9_-]{20,}|AKIA[0-9A-Z]{16}|AIza[0-9A-Za-z_-]{35}"
             r"|[sr]k_(?:live|test)_[A-Za-z0-9]{10,}|hf_[A-Za-z0-9]{20,}|dckr_pat_[A-Za-z0-9_-]{20,}"
             r"|sq0(?:atp|csp)-[A-Za-z0-9_-]{22,}|SK[0-9a-fA-F]{32}\b|[0-9a-f]{32}-us\d{1,2}\b"
@@ -68,14 +80,21 @@ SECRET_PATTERNS: list[tuple[re.Pattern[str], str]] = [
     # type annotation, as in SECRET_KEY: str =. The value follows :, =, :=, ?=
     # or, when quoted, =>: unquoted, => is an arrow function or a match arm. A
     # quoted value is masked whole; an unquoted one needs six characters and
-    # not only digits.
+    # not only digits. Backticks do not count toward the six, so the closing
+    # one of inline code does not lengthen `id-token: write` into a value. A
+    # lower-case absolute path of two or more segments with no digit, with a
+    # mount mode such as :ro, stays: the command after a sudoers NOPASSWD:
+    # tag, or the target of a docker "$PWD":/srv/work mount. One segment, as
+    # in /hunter2x, a digit, as in /v1/keys/<hex>, or another suffix is masked.
     (
         re.compile(
             r"\b([A-Za-z0-9_]*?(?:password|passwd|pwd|passphrase|psk|secret|token|api[_-]?key|access[_-]?key"
             r"|account[_-]?key|private[_-]?key|preshared[_-]?key|secret[_-]?key(?:[_-]?base)?|client[_-]?secret"
             r"|_pass)(?![A-Za-z0-9_-])(?:[\"']\]?)?"
             r"(?:\s*:\s*[A-Za-z_][\w.\[\]]*(?=\s+(?::=|\?=|=)))?\s*(?:=>(?=\s*[\"'])|:=|\?=|=(?!>)|:)\s*)"
-            r"(?:\"[^\"\n]*\"|'[^'\n]*'|(?![0-9]+(?![^\s\"',;]))[^\s\"',;]{6,})",
+            r"(?:\"[^\"\n]*\"|'[^'\n]*'|(?![0-9]+(?![^\s\"',;]))"
+            r"(?!(?-i:/[a-z._-]+(?:/[a-z._-]+)+/?(?::(?:ro|rw|z|Z))?)`*(?![^\s\"',;]))"
+            r"(?:`*[^\s\"',;`]){6}[^\s\"',;]*)",
             re.I,
         ),
         r"\1" + REDACTED,
