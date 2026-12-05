@@ -34,6 +34,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/importer.py` | `bog import`: memories and their chains from a JSON Lines file, checked whole before anything is written |
 | `src/bog/mcp_server.py` | `bog mcp`: the MCP server's model-free `search`, `get` and `save` |
 | `src/bog/cli.py` | The `bog` command |
+| `plugin/` | The Claude Code plugin: the MCP server's config and the `bog-recall` agent |
 
 ## Rules that later changes keep
 

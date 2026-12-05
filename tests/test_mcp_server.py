@@ -1,24 +1,27 @@
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import sys
 from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import cast
 
 import anyio
 import pytest
+import yaml
 from mcp.client import Client
 from mcp.client.stdio import StdioServerParameters
 from mcp.server.mcpserver import MCPServer
 from mcp_types import CallToolResult, TextContent
 
 from bog import render
-from bog.config import Config
+from bog.config import DEFAULT_RECALL_MODEL, Config
 from bog.context import Context, detect
 from bog.mask import REDACTED
-from bog.mcp_server import NO_MATCH, PROJECT_DIR_ENV, build, session_dir
+from bog.mcp_server import NO_MATCH, PROJECT_DIR_ENV, SERVER_NAME, build, session_dir
 from bog.session_start import session_start
 from bog.store.files import format_time
 from bog.store.store import Draft, Store
@@ -301,3 +304,28 @@ def test_over_stdio_the_server_answers_search_and_save_in_the_project_claude_cod
     assert f"bog:{saved_id(reply)} " in found and f"bog:{first} " not in found
     memory = store.get(saved_id(ok(params, "save", kind="learning", title="Order spare gaskets")))
     assert memory is not None and REPO in memory.scope, "the scope comes from the project, not the cwd"
+
+
+PLUGIN = Path(__file__).parent.parent / "plugin"
+PLUGIN_NAME = "bog"
+
+
+def test_the_plugin_starts_the_server_as_bog_mcp() -> None:
+    servers = json.loads((PLUGIN / ".mcp.json").read_text())["mcpServers"]
+    assert servers == {SERVER_NAME: {"type": "stdio", "command": "bog", "args": ["mcp"]}}
+
+
+def test_the_recall_agent_uses_only_the_servers_search_and_get(server: MCPServer) -> None:
+    async def names() -> set[str]:
+        async with Client(server) as client:
+            return {tool.name for tool in (await client.list_tools()).tools}
+
+    head = (PLUGIN / "agents" / "bog-recall.md").read_text().split("---\n")[1]
+    frontmatter = cast(dict[str, str], yaml.load(head, Loader=yaml.BaseLoader))
+    assert frontmatter["name"] == "bog-recall"
+    assert frontmatter["model"] == DEFAULT_RECALL_MODEL
+    # Claude Code names a plugin's MCP tools mcp__plugin_<plugin>_<server>__<tool>.
+    prefix = f"mcp__plugin_{PLUGIN_NAME}_{SERVER_NAME}__"
+    tools = [t.strip() for t in frontmatter["tools"].split(",")]
+    assert tools == [prefix + "search", prefix + "get"]
+    assert {t.removeprefix(prefix) for t in tools} <= anyio.run(names)
