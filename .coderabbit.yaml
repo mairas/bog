@@ -96,8 +96,8 @@ reviews:
         **Judge whether a test can fail.** Value tests that fail when the
         production change is reverted. Flag assertions that restate the
         implementation rather than checking a stated expectation, and tests
-        that could reach the real `claude` or read the real `~/.claude`,
-        `~/.claude-mem` or `~/.bog`.
+        that could reach the real `claude` or read the real `~/.claude`
+        or `~/.bog`.
 
     - path: '**/*.md'
       instructions: |

@@ -18,7 +18,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 
 | Path | What it holds |
 |---|---|
-| `src/bog/transcripts.py` | Reading Claude Code transcripts: prompts, condensing, chunking, eligibility, claude-mem archive sessions, private files |
+| `src/bog/transcripts.py` | Reading Claude Code transcripts: prompts, condensing, chunking, eligibility, private files |
 | `src/bog/claude.py` | The one wrapper for background `claude -p` calls |
 | `src/bog/mask.py` | The write-path filters: credential masking and never-store withholding |
 | `src/bog/prompts.py` | Frozen, versioned prompt files and the registry that holds them to one text per version |
@@ -42,7 +42,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 - **Scope ranks, it never excludes.** `context.search` multiplies each hit's bm25 score by the best match between the memory's scopes and the session's: exact repo or dir (through config aliases applied to both the memory's scopes and the session's, from either kind to either kind, in any letter case, each followed to the end of its chain) over umbrella over language or tool over everywhere over none. A strong text match in another repo still comes back. `Store.search` itself knows nothing of scope, and the hits keep their bm25 rank. The relevance floor judges that unboosted rank, and `context.search` applies it before cutting to the limit, so weak hits in the session's own repo cannot push strong ones out. Aliases affect only ranking: `detect` returns the scopes it finds without them.
 - **The context reads git through its CLI and nothing else**: no network, no `insteadOf` rewriting. A repo is named by its main worktree's path as `dir:~/<path>` and, when one remote's URL fits a scope (the configured `remote`, else `origin`, else the first by name), also as `repo:owner/name`; a directory outside git is named by its own path. Paths are resolved through symlinks, and so is home, before one is made relative to the other. A path outside home, home itself, a directory that does not exist, a path holding `never_store` text, or anything that fits no scope gives no repo or dir scope rather than a scrubbed one, and so does a git that cannot run.
 - **The store's directories are 0700 and its files 0600** whatever the caller's umask; the CLI also sets umask 077.
-- **Transcripts and the claude-mem archive are only read.**
+- **Transcripts are only read.**
 - **bog names no other memory system.** No code, config, command, layer, fixture or doc depends on one; moving another system's memories into bog is a converter outside this repository that writes a file for `bog import`.
 - **The import is a one-time cutover.** `bog import` runs once into a store with no memories, and refuses a store holding any memory or an unreadable memory file before it reads its file, dry run included; there is no `--since` and no reconciling afterwards. Every line is checked, the store's write checks included, before anything is written, and a bad line is refused by its number. A record supersedes only an earlier record that nothing else supersedes, that has no `ended`, and that is created no later than it, so the store never turns a supersession into a lost race. Records are written in `created` order, writes before ends at one time and file order within a time; the summary line is derived from the body after masking, so the cut cannot leave half a credential. Imported memories have `source.type` `imported`.
 - **Token budgets become characters at 2.5 a token** (`transcripts.CHARS_PER_TOKEN`).
@@ -60,7 +60,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
   - `work`: a throwaway directory under `/tmp`. Not `$TMPDIR`: inside a Claude Code session that is a scratchpad path, which the transcript rules exclude.
   - `now`: the fixed clock. Code that judges time takes the time as an argument.
   - `claude_stub`: a stub `claude` on a `PATH` that holds nothing else of the user's. It records argv, cwd, the worker marker, whether an API key reached it, stdin, the system prompt and file modes, and replies from queued specs. No test runs the real `claude`.
-- No test reads `~/.claude`, `~/.claude-mem` or `~/.bog`; tests that need a home set `HOME` to a directory under `work`.
+- No test reads `~/.claude` or `~/.bog`; tests that need a home set `HOME` to a directory under `work`.
 
 ## Public repository
 

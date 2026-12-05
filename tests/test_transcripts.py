@@ -1,15 +1,12 @@
-"""Transcript fixtures are synthetic, shaped like Claude Code's jsonl entries
-and claude-mem's schema."""
+"""Transcript fixtures are synthetic, shaped like Claude Code's jsonl entries."""
 
 from __future__ import annotations
 
 import json
 import os
-import sqlite3
 import stat
 from datetime import datetime, timedelta
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
 
 import pytest
 
@@ -433,104 +430,6 @@ def test_only_cli_and_desktop_sessions_are_interactive(entrypoint: str | None, i
 
 def test_naive_timestamps_are_utc() -> None:
     assert t.parse_time(NOW.strftime("%Y-%m-%dT%H:%M")) == NOW
-
-
-# --- the claude-mem archive ---------------------------------------------------
-
-ARCHIVE_DECISION = (
-    "## 2025-05-01T09:00:00.000Z [decision] Pick the pump\n\n- Pump A draws 2 A\n- Pump B is louder\n\n"
-    "Chose pump A for its draw."
-)
-ARCHIVE_UNTITLED = "## 2025-05-01T10:00:00.000Z [discovery] -\n\nfacts that are not a list"
-ARCHIVE_BARE = "## 2025-05-01T11:00:00.000Z [change] Only a title"
-
-
-def build_archive(path: Path) -> Path:
-    db = sqlite3.connect(path)
-    db.executescript("""
-        CREATE TABLE sdk_sessions (id INTEGER PRIMARY KEY, content_session_id TEXT NOT NULL,
-            memory_session_id TEXT UNIQUE, project TEXT NOT NULL, user_prompt TEXT,
-            started_at TEXT NOT NULL, started_at_epoch INTEGER NOT NULL);
-        CREATE TABLE observations (id INTEGER PRIMARY KEY AUTOINCREMENT,
-            memory_session_id TEXT NOT NULL, project TEXT NOT NULL, text TEXT, type TEXT NOT NULL,
-            title TEXT, subtitle TEXT, facts TEXT, narrative TEXT, concepts TEXT,
-            created_at TEXT NOT NULL, created_at_epoch INTEGER NOT NULL);
-        INSERT INTO sdk_sessions VALUES (2, 'cc-9', 'mem-9', 'pumps', 'p', '2025-05-01T08:00:00Z', 0);
-    """)
-    rows = [  # inserted out of order: sections follow created_at
-        ("mem-9", "discovery", None, "facts that are not a list", None, "2025-05-01T10:00:00.000Z"),
-        (
-            "mem-9",
-            "decision",
-            "Pick the pump",
-            '["Pump A draws 2 A", "Pump B is louder"]',
-            "Chose pump A for its draw.",
-            "2025-05-01T09:00:00.000Z",
-        ),
-        ("mem-9", "change", "Only a title", "[]", "", "2025-05-01T11:00:00.000Z"),
-        ("mem-other", "decision", "Another session", None, "n", "2025-05-01T09:30:00.000Z"),
-    ]
-    for sid, kind, title, facts, narrative, created in rows:
-        db.execute(
-            "INSERT INTO observations (memory_session_id, project, type, title, facts, narrative, "
-            "created_at, created_at_epoch) VALUES (?,'pumps',?,?,?,?,?,0)",
-            (sid, kind, title, facts, narrative, created),
-        )
-    db.commit()
-    db.close()
-    return path
-
-
-def test_an_archive_session_renders_one_section_per_observation(work: Path) -> None:
-    db = build_archive(work / "archive.db")
-    sections = [ARCHIVE_DECISION, ARCHIVE_UNTITLED, ARCHIVE_BARE]
-    assert t.archive_turns(db, "cc-9") == sections, "found by its Claude Code ID"
-    assert t.archive_turns(db, "mem-9") == sections, "found by its memory_session_id"
-    for unknown in ("nope", "x' OR '1'='1"):
-        with pytest.raises(ValueError, match="unknown archive session"):
-            t.archive_turns(db, unknown)
-    assert t.chunk(sections, budget_tokens=48)[1:] == [t.join_turns(sections[1:])], (
-        "archive sections chunk like transcript turns"
-    )
-
-
-def test_the_archive_is_opened_read_only_and_never_created(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    db = build_archive(work / "archive.db")
-    connects: list[tuple[str, object]] = []
-    real_connect = sqlite3.connect
-
-    def recording_connect(database: str, *args: object, **kwargs: object) -> sqlite3.Connection:
-        connects.append((database, kwargs.get("uri")))
-        return real_connect(database, uri=True)
-
-    monkeypatch.setattr(sqlite3, "connect", recording_connect)
-    t.archive_turns(db, "cc-9")
-    assert [(parse_qs(urlparse(d).query), uri) for d, uri in connects] == [({"mode": ["ro"]}, True)]
-    with pytest.raises(FileNotFoundError, match="archive not found"):
-        t.archive_turns(work / "nope.db", "cc-9")
-    assert not (work / "nope.db").exists()
-
-
-def test_an_archive_without_observations_is_an_error(work: Path) -> None:
-    tableless = work / "tableless.db"
-    sqlite3.connect(tableless).executescript("CREATE TABLE other (id INTEGER PRIMARY KEY);").close()
-    with pytest.raises(sqlite3.OperationalError, match="no such table: observations"):
-        t.archive_turns(tableless, "cc-9")
-
-
-@pytest.mark.parametrize(
-    ("facts", "lines"),
-    [
-        ('["a", "b"]', ["- a", "- b"]),
-        ('["x", {"k": "v"}, 3, null]', ["- x", '- {"k":"v"}', "- 3", "- null"]),
-        ('{"a": 1, "b": [2]}', ['{"a":1,"b":[2]}']),
-        ("42", ["42"]),
-        ('"plain"', ["plain"]),
-        ("not json", ["not json"]),
-    ],
-)
-def test_fact_lines(facts: str, lines: list[str]) -> None:
-    assert t._fact_lines(facts) == lines  # pyright: ignore[reportPrivateUsage]
 
 
 # --- private files ------------------------------------------------------------
