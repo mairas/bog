@@ -167,13 +167,13 @@ class Store:
 
     def save(self, draft: Draft, now: datetime) -> Memory:
         """Write a memory that starts a new chain."""
-        draft = self._checked(draft, now)
+        draft = self.checked(draft, now)
         with self._lock():
             self.index.reconcile()
             return self._write(draft, None, now)
 
     def supersede(self, old_id: int, draft: Draft, now: datetime) -> Memory:
-        draft = self._checked(draft, now)
+        draft = self.checked(draft, now)
         with self._lock():
             self.index.reconcile()
             return self._write(draft, old_id, now)
@@ -192,7 +192,7 @@ class Store:
                 Draft(head.kind, head.title, head.summary, head.body, head.scope, head.tags, head.status),
                 **given,
             )
-            return self._write(self._checked(draft, now), old_id, now)
+            return self._write(self.checked(draft, now), old_id, now)
 
     def restore(self, old_id: int, now: datetime) -> Memory:
         """Write a copy of an older memory that supersedes its chain's head."""
@@ -205,7 +205,7 @@ class Store:
                 raise StoreError(f"bog:{old_id} is already current")
             source = {"type": "explicit", "restored_from": str(old.id)}
             draft = Draft(old.kind, old.title, old.summary, old.body, old.scope, old.tags, old.status, None, source)
-            return self._write(self._checked(draft, now), old_id, now)
+            return self._write(self.checked(draft, now), old_id, now)
 
     def invalidate(self, memory_id: int, at: datetime, now: datetime) -> Memory | None:
         """End a current memory's valid time with no successor, as a deletion
@@ -239,7 +239,7 @@ class Store:
             self.index.rebuild()
             return self.index.counts()[0]
 
-    def _checked(self, draft: Draft, now: datetime) -> Draft:
+    def checked(self, draft: Draft, now: datetime) -> Draft:
         """The draft through the write-path filters, then validated."""
 
         def clean(text: str) -> str:
@@ -261,20 +261,20 @@ class Store:
             source=source,
         )
         if draft.kind not in KINDS:
-            raise StoreError(f"kind must be one of {', '.join(KINDS)}: {draft.kind}")
+            raise StoreError(f"kind must be one of {', '.join(KINDS)}: {clean(draft.kind)!r}")
         if not draft.title:
             raise StoreError("a memory needs a title")
         for s in draft.scope:
             # A credential can fit the plain shape; masking would change it, so it is refused.
-            masked = scrub(s, ())
-            if not SCOPE_RE.fullmatch(s) or masked != s:
-                raise StoreError(f"scope {masked!r} is not {shapes(s)}")
+            if not SCOPE_RE.fullmatch(s) or scrub(s, ()) != s:
+                raise StoreError(f"scope {clean(s)!r} is not {shapes(s)}")
             # A path carries folder names, such as a client's, that the user may have asked never to store.
             if s.startswith(DIR_PREFIX) and (withheld := scrub(s, self.never_store)) != s:
                 raise StoreError(f"scope {withheld!r} holds never_store text")
         if draft.kind == "checkpoint":
             if draft.status not in CHECKPOINT_STATUSES:
-                raise StoreError(f"a checkpoint's status is {' or '.join(CHECKPOINT_STATUSES)}: {draft.status!r}")
+                statuses = " or ".join(CHECKPOINT_STATUSES)
+                raise StoreError(f"a checkpoint's status is {statuses}: {clean(draft.status)!r}")
         elif draft.status:
             raise StoreError("only a checkpoint has a status")
         if draft.created is not None and draft.created.tzinfo is None:

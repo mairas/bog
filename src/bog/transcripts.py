@@ -1,7 +1,7 @@
-"""Claude Code transcripts: reading, prompt detection, condensing, chunking,
-eligibility, and claude-mem archive sessions rendered as sections.
+"""Claude Code transcripts: reading, prompt detection, condensing, chunking
+and eligibility.
 
-Transcripts and the claude-mem archive are only ever read.
+Transcripts are only ever read.
 """
 
 from __future__ import annotations
@@ -9,7 +9,6 @@ from __future__ import annotations
 import json
 import os
 import re
-import sqlite3
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -22,7 +21,6 @@ CHARS_PER_TOKEN = 2.5
 CHUNK_TOKEN_BUDGET = 100_000
 DEFAULT_QUIET_MINUTES = 30
 TARGET_MAX_CHARS = 200
-PLACEHOLDER = "-"
 
 MESSAGE_TYPES = ("user", "assistant")
 # A session a person ran; sdk-* and every other entrypoint, or none, is not one.
@@ -403,65 +401,6 @@ def list_transcripts(
         listing.append((info, status, project))
     listing.sort(key=lambda r: (r[0].last_message_at is None, r[0].last_message_at or "", str(r[0].path)))
     return listing
-
-
-# --- the claude-mem archive ---------------------------------------------------
-
-
-def open_archive(db_path: StrPath) -> sqlite3.Connection:
-    """The claude-mem archive, opened read-only; a missing file is an error,
-    never created."""
-    db_path = Path(db_path)
-    if not db_path.is_file():
-        raise FileNotFoundError(f"archive not found: {db_path}")
-    return sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True)
-
-
-def _json_text(value: object) -> str:
-    """A string as itself, any other JSON value as compact JSON."""
-    return value if isinstance(value, str) else json.dumps(value, separators=(",", ":"), ensure_ascii=False)
-
-
-def _fact_lines(facts: str | None) -> list[str]:
-    """claude-mem stores facts as a JSON list of strings, rendered as a list;
-    any other JSON value is one line, and text that is not JSON is kept as is."""
-    if not facts:
-        return []
-    try:
-        parsed: object = json.loads(facts)
-    except ValueError:
-        return [facts]
-    if isinstance(parsed, list):
-        return [f"- {_json_text(fact)}" for fact in cast(list[object], parsed)]
-    return [_json_text(parsed)]
-
-
-def archive_turns(db_path: StrPath, session_id: str) -> list[str]:
-    """One section per observation of an archive session, oldest first. The ID
-    is a memory_session_id or a Claude Code ID joined through sdk_sessions."""
-    db = open_archive(db_path)
-    try:
-        rows: list[tuple[object, ...]] = db.execute(
-            """SELECT created_at, type, title, facts, narrative FROM observations
-               WHERE memory_session_id = ? OR memory_session_id IN
-                   (SELECT memory_session_id FROM sdk_sessions WHERE content_session_id = ?)
-               ORDER BY created_at, id""",
-            (session_id, session_id),
-        ).fetchall()
-    finally:
-        db.close()
-    if not rows:
-        raise ValueError(f"unknown archive session: {session_id}")
-    sections: list[str] = []
-    for created, kind, title, facts, narrative in rows:
-        parts = [f"## {created} [{kind}] {title or PLACEHOLDER}"]
-        fact_lines = _fact_lines(_text(facts))
-        if fact_lines:
-            parts.append("\n".join(fact_lines))
-        if narrative:
-            parts.append(str(narrative))
-        sections.append("\n\n".join(parts))
-    return sections
 
 
 # --- private files ------------------------------------------------------------
