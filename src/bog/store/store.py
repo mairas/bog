@@ -24,19 +24,18 @@ from pathlib import Path
 from types import TracebackType
 
 from bog.mask import scrub
+from bog.scopes import DIR_PREFIX, KEY_SPACE_PREFIXES, SCOPE_RE, normalize, shapes
 from bog.store.files import (
     CHECKPOINT_STATUSES,
     KINDS,
     LAYERS,
     MAX_ID,
-    SCOPE_RE,
-    SCOPE_SHAPES,
     Memory,
     MemoryFileError,
     SourceValue,
     filename,
     format_time,
-    key_space,
+    key_spaces,
     parse,
     render,
 )
@@ -170,7 +169,7 @@ class Store:
     # Writing
 
     def save(self, draft: Draft, now: datetime) -> Memory:
-        """Write a memory; one with a held key supersedes the key's holder."""
+        """Write a memory; one with a held key supersedes its holders."""
         draft = self._checked(draft, now)
         with self._lock():
             self.index.reconcile()
@@ -236,6 +235,7 @@ class Store:
             title=clean(draft.title),
             summary=clean(draft.summary),
             body=clean(draft.body),
+            scope=tuple(normalize(s) for s in draft.scope),
             tags=tags,
             key=clean(draft.key),
             source=source,
@@ -248,7 +248,10 @@ class Store:
             # A credential can fit the plain shape; masking would change it, so it is refused.
             masked = scrub(s, ())
             if not SCOPE_RE.fullmatch(s) or masked != s:
-                raise StoreError(f"scope {masked!r} is not {SCOPE_SHAPES}")
+                raise StoreError(f"scope {masked!r} is not {shapes(s)}")
+            # A path carries folder names, such as a client's, that the user may have asked never to store.
+            if s.startswith(DIR_PREFIX) and (withheld := scrub(s, self.never_store)) != s:
+                raise StoreError(f"scope {withheld!r} holds never_store text")
         if draft.kind == "checkpoint":
             if not CHECKPOINT_KEY_RE.fullmatch(draft.key):
                 raise StoreError(f"a checkpoint's key is wip/<slug>: {draft.key!r}")
@@ -256,8 +259,8 @@ class Store:
                 raise StoreError(f"a checkpoint's status is {' or '.join(CHECKPOINT_STATUSES)}: {draft.status!r}")
         elif draft.status:
             raise StoreError("only a checkpoint has a status")
-        if draft.key and sum(s.startswith("repo:") for s in draft.scope) > 1:
-            raise StoreError("a memory with a key has at most one repo scope, the one its key is unique in")
+        if draft.key and any(sum(s.startswith(p) for s in draft.scope) > 1 for p in KEY_SPACE_PREFIXES):
+            raise StoreError("a memory with a key has at most one repo and one dir scope: its key spaces")
         if draft.created is not None and draft.created.tzinfo is None:
             raise StoreError(f"created has no timezone: {draft.created}")
         # A future valid time would make every later save to its key superseded on arrival.
@@ -268,14 +271,16 @@ class Store:
         return draft
 
     def _write(self, draft: Draft, target: int | None, now: datetime) -> Memory:
-        """With the lock held and the index reconciled."""
-        head = None if target is None else self._head(target)
+        """With the lock held and the index reconciled. A keyed save
+        supersedes the key's holder in each of its key spaces."""
+        heads = [] if target is None else [self._head(target)]
         if draft.key:
-            holder = self.index.key_holder(draft.key, key_space(draft.scope))
-            if holder is not None and head is not None and holder.id != head.id:
-                raise StoreError(f"key {draft.key} is held by bog:{holder.id}, outside the chain of bog:{target}")
-            if head is None:
-                head = holder
+            holders = self.index.key_holders(draft.key, key_spaces(draft.scope))
+            for holder in holders:
+                if heads and holder.id != heads[0].id:
+                    raise StoreError(f"key {draft.key} is held by bog:{holder.id}, outside the chain of bog:{target}")
+            if not heads:
+                heads = holders
         created = now if draft.created is None else draft.created
         memory = Memory(
             id=self._next_id(),
@@ -291,13 +296,16 @@ class Store:
             status=draft.status,
             body=draft.body,
         )
-        if head is not None:
-            # A tie goes to the new write: it is the later word on the matter.
-            if created >= head.created:
-                memory = replace(memory, supersedes=(head.id,))
-            else:
-                # It lost the race to a later memory, or was backdated behind one.
-                memory = replace(memory, superseded_by=head.id, invalidated_at=head.created)
+        # A tie goes to the new write: it is the later word on the matter.
+        memory = replace(memory, supersedes=tuple(sorted(h.id for h in heads if created >= h.created)))
+        later = [h for h in heads if created < h.created]
+        if later:
+            # It lost the race to a later memory, or was backdated behind one.
+            # It ends at the earliest, which takes over its key there; the chain
+            # leads to the newest, the key's current holder.
+            latest = max(later, key=lambda h: (h.created, h.id))
+            ends = min(h.created for h in later)
+            memory = replace(memory, superseded_by=latest.id, invalidated_at=ends)
         directory = self.root / MEMORIES_DIR / memory.kind
         directory.mkdir(mode=PRIVATE_DIR, exist_ok=True)
         path = directory / filename(memory)
@@ -306,13 +314,13 @@ class Store:
         # honours, not a head pointing at a memory that never landed.
         write_atomic(path, render(memory))
         self.index.update(path)
-        if head is not None and memory.supersedes:
+        for head_id in memory.supersedes:
             try:
-                self._mark_superseded(head.id, memory.id, created)
+                self._mark_superseded(head_id, memory.id, created)
             except (StoreError, OSError) as e:
                 # Raising would report a save that landed as failed, and a retry would save it twice.
                 warnings.warn(
-                    f"bog:{memory.id} is saved, but bog:{head.id} is not marked superseded by it: {e}",
+                    f"bog:{memory.id} is saved, but bog:{head_id} is not marked superseded by it: {e}",
                     StoreWarning,
                     stacklevel=3,
                 )

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import re
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 
@@ -88,6 +89,24 @@ def test_a_hand_written_file_with_crlf_line_ends_and_missing_optional_fields() -
     )
 
 
+def test_a_non_ascii_scope_round_trips() -> None:
+    m = memory(scope=("repo:yhdistys/sääntötoimikunta", "umbrella:sääntötoimikunta"))
+    assert parse(render(m)) == m
+
+
+@pytest.mark.parametrize(
+    "scope", ["dir:~/My Projects/sääntö toimikunta", "dir:~/w/ leading and trailing ", "dir:~/w/no: [yaml]"]
+)
+def test_a_dir_scope_round_trips(scope: str) -> None:
+    m = memory(scope=(scope,))
+    assert parse(render(m)) == m
+
+
+def test_a_hand_written_decomposed_scope_is_read_composed() -> None:
+    text = render(memory(scope=("umbrella:sääntö",))).replace("sääntö", "sa\u0308a\u0308nto\u0308")
+    assert parse(text).scope == ("umbrella:sääntö",)
+
+
 def test_an_empty_body() -> None:
     m = memory(body="")
     assert render(m).endswith("---\n")
@@ -121,6 +140,12 @@ BROKEN = {
     "written_at: 2026-03-10T12:00:00Z\nsource: {type: explicit}\n---\n",
     "url scope": "---\nid: 1\nkind: note\ntitle: x\ncreated: 2026-03-10T12:00:00Z\n"
     "written_at: 2026-03-10T12:00:00Z\nsource: {type: explicit}\nscope: ['repo:https://git.example/a/x']\n---\n",
+    "dir with a .. segment": "---\nid: 1\nkind: note\ntitle: x\ncreated: 2026-03-10T12:00:00Z\n"
+    "written_at: 2026-03-10T12:00:00Z\nsource: {type: explicit}\nscope: ['dir:~/w/../x']\n---\n",
+    "dir with a control character": "---\nid: 1\nkind: note\ntitle: x\ncreated: 2026-03-10T12:00:00Z\n"
+    'written_at: 2026-03-10T12:00:00Z\nsource: {type: explicit}\nscope: ["dir:~/w/a\\x07b"]\n---\n',
+    "absolute dir": "---\nid: 1\nkind: note\ntitle: x\ncreated: 2026-03-10T12:00:00Z\n"
+    "written_at: 2026-03-10T12:00:00Z\nsource: {type: explicit}\nscope: ['dir:/srv/x']\n---\n",
     "created after year 9999 in UTC": "---\nid: 1\nkind: note\ntitle: x\ncreated: 9999-12-31T23:00:00-05:00\n"
     "written_at: 2026-03-10T12:00:00Z\nsource: {type: explicit}\n---\n",
 }
@@ -142,6 +167,11 @@ def test_a_refused_scope_is_reported_masked() -> None:
         parse(text)
     assert "scope" in str(error.value)
     assert token not in str(error.value)
+
+
+def test_a_refused_dir_scope_is_reported_with_the_dir_rules() -> None:
+    with pytest.raises(MemoryFileError, match=re.escape("no trailing slash, no empty, '.' or '..' segment")):
+        parse(BROKEN["dir with a .. segment"])
 
 
 def test_the_filename_is_the_id_and_a_slug_of_the_title() -> None:

@@ -19,17 +19,12 @@ from typing import cast
 import yaml
 
 from bog.mask import scrub
+from bog.scopes import KEY_SPACE_PREFIXES, SCOPE_RE, fold, normalize, shapes
 
 KINDS = ("learning", "decision", "preference", "checkpoint", "summary", "note")
 # source.type; only the extracted layer is ever rebuilt.
 LAYERS = ("explicit", "engram", "summary", "extracted")
 CHECKPOINT_STATUSES = ("open", "done")
-REPO_PREFIX = "repo:"
-# Plain names only, so that no URL or credential can enter a scope: scopes
-# are matched in recall and name key spaces, so they are refused, not masked.
-SCOPE_NAME = r"[A-Za-z0-9][A-Za-z0-9._-]*"
-SCOPE_RE = re.compile(rf"repo:(?:{SCOPE_NAME}/)?{SCOPE_NAME}|(?:umbrella|lang|tool):{SCOPE_NAME}|everywhere")
-SCOPE_SHAPES = "repo:[<owner>/]<name>, umbrella:<name>, lang:<name>, tool:<name> or everywhere"
 DELIMITER = "---\n"
 SLUG_CHARS = 60
 # The index stores ids in SQLite INTEGER columns.
@@ -51,7 +46,9 @@ class Memory:
     tags: tuple[str, ...] = ()
     key: str = ""
     status: str = ""
-    invalidated_at: datetime | None = None  # the created of the memory that superseded this one
+    # When it stopped being current: its superseder's created, or, for a save
+    # backdated behind several holders, the earliest of theirs.
+    invalidated_at: datetime | None = None
     supersedes: tuple[int, ...] = ()
     superseded_by: int | None = None
     contradicts: tuple[int, ...] = ()
@@ -62,13 +59,14 @@ class Memory:
         return cast(str, self.source["type"])
 
     @property
-    def key_space(self) -> str:
-        return key_space(self.scope)
+    def key_spaces(self) -> tuple[str, ...]:
+        return key_spaces(self.scope)
 
 
-def key_space(scope: tuple[str, ...]) -> str:
-    """The repo scope a key is unique in; memories with none share ""."""
-    return next((s for s in scope if s.startswith(REPO_PREFIX)), "")
+def key_spaces(scope: tuple[str, ...]) -> tuple[str, ...]:
+    """The repo and dir scopes a key is unique in, folded as scopes are
+    matched; memories with neither share ""."""
+    return tuple(fold(s) for s in scope if s.startswith(KEY_SPACE_PREFIXES)) or ("",)
 
 
 class MemoryFileError(ValueError):
@@ -180,10 +178,10 @@ def _memory(data: dict[str, object], body: str) -> Memory:
     kind = _text(data, "kind", required=True)
     if kind not in KINDS:
         raise MemoryFileError(f"kind must be one of {', '.join(KINDS)}: {kind}")
-    scope = _texts(data, "scope")
+    scope = tuple(normalize(s) for s in _texts(data, "scope"))
     for s in scope:
         if not SCOPE_RE.fullmatch(s):
-            raise MemoryFileError(f"scope {scrub(s, ())!r} is not {SCOPE_SHAPES}")
+            raise MemoryFileError(f"scope {scrub(s, ())!r} is not {shapes(s)}")
     invalidated = _text(data, "invalidated_at")
     superseded_by = _text(data, "superseded_by")
     return Memory(

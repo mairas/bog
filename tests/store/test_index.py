@@ -254,8 +254,7 @@ def test_a_write_landing_during_a_readers_reconcile_stays_indexed(
     index.reconcile()
     # No second reconcile: it would index the file again and hide a drop.
     assert sorted(hit.memory.id for hit in index.search("alpha")) == [1, 2]
-    holder = index.key_holder("k", "")
-    assert holder is not None and holder.id == 2
+    assert [m.id for m in index.key_holders("k", ("",))] == [2]
 
 
 def test_a_memory_listed_in_another_memorys_supersedes_is_superseded(root: Path, index: Index) -> None:
@@ -267,8 +266,7 @@ def test_a_memory_listed_in_another_memorys_supersedes_is_superseded(root: Path,
     assert [m.id for m in index.memories()] == [2]
     assert ids(index, "alpha", at=T) == [1]
     assert [m.id for m in index.memories(at=later)] == [2]
-    holder = index.key_holder("k", "")
-    assert holder is not None and holder.id == 2
+    assert [m.id for m in index.key_holders("k", ("",))] == [2]
     assert index.counts() == (2, 1)
     assert (index.superseder(1), index.superseder(2)) == (2, None)
     successor.unlink()
@@ -286,19 +284,50 @@ def test_reindex_drops_a_supersession_whose_file_is_gone(root: Path, index: Inde
     assert ids(index, "alpha") == [1]
 
 
-def test_the_key_holder_is_the_current_memory_in_the_key_space(root: Path, index: Index) -> None:
+def test_the_key_holders_are_the_current_memories_in_any_of_the_key_spaces(root: Path, index: Index) -> None:
     put(root, memory(1, key="wip/x", scope=("repo:a/x",), superseded_by=2, invalidated_at=T))
     put(root, memory(2, key="wip/x", scope=("repo:a/x", "lang:python")))
     put(root, memory(3, key="wip/x", scope=("repo:a/y",)))
     put(root, memory(4, key="wip/x"))
+    put(root, memory(5, key="wip/x", scope=("repo:A/Y", "dir:~/W/Y"), created=T + timedelta(hours=1)))
+    put(root, memory(6, key="wip/z", scope=("dir:~/w/y",)))
     index.reconcile()
-    holder = index.key_holder("wip/x", "repo:a/x")
-    assert holder is not None and holder.id == 2
-    other = index.key_holder("wip/x", "repo:a/y")
-    assert other is not None and other.id == 3
-    unscoped = index.key_holder("wip/x", "")
-    assert unscoped is not None and unscoped.id == 4
-    assert index.key_holder("wip/none", "") is None
+
+    def holders(key: str, *spaces: str) -> list[int]:
+        return [m.id for m in index.key_holders(key, spaces)]
+
+    assert holders("wip/x", "repo:a/x") == [2]
+    assert holders("wip/x", "repo:a/y") == [5, 3]
+    assert holders("wip/x", "repo:a/y", "dir:~/w/y") == [5, 3]
+    assert holders("wip/x", "repo:a/x", "dir:~/w/y") == [5, 2]
+    assert holders("wip/x", "") == [4]
+    assert holders("wip/none", "") == []
+
+
+def test_a_memorys_old_key_spaces_go_with_it_on_reconcile_and_rebuild(root: Path, index: Index) -> None:
+    path = put(root, memory(1, key="wip/x", scope=("repo:a/x", "dir:~/w/x")))
+    index.reconcile()
+
+    def holders(*spaces: str) -> list[int]:
+        return [m.id for m in index.key_holders("wip/x", spaces)]
+
+    assert holders("repo:a/x") == holders("dir:~/w/x") == [1]
+    put(root, memory(1, key="wip/x", scope=("repo:a/other",)), path.name)
+    index.reconcile()
+    assert (holders("repo:a/x"), holders("dir:~/w/x"), holders("repo:a/other")) == ([], [], [1])
+    put(root, memory(1, key="wip/x", scope=("dir:~/w/moved",)), path.name)
+    index.rebuild()
+    assert (holders("repo:a/other"), holders("dir:~/w/moved")) == ([], [1])
+
+
+def test_an_index_of_another_version_is_rebuilt_on_open(root: Path, index: Index) -> None:
+    put(root, memory(1, summary="alpha"))
+    index.reconcile()
+    index.db.execute("DELETE FROM memories")
+    index.db.execute("PRAGMA user_version = 0")
+    with Index(root) as reopened:
+        reopened.reconcile()
+        assert [h.memory.id for h in reopened.search("alpha")] == [1]
 
 
 def test_max_id_counts_every_indexed_memory(root: Path, index: Index) -> None:

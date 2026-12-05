@@ -13,7 +13,7 @@ import pytest
 from bog.mask import REDACTED, WITHHELD
 from bog.store import store as store_module
 from bog.store.files import Memory
-from bog.store.store import Draft, Store, StoreError, StoreWarning
+from bog.store.store import Changes, Draft, Store, StoreError, StoreWarning
 
 
 @pytest.fixture
@@ -168,10 +168,113 @@ def test_a_key_is_unique_per_repo_scope(store: Store, now: datetime) -> None:
     assert {m.id for m in store.memories(kind="checkpoint")} == {x2.id, y1.id}
 
 
+def test_a_key_is_unique_per_dir_scope(store: Store, now: datetime) -> None:
+    def checkpoint(scope: str, minute: int) -> Memory:
+        draft = Draft(kind="checkpoint", title="Release", key="wip/release", status="open", scope=(scope,))
+        return store.save(draft, now + timedelta(minutes=minute))
+
+    x1, y1 = checkpoint("dir:~/w/x", 0), checkpoint("dir:~/w/y", 1)
+    repo, unscoped = checkpoint("repo:x", 2), store.save(learning(key="wip/release"), now + timedelta(minutes=3))
+    assert (y1.supersedes, repo.supersedes, unscoped.supersedes) == ((), (), ())
+    x2 = checkpoint("dir:~/w/x", 4)
+    assert x2.supersedes == (x1.id,)
+    assert {m.id for m in store.memories(kind="checkpoint")} == {x2.id, y1.id, repo.id}
+
+
+def test_a_decomposed_dir_scope_shares_the_composed_ones_key_space(store: Store, now: datetime) -> None:
+    first = store.save(learning(key="k", scope=("dir:~/w/sääntö",)), now)
+    second = store.save(learning(key="k", scope=("dir:~/w/sa\u0308a\u0308nto\u0308",)), now + timedelta(minutes=1))
+    assert second.supersedes == (first.id,)
+
+
+@pytest.mark.parametrize(
+    "first, second", [("dir:~/Proj", "dir:~/PROJ"), ("repo:Example-Org/Widget", "repo:example-org/widget")]
+)
+def test_key_spaces_match_in_any_letter_case(store: Store, now: datetime, first: str, second: str) -> None:
+    a = store.save(learning(key="k", scope=(first,)), now)
+    b = store.save(learning(key="k", scope=(second,)), now + timedelta(minutes=1))
+    assert b.supersedes == (a.id,)
+    assert b.scope == (second,)
+
+
 def test_memories_without_a_repo_scope_share_one_key_space(store: Store, now: datetime) -> None:
     first = store.save(learning(key="k", scope=("lang:python",)), now)
     second = store.save(learning(key="k", scope=("everywhere",)), now + timedelta(minutes=1))
     assert second.supersedes == (first.id,)
+
+
+def test_a_keyed_memory_with_a_repo_and_a_dir_scope_belongs_to_both_key_spaces(store: Store, now: datetime) -> None:
+    both = store.save(learning(key="k", scope=("repo:a/x", "dir:~/w/x")), now)
+    by_repo = store.save(learning(key="k", scope=("repo:a/x",)), now + timedelta(minutes=1))
+    assert by_repo.supersedes == (both.id,)
+    again = store.save(learning(key="k", scope=("repo:a/x", "dir:~/w/x")), now + timedelta(minutes=2))
+    by_dir = store.save(learning(key="k", scope=("dir:~/W/X",)), now + timedelta(minutes=3))
+    assert by_dir.supersedes == (again.id,)
+
+
+def test_a_save_supersedes_the_keys_holder_in_each_of_its_key_spaces(store: Store, now: datetime) -> None:
+    def checkpoint(minute: int, *scope: str) -> Memory:
+        draft = Draft(kind="checkpoint", title="Release", key="wip/release", status="open", scope=scope)
+        return store.save(draft, now + timedelta(minutes=minute))
+
+    before_remote = checkpoint(0, "dir:~/w/widget")
+    by_remote = checkpoint(1, "repo:a/widget", "lang:python")
+    elsewhere = checkpoint(2, "dir:~/w/other")
+    after_remote = checkpoint(3, "repo:a/widget", "dir:~/w/widget")
+    assert after_remote.supersedes == (before_remote.id, by_remote.id)
+    assert reread(store, before_remote).superseded_by == after_remote.id
+    assert reread(store, by_remote).superseded_by == after_remote.id
+    assert {m.id for m in store.memories(kind="checkpoint")} == {after_remote.id, elsewhere.id}
+
+
+def test_a_tie_with_holders_in_two_key_spaces_goes_to_the_new_write(store: Store, now: datetime) -> None:
+    in_dir = store.save(learning(key="k", scope=("dir:~/w/x",)), now)
+    in_repo = store.save(learning(key="k", scope=("repo:a/x",)), now)
+    both = store.save(learning(key="k", scope=("repo:a/x", "dir:~/w/x")), now)
+    assert (both.supersedes, both.superseded_by) == ((in_dir.id, in_repo.id), None)
+
+
+def test_a_save_between_two_holders_supersedes_the_older_and_is_superseded_by_the_newer(
+    store: Store, now: datetime
+) -> None:
+    older = store.save(learning("alpha", key="k", scope=("dir:~/w/x",)), now)
+    newer = store.save(learning("alpha", key="k", scope=("repo:a/x",)), now + timedelta(hours=2))
+    between = store.save(
+        learning("alpha", key="k", scope=("repo:a/x", "dir:~/w/x"), created=now + timedelta(hours=1)),
+        now + timedelta(hours=3),
+    )
+    assert (between.supersedes, between.superseded_by, between.invalidated_at) == ((older.id,), newer.id, newer.created)
+    assert current_ids(store, "alpha") == [newer.id]
+    assert ids_at(store, "alpha", now + timedelta(minutes=90)) == [between.id]
+
+
+def test_a_save_backdated_before_holders_in_both_key_spaces_ends_at_the_earliest(store: Store, now: datetime) -> None:
+    in_dir = store.save(learning("alpha", key="k", scope=("dir:~/w/x",)), now + timedelta(hours=1))
+    in_repo = store.save(learning("alpha", key="k", scope=("repo:a/x",)), now + timedelta(hours=2))
+    backdated = store.save(
+        learning("alpha", key="k", scope=("repo:a/x", "dir:~/w/x"), created=now), now + timedelta(hours=3)
+    )
+    assert (backdated.superseded_by, backdated.invalidated_at) == (in_repo.id, in_dir.created)
+    assert ids_at(store, "alpha", now + timedelta(minutes=30)) == [backdated.id]
+    assert ids_at(store, "alpha", now + timedelta(minutes=90)) == [in_dir.id]
+    assert current_ids(store, "alpha") == [in_dir.id, in_repo.id]
+
+
+def test_supersede_with_a_key_held_in_another_of_its_key_spaces_is_refused(store: Store, now: datetime) -> None:
+    a = store.save(learning(key="k", scope=("repo:a/x",)), now)
+    b = store.save(learning(key="k", scope=("dir:~/w/x",)), now)
+    with pytest.raises(StoreError, match=f"key k is held by bog:{b.id}"):
+        store.supersede(a.id, learning(key="k", scope=("repo:a/x", "dir:~/w/x")), now + timedelta(hours=1))
+    with pytest.raises(StoreError, match=f"key k is held by bog:{b.id}"):
+        store.revise(a.id, Changes(scope=("repo:a/x", "dir:~/w/x")), now + timedelta(hours=1))
+
+
+def test_revise_keeps_both_key_spaces_of_its_head(store: Store, now: datetime) -> None:
+    a = store.save(learning("alpha", key="k", scope=("repo:a/x", "dir:~/w/x")), now)
+    b = store.revise(a.id, Changes(summary="alpha revised"), now + timedelta(hours=1))
+    assert (b.supersedes, b.scope) == ((a.id,), ("repo:a/x", "dir:~/w/x"))
+    later = store.save(learning("alpha", key="k", scope=("dir:~/w/x",)), now + timedelta(hours=2))
+    assert later.supersedes == (b.id,)
 
 
 def test_supersede_with_a_key_held_in_another_chain_is_refused(store: Store, now: datetime) -> None:
@@ -217,6 +320,38 @@ INVALID = {
     ),
     "credential in a scope": Draft(kind="note", title="t", scope=("tool:uv?token=" + "abc" + "def123",)),
     "token as a scope name": Draft(kind="note", title="t", scope=("tool:" + TOKEN,)),
+    "space in a non-ASCII name": Draft(kind="note", title="t", scope=("umbrella:sääntö toimikunta",)),
+    "user and host in a non-ASCII name": Draft(kind="note", title="t", scope=("repo:käyttäjä@palvelin.example/x",)),
+    "name starting with an underscore": Draft(kind="note", title="t", scope=("umbrella:_a",)),
+    "repo owner starting with an underscore": Draft(kind="note", title="t", scope=("repo:_a/x",)),
+    "query in a non-ASCII name": Draft(kind="note", title="t", scope=("tool:työkalu?avain=arvo",)),
+    "colon in a non-ASCII name": Draft(kind="note", title="t", scope=("lang:kieli:ä",)),
+    "name starting with a mark": Draft(kind="note", title="t", scope=("umbrella:\u0308a",)),
+    "keyed with two dirs": Draft(kind="note", title="t", key="k", scope=("dir:~/w/x", "dir:~/w/y")),
+    **{
+        f"dir {name}": Draft(kind="note", title="t", scope=(scope,))
+        for name, scope in {
+            "with a .. segment": "dir:~/w/../x",
+            "starting with ..": "dir:~/../x",
+            "ending in ..": "dir:~/w/..",
+            "with a . segment": "dir:~/w/./x",
+            "with a newline": "dir:~/w/a\nb",
+            "with a tab": "dir:~/w/a\tb",
+            "with a NUL": "dir:~/w/a\x00b",
+            "with DEL": "dir:~/w/a\x7fb",
+            "with a C1 control": "dir:~/w/a\x85b",
+            "with an undecodable byte": "dir:~/w/a\udcffb",
+            "absolute": "dir:/home/someone/x",
+            "relative": "dir:w/x",
+            "of another user's home": "dir:~someone/x",
+            "of home itself": "dir:~",
+            "with a trailing slash": "dir:~/w/x/",
+            "with an empty segment": "dir:~/w//x",
+            "empty": "dir:",
+            "holding a credential": "dir:~/w/password=" + "hunter" + "22",
+            "holding a token": "dir:~/w/" + TOKEN,
+        }.items()
+    },
 }
 
 
@@ -237,10 +372,26 @@ def test_an_invalid_draft_is_refused_and_writes_nothing(store: Store, root: Path
         "lang:python",
         "tool:uv",
         "everywhere",
+        "repo:yhdistys/sääntötoimikunta",
+        "repo:Örebro-Föreningen/stadgar",
+        "umbrella:sääntötoimikunta",
+        "tool:työkalu_2",
+        "dir:~/w/widget",
+        "dir:~/My Projects/sääntö toimikunta",
+        "dir:~/.config/tool",
+        "dir:~/w/...",
+        "dir:~/w/a..b",
+        "dir:~/w/~",
+        "dir:~/w/C:x",
     ],
 )
 def test_plain_scopes_are_accepted(store: Store, now: datetime, scope: str) -> None:
     assert store.save(Draft(kind="note", title="t", scope=(scope,)), now).scope == (scope,)
+
+
+def test_a_decomposed_scope_is_saved_composed(store: Store, now: datetime) -> None:
+    decomposed = "umbrella:sa\u0308a\u0308nto\u0308"
+    assert store.save(Draft(kind="note", title="t", scope=(decomposed,)), now).scope == ("umbrella:sääntö",)
 
 
 def test_a_refused_scope_is_not_echoed_with_its_credential(store: Store, now: datetime) -> None:
@@ -248,6 +399,23 @@ def test_a_refused_scope_is_not_echoed_with_its_credential(store: Store, now: da
     with pytest.raises(StoreError) as refused:
         store.save(Draft(kind="note", title="t", scope=(f"repo:https://bot:{password}@git.example/a/x",)), now)
     assert password not in str(refused.value)
+
+
+@pytest.mark.parametrize("scope", ["dir:~/w/x/", "dir:~/w/../x", "dir:~/w/a\tb", "dir:/srv/x"])
+def test_a_refused_dir_scope_states_the_dir_rules(store: Store, now: datetime, scope: str) -> None:
+    with pytest.raises(
+        StoreError, match=re.escape("no trailing slash, no empty, '.' or '..' segment and no control characters")
+    ):
+        store.save(Draft(kind="note", title="t", scope=(scope,)), now)
+
+
+def test_a_dir_scope_holding_never_store_text_is_refused_without_echoing_it(root: Path, now: datetime) -> None:
+    with Store(root, [re.compile("(?i)acme corp")]) as store:
+        with pytest.raises(StoreError) as refused:
+            store.save(Draft(kind="note", title="t", scope=("dir:~/w/Acme Corp/site",)), now)
+        assert "Acme Corp" not in str(refused.value)
+        assert store.save(Draft(kind="note", title="t", scope=("dir:~/w/widget",)), now).scope == ("dir:~/w/widget",)
+    assert [p.name for p in (root / "memories").rglob("*.md")] == ["1-t.md"]
 
 
 def test_a_created_later_than_now_is_refused(store: Store, root: Path, now: datetime) -> None:

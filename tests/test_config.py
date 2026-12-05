@@ -25,8 +25,9 @@ owners = ["acme-corp"]
 owners = ["my-handle"]
 
 [aliases]
-old-name = "my-handle/new-name"
-"other-org/renamed" = "other-org/current"
+"repo:old-name" = "repo:my-handle/new-name"
+"repo:other-org/renamed" = "repo:other-org/current"
+"dir:~/w/Old Name" = "repo:my-handle/new-name"
 
 [recall]
 mode = "sync"
@@ -73,7 +74,11 @@ def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> N
         Umbrella("acme", (work / "home" / "work" / "acme", Path("/srv/acme")), ("acme-corp",)),
         Umbrella("hobby", (), ("my-handle",)),
     )
-    assert dict(config.aliases) == {"old-name": "my-handle/new-name", "other-org/renamed": "other-org/current"}
+    assert dict(config.aliases) == {
+        "repo:old-name": "repo:my-handle/new-name",
+        "repo:other-org/renamed": "repo:other-org/current",
+        "dir:~/w/old name": "repo:my-handle/new-name",
+    }
     assert config.recall == Recall("sync", False, True, 3, 4, 7, 600, -1.5)
     assert config.remote == "upstream"
 
@@ -154,10 +159,22 @@ def test_a_single_quoted_pattern_keeps_its_backslashes(work: Path) -> None:
         ("[umbrellas.acme]\n", "umbrellas.acme needs paths or owners"),
         ('[umbrellas."two words"]\nowners = ["x"]\n', "umbrella name 'two words'"),
         ('[umbrellas.acme]\nowners = "acme-corp"\n', "umbrellas.acme.owners must be a list of non-empty strings"),
-        ("[aliases]\nold = 1\n", "aliases.old must be a non-empty string"),
-        ('[aliases]\nold = "https://git.example/o/n"\n', "aliases.old must be [<owner>/]<name>"),
-        ('[aliases]\nold = "a/b/c"\n', "aliases.old must be [<owner>/]<name>"),
-        ('[aliases]\n"a b" = "o/n"\n', "alias 'a b' must be [<owner>/]<name>"),
+        ('[aliases]\n"repo:old" = 1\n', "aliases.repo:old must be a non-empty string"),
+        ('[aliases]\n"repo:old" = "repo:https://git.example/o/n"\n', "aliases.repo:old must be repo:"),
+        ('[aliases]\n"repo:old" = "repo:a/b/c"\n', "aliases.repo:old must be repo:[<owner>/]<name> or dir:~/<path>"),
+        ('[aliases]\n"repo:a b" = "repo:o/n"\n', "alias 'repo:a b' must be repo:[<owner>/]<name> or dir:~/<path>"),
+        ('[aliases]\n"umbrella:a" = "repo:o/n"\n', "alias 'umbrella:a' must be repo:"),
+        ('[aliases]\n"repo:old" = "lang:python"\n', "aliases.repo:old must be repo:"),
+        ('[aliases]\n"REPO:old" = "repo:o/n"\n', "alias 'REPO:old' must be repo:"),
+        ('[aliases]\n"dir:~/w/../x" = "repo:o/n"\n', "alias 'dir:~/w/../x' must be dir:~/<path> with no trailing"),
+        ('[aliases]\n"dir:/srv/x" = "repo:o/n"\n', "alias 'dir:/srv/x' must be dir:~/<path> with no trailing"),
+        (
+            '[aliases]\n"repo:old" = "dir:~/w/x/"\n',
+            "aliases.repo:old must be dir:~/<path> with no trailing slash, no empty, '.' or '..' segment",
+        ),
+        ('[aliases]\nold = "repo:o/n"\n', "alias 'old' must be a full scope: write it as repo:old"),
+        ('[aliases]\n"o/old" = "repo:o/n"\n', "alias 'o/old' must be a full scope: write it as repo:o/old"),
+        ('[aliases]\n"repo:old" = "o/new"\n', "aliases.repo:old must be a full scope: write it as repo:o/new"),
         ("remote = 1\n", "remote must be a non-empty string"),
         ('remote = ""\n', "remote must be a non-empty string"),
         ('[recall]\nmode = "async"\n', "recall.mode must be one of worker, sync"),
@@ -177,31 +194,63 @@ def test_an_invalid_setting_is_refused_with_its_key(work: Path, text: str, messa
     assert message in str(raised.value)
 
 
-def test_an_alias_chain_resolves_to_its_last_identity(work: Path) -> None:
-    text = '[aliases]\nfirst = "example-org/second"\n"example-org/second" = "example-org/third"\n'
-    text += '"example-org/third" = "example-org/current"\n'
+def test_an_umbrella_name_may_hold_non_ascii_letters_and_is_read_composed(work: Path) -> None:
+    text = '[umbrellas."sa\u0308a\u0308nto\u0308toimikunta"]\nowners = ["yhdistys"]\n'
+    assert load(write(work, text)).umbrellas == (Umbrella("sääntötoimikunta", (), ("yhdistys",)),)
+
+
+def test_an_alias_chain_resolves_to_its_last_scope(work: Path) -> None:
+    text = '[aliases]\n"dir:~/w/first" = "repo:example-org/second"\n'
+    text += '"repo:example-org/second" = "dir:~/w/third"\n"dir:~/w/third" = "repo:example-org/current"\n'
     assert dict(load(write(work, text)).aliases) == {
-        "first": "example-org/current",
-        "example-org/second": "example-org/current",
-        "example-org/third": "example-org/current",
+        "dir:~/w/first": "repo:example-org/current",
+        "repo:example-org/second": "repo:example-org/current",
+        "dir:~/w/third": "repo:example-org/current",
     }
 
 
 def test_alias_keys_are_casefolded_and_targets_kept_as_written(work: Path) -> None:
-    text = '[aliases]\n"Example-Org/Old" = "Example-Org/Mid"\n"example-org/mid" = "Example-Org/New"\n'
+    text = '[aliases]\n"repo:Example-Org/Old" = "repo:Example-Org/Mid"\n'
+    text += '"repo:example-org/mid" = "repo:Example-Org/New"\n'
     assert dict(load(write(work, text)).aliases) == {
-        "example-org/old": "Example-Org/New",
-        "example-org/mid": "Example-Org/New",
+        "repo:example-org/old": "repo:Example-Org/New",
+        "repo:example-org/mid": "repo:Example-Org/New",
     }
+
+
+def test_alias_scopes_are_read_composed(work: Path) -> None:
+    text = '[aliases]\n"dir:~/w/sa\u0308a\u0308nto\u0308" = "repo:yhdistys/sa\u0308a\u0308nto\u0308"\n'
+    assert dict(load(write(work, text)).aliases) == {"dir:~/w/sääntö": "repo:yhdistys/sääntö"}
+
+
+def test_a_credential_shaped_alias_is_refused_without_echoing_it(work: Path) -> None:
+    password = "hunter" + "22"
+    with pytest.raises(ConfigError) as raised:
+        load(write(work, f'[aliases]\n"repo:old" = "dir:~/w/password={password}"\n'))
+    assert "aliases.repo:old must be dir:~/<path>" in str(raised.value)
+    assert password not in str(raised.value)
+
+
+@pytest.mark.parametrize("side", ["key", "value"])
+def test_the_full_scope_hint_for_a_token_shaped_alias_is_masked(work: Path, side: str) -> None:
+    token = "gh" + "p_" + "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8"
+    text = f'[aliases]\n"{token}" = "repo:o/n"\n' if side == "key" else f'[aliases]\n"repo:old" = "{token}"\n'
+    with pytest.raises(ConfigError) as raised:
+        load(write(work, text))
+    assert "must be a full scope: write it as repo:" in str(raised.value)
+    assert token not in str(raised.value)
 
 
 @pytest.mark.parametrize(
     ("text", "cycle"),
     [
-        ('[aliases]\nwidget = "widget"\n', "widget -> widget"),
-        ('[aliases]\nWidget = "widget"\n', "widget -> widget"),
-        ('[aliases]\nfirst = "o/second"\n"o/second" = "first"\n', "first -> o/second -> first"),
-        ('[aliases]\nentry = "o/a"\n"o/a" = "o/b"\n"o/b" = "o/a"\n', "o/a -> o/b -> o/a"),
+        ('[aliases]\n"repo:widget" = "repo:widget"\n', "repo:widget -> repo:widget"),
+        ('[aliases]\n"repo:Widget" = "repo:widget"\n', "repo:widget -> repo:widget"),
+        ('[aliases]\n"dir:~/w/x" = "repo:o/x"\n"repo:o/x" = "dir:~/W/X"\n', "dir:~/w/x -> repo:o/x -> dir:~/w/x"),
+        (
+            '[aliases]\n"repo:entry" = "repo:o/a"\n"repo:o/a" = "repo:o/b"\n"repo:o/b" = "repo:o/a"\n',
+            "repo:o/a -> repo:o/b -> repo:o/a",
+        ),
     ],
 )
 def test_an_alias_cycle_is_refused(work: Path, text: str, cycle: str) -> None:
@@ -212,5 +261,5 @@ def test_an_alias_cycle_is_refused(work: Path, text: str, cycle: str) -> None:
 
 def test_alias_keys_that_differ_only_in_case_are_refused(work: Path) -> None:
     with pytest.raises(ConfigError) as raised:
-        load(write(work, '[aliases]\n"Org/old" = "org/a"\n"org/old" = "org/b"\n'))
-    assert str(raised.value) == f"{work / 'config.toml'}: alias 'org/old' is given twice"
+        load(write(work, '[aliases]\n"repo:Org/old" = "repo:org/a"\n"repo:org/old" = "repo:org/b"\n'))
+    assert str(raised.value) == f"{work / 'config.toml'}: alias 'repo:org/old' is given twice"

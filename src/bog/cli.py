@@ -60,7 +60,7 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--title", required=required)
         command.add_argument("--summary")
         command.add_argument("--body", help="the body, or - to read it from stdin")
-        command.add_argument("--scope", action="append", help="repo:, umbrella:, lang:, tool: or everywhere")
+        command.add_argument("--scope", action="append", help="repo:, dir:~/, umbrella:, lang:, tool: or everywhere")
         command.add_argument("--tag", action="append")
         command.add_argument("--key")
         command.add_argument("--status", help="a checkpoint's open or done")
