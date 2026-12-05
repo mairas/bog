@@ -134,6 +134,58 @@ MUST_REDACT = [
 ]
 
 
+SK_KEYS = [
+    # an OpenAI project key: a long base64url tail that holds "-" and "_"
+    tok(
+        "sk-proj-",
+        "6StFQB9IUniTSz5G6Bo_LXbdiyHWVYacNGgk1pl5lv9Ei4ZTyF8YUis4rlor9jzs_dyjZfCzXBlI6GZ7qN12fyDi-iBdC-",
+        "pWoLbkx8AzGllWJvwyN5m9flmZUsajRQkzdouBHdB5Pz1IuEfpwvPRrJ2lzru5",
+    ),
+    tok(
+        "sk-ant-api03-",
+        "pQyMoBbv5BLAJq8U_wlE6KgnlG0fIv51yFBL90CCtMdzHP_",
+        "hto2WEzvxO7tyOVQmIOW92rOokU5V4U_QB0Tc68Q-Y2jzJAA",
+    ),
+    # separators often enough that no run reaches 20 characters
+    tok(
+        "sk-ant-api03-",
+        "pQyMoBbv5BLAJq8U_wlE6KgnlG0-fIv51yFBL9_0CCtMdzHP_",
+        "hto2WEzvx-O7tyOVQmIOW9_2rOokU5V4U_QB0Tc68Q-Y2jzJAA",
+    ),
+    # an older key: 48 alphanumerics, with or without a digit
+    tok("sk-", "l8wAqL5Gp5O9Atr9YDNyxzWhhBvokMvHqYzVrqQIk6kefbvX"),
+    tok("sk-", "wGQmPAxbycvKSinMIkWYTuZOodakZwyHtIogwrOwcmeduZuZ"),
+    # upper case alone: no long run and no long segment with a digit
+    tok("sk-", "AbCdEfG-hIjKlMn_OpQrStU"),
+    # lower-case hex groups: a Langfuse key, a UUID and 16 hex digits
+    tok("sk-lf-", "3f2a9c1e-7b4d-4e8a-9f06-c5d1e2b3a4f7"),
+    tok("sk-", "8e1b4c7a-2d5f-4a9e-b3c6-0f7e1d2a5b9c"),
+    tok("sk-", "4f9a2c7e1b8d3a06"),
+    # a segment of exactly eight with a digit
+    tok("sk-", "3f2a9c1e-7b4d0e8a-9f06c5d1"),
+    # a long lower-case run alone
+    tok("sk-", "qwhzkxvbnmtrplsdfgjyacue"),
+]
+
+
+@pytest.mark.parametrize("key", SK_KEYS)
+def test_sk_keys_are_masked(key: str) -> None:
+    assert scrub(f"key {key} ok", []) == "key [REDACTED] ok"
+
+
+ORDINARY_TEXT = [
+    # Signal K topic keys and branch names start with "sk-"
+    "sk-charts-v2-resources-provider-conflict",
+    "learning/sk-alerts-plugin-raise-vs-delta-ingress",
+    "fix/sk-tls-memory-footprint",
+]
+
+
+@pytest.mark.parametrize("text", ORDINARY_TEXT)
+def test_ordinary_text_survives_scrub(text: str) -> None:
+    assert scrub(text, []) == text
+
+
 @pytest.mark.parametrize(("given", "expected"), MUST_REDACT)
 def test_secrets_are_masked(given: str, expected: str) -> None:
     assert mask(given) == expected
