@@ -131,6 +131,10 @@ MUST_REDACT = [
     (tok("publish with npm_", "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789 ok"), "publish with [REDACTED] ok"),
     (tok("join with tskey-auth-", "kAbC1dEfG2CNTRL-aBcDeFgHiJkLmNoPqRsTuVwXyZ012345 ok"), "join with [REDACTED] ok"),
     (tok("peer aBcDeFgHiJkLmNoPqRsT", "uVwXyZ0123456789aBcDeFg ok"), "peer [REDACTED] ok"),
+    # backticks of inline code do not count toward a keyword value's length
+    ("set `AUTH_TOKEN: abcdef123` here", "set `AUTH_TOKEN: [REDACTED] here"),
+    ("set `password=hunter2x` here", "set `password=[REDACTED] here"),
+    ("password=ab`cdefgh ok", "password=[REDACTED] ok"),
 ]
 
 
@@ -178,6 +182,9 @@ ORDINARY_TEXT = [
     "sk-charts-v2-resources-provider-conflict",
     "learning/sk-alerts-plugin-raise-vs-delta-ingress",
     "fix/sk-tls-memory-footprint",
+    # GitHub Actions permissions, in inline code and in a workflow
+    "grant `id-token: write` to the job",
+    "permissions:\n  id-token: write\n  contents: read",
 ]
 
 

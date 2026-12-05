@@ -80,14 +80,15 @@ SECRET_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str
     # type annotation, as in SECRET_KEY: str =. The value follows :, =, :=, ?=
     # or, when quoted, =>: unquoted, => is an arrow function or a match arm. A
     # quoted value is masked whole; an unquoted one needs six characters and
-    # not only digits.
+    # not only digits. Backticks do not count toward the six, so the closing
+    # one of inline code does not lengthen `id-token: write` into a value.
     (
         re.compile(
             r"\b([A-Za-z0-9_]*?(?:password|passwd|pwd|passphrase|psk|secret|token|api[_-]?key|access[_-]?key"
             r"|account[_-]?key|private[_-]?key|preshared[_-]?key|secret[_-]?key(?:[_-]?base)?|client[_-]?secret"
             r"|_pass)(?![A-Za-z0-9_-])(?:[\"']\]?)?"
             r"(?:\s*:\s*[A-Za-z_][\w.\[\]]*(?=\s+(?::=|\?=|=)))?\s*(?:=>(?=\s*[\"'])|:=|\?=|=(?!>)|:)\s*)"
-            r"(?:\"[^\"\n]*\"|'[^'\n]*'|(?![0-9]+(?![^\s\"',;]))[^\s\"',;]{6,})",
+            r"(?:\"[^\"\n]*\"|'[^'\n]*'|(?![0-9]+(?![^\s\"',;]))(?:`*[^\s\"',;`]){6}[^\s\"',;]*)",
             re.I,
         ),
         r"\1" + REDACTED,
