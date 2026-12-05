@@ -81,14 +81,20 @@ SECRET_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str
     # or, when quoted, =>: unquoted, => is an arrow function or a match arm. A
     # quoted value is masked whole; an unquoted one needs six characters and
     # not only digits. Backticks do not count toward the six, so the closing
-    # one of inline code does not lengthen `id-token: write` into a value.
+    # one of inline code does not lengthen `id-token: write` into a value. A
+    # lower-case absolute path of two or more segments with no digit, with a
+    # mount mode such as :ro, stays: the command after a sudoers NOPASSWD:
+    # tag, or the target of a docker "$PWD":/srv/work mount. One segment, as
+    # in /hunter2x, a digit, as in /v1/keys/<hex>, or another suffix is masked.
     (
         re.compile(
             r"\b([A-Za-z0-9_]*?(?:password|passwd|pwd|passphrase|psk|secret|token|api[_-]?key|access[_-]?key"
             r"|account[_-]?key|private[_-]?key|preshared[_-]?key|secret[_-]?key(?:[_-]?base)?|client[_-]?secret"
             r"|_pass)(?![A-Za-z0-9_-])(?:[\"']\]?)?"
             r"(?:\s*:\s*[A-Za-z_][\w.\[\]]*(?=\s+(?::=|\?=|=)))?\s*(?:=>(?=\s*[\"'])|:=|\?=|=(?!>)|:)\s*)"
-            r"(?:\"[^\"\n]*\"|'[^'\n]*'|(?![0-9]+(?![^\s\"',;]))(?:`*[^\s\"',;`]){6}[^\s\"',;]*)",
+            r"(?:\"[^\"\n]*\"|'[^'\n]*'|(?![0-9]+(?![^\s\"',;]))"
+            r"(?!(?-i:/[a-z._-]+(?:/[a-z._-]+)+/?(?::(?:ro|rw|z|Z))?)`*(?![^\s\"',;]))"
+            r"(?:`*[^\s\"',;`]){6}[^\s\"',;]*)",
             re.I,
         ),
         r"\1" + REDACTED,

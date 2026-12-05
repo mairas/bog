@@ -135,6 +135,18 @@ MUST_REDACT = [
     ("set `AUTH_TOKEN: abcdef123` here", "set `AUTH_TOKEN: [REDACTED] here"),
     ("set `password=hunter2x` here", "set `password=[REDACTED] here"),
     ("password=ab`cdefgh ok", "password=[REDACTED] ok"),
+    # a value that starts with "/" but is not a lower-case path
+    ("password=/Hunter2Secret ok", "password=[REDACTED] ok"),
+    ("DB_PASS=/x9#kQ!2 ok", "DB_PASS=[REDACTED] ok"),
+    ("token: /abc/def$ghi ok", "token: [REDACTED] ok"),
+    # a single segment after "/" is not taken for a path
+    ("passwd=/hunter2x ok", "passwd=[REDACTED] ok"),
+    # a path with a digit in a segment, a suffix that is no mount mode, upper case
+    (tok("api_key=/v1/keys/", "9c4e1a7f3b2d8e6c0a5f1b9d7e3c2a4f ok"), "api_key=[REDACTED] ok"),
+    ("password=/hunter2/x ok", "password=[REDACTED] ok"),
+    ("password=/x/y:secretpw ok", "password=[REDACTED] ok"),
+    ("password=/Hunter/Secret ok", "password=[REDACTED] ok"),
+    ('docker run --rm -v "$PWD":/workspace image', 'docker run --rm -v "$PWD":[REDACTED] image'),
 ]
 
 
@@ -185,6 +197,15 @@ ORDINARY_TEXT = [
     # GitHub Actions permissions, in inline code and in a workflow
     "grant `id-token: write` to the job",
     "permissions:\n  id-token: write\n  contents: read",
+    # a sudoers rule: NOPASSWD is a tag, and the command a path
+    "deploy ALL=(root) NOPASSWD: /usr/bin/systemctl",
+    "`deploy ALL=(root) NOPASSWD:/usr/bin/systemctl restart app`",
+    # docker volume mounts from $PWD to a path of two or more segments
+    'docker run --rm -v "$PWD":/srv/work image',
+    'docker run --rm -v "$PWD":/srv/work:ro image',
+    'docker run --rm -v "$PWD":/srv/work:rw image',
+    'podman run --rm -v "$PWD":/srv/work:z image',
+    'podman run --rm -v "$PWD":/srv/work:Z image',
 ]
 
 
