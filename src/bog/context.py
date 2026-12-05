@@ -21,7 +21,7 @@ import os
 import re
 import subprocess
 import tomllib
-from collections.abc import Iterable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -31,6 +31,7 @@ from urllib.parse import urlsplit
 from bog.config import Config
 from bog.mask import scrub
 from bog.scopes import DIR_PREFIX, DIR_RE, REPO_IDENTITY_RE, REPO_PREFIX, fold, normalize
+from bog.store.files import Memory
 from bog.store.index import SEARCH_LIMIT, Hit
 from bog.store.store import Store
 from bog.transcripts import effective_cwd
@@ -95,15 +96,19 @@ def search(
     at: datetime | None = None,
     limit: int = SEARCH_LIMIT,
     floor: float | None = None,
+    exclude: Callable[[Memory], bool] | None = None,
 ) -> list[Hit]:
     """Store search reordered by scope match. No memory is dropped for its
     scope; each hit keeps its bm25 rank. With a relevance floor, a hit passes
     when its unboosted rank is at or below the floor (bm25 is negative, lower
     is better); the rest are dropped before the cut to `limit`, so that weak
-    hits in the session's own repo cannot push strong ones out."""
+    hits in the session's own repo cannot push strong ones out. Memories
+    `exclude` holds are dropped before the cut too."""
     hits = store.search(query, at, limit * CANDIDATES_PER_HIT)
     if floor is not None:
         hits = [h for h in hits if h.rank <= floor]
+    if exclude is not None:
+        hits = [h for h in hits if not exclude(h.memory)]
     # bm25 is negative, lower is better: a boost above 1 moves a hit up.
     ranked = sorted(hits, key=lambda h: h.rank * context.boost(h.memory.scope))
     return ranked[:limit]
