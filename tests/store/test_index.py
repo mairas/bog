@@ -247,26 +247,24 @@ def test_a_write_landing_during_a_readers_reconcile_stays_indexed(
     def scan_then_write() -> dict[str, tuple[int, int]]:
         found = real_scan()
         with Index(root) as writer:
-            writer.update(put(root, memory(2, summary="alpha", key="k")))
+            writer.update(put(root, memory(2, summary="alpha")))
         return found
 
     monkeypatch.setattr(index, "_scan", scan_then_write)
     index.reconcile()
     # No second reconcile: it would index the file again and hide a drop.
     assert sorted(hit.memory.id for hit in index.search("alpha")) == [1, 2]
-    assert [m.id for m in index.key_holders("k", ("",))] == [2]
 
 
 def test_a_memory_listed_in_another_memorys_supersedes_is_superseded(root: Path, index: Index) -> None:
     """An interrupted supersession: the new memory landed, its head was never marked."""
-    put(root, memory(1, summary="alpha", key="k"))
+    put(root, memory(1, summary="alpha"))
     later = T + timedelta(hours=1)
-    successor = put(root, memory(2, summary="alpha", key="k", created=later, supersedes=(1,)))
+    successor = put(root, memory(2, summary="alpha", created=later, supersedes=(1,)))
     assert ids(index, "alpha") == [2]
     assert [m.id for m in index.memories()] == [2]
     assert ids(index, "alpha", at=T) == [1]
     assert [m.id for m in index.memories(at=later)] == [2]
-    assert [m.id for m in index.key_holders("k", ("",))] == [2]
     assert index.counts() == (2, 1)
     assert (index.superseder(1), index.superseder(2)) == (2, None)
     successor.unlink()
@@ -275,49 +273,13 @@ def test_a_memory_listed_in_another_memorys_supersedes_is_superseded(root: Path,
 
 
 def test_reindex_drops_a_supersession_whose_file_is_gone(root: Path, index: Index) -> None:
-    put(root, memory(1, summary="alpha", key="k"))
-    successor = put(root, memory(2, summary="alpha", key="k", created=T + timedelta(hours=1), supersedes=(1,)))
+    put(root, memory(1, summary="alpha"))
+    successor = put(root, memory(2, summary="alpha", created=T + timedelta(hours=1), supersedes=(1,)))
     assert ids(index, "alpha") == [2]
     successor.unlink()
     index.rebuild()
     assert index.superseder(1) is None
     assert ids(index, "alpha") == [1]
-
-
-def test_the_key_holders_are_the_current_memories_in_any_of_the_key_spaces(root: Path, index: Index) -> None:
-    put(root, memory(1, key="wip/x", scope=("repo:a/x",), superseded_by=2, invalidated_at=T))
-    put(root, memory(2, key="wip/x", scope=("repo:a/x", "lang:python")))
-    put(root, memory(3, key="wip/x", scope=("repo:a/y",)))
-    put(root, memory(4, key="wip/x"))
-    put(root, memory(5, key="wip/x", scope=("repo:A/Y", "dir:~/W/Y"), created=T + timedelta(hours=1)))
-    put(root, memory(6, key="wip/z", scope=("dir:~/w/y",)))
-    index.reconcile()
-
-    def holders(key: str, *spaces: str) -> list[int]:
-        return [m.id for m in index.key_holders(key, spaces)]
-
-    assert holders("wip/x", "repo:a/x") == [2]
-    assert holders("wip/x", "repo:a/y") == [5, 3]
-    assert holders("wip/x", "repo:a/y", "dir:~/w/y") == [5, 3]
-    assert holders("wip/x", "repo:a/x", "dir:~/w/y") == [5, 2]
-    assert holders("wip/x", "") == [4]
-    assert holders("wip/none", "") == []
-
-
-def test_a_memorys_old_key_spaces_go_with_it_on_reconcile_and_rebuild(root: Path, index: Index) -> None:
-    path = put(root, memory(1, key="wip/x", scope=("repo:a/x", "dir:~/w/x")))
-    index.reconcile()
-
-    def holders(*spaces: str) -> list[int]:
-        return [m.id for m in index.key_holders("wip/x", spaces)]
-
-    assert holders("repo:a/x") == holders("dir:~/w/x") == [1]
-    put(root, memory(1, key="wip/x", scope=("repo:a/other",)), path.name)
-    index.reconcile()
-    assert (holders("repo:a/x"), holders("dir:~/w/x"), holders("repo:a/other")) == ([], [], [1])
-    put(root, memory(1, key="wip/x", scope=("dir:~/w/moved",)), path.name)
-    index.rebuild()
-    assert (holders("repo:a/other"), holders("dir:~/w/moved")) == ([], [1])
 
 
 def test_an_index_of_another_version_is_rebuilt_on_open(root: Path, index: Index) -> None:
@@ -328,6 +290,37 @@ def test_an_index_of_another_version_is_rebuilt_on_open(root: Path, index: Index
     with Index(root) as reopened:
         reopened.reconcile()
         assert [h.memory.id for h in reopened.search("alpha")] == [1]
+
+
+# The schema of version 1, whose memories had keys.
+VERSION_1_SCHEMA = """
+CREATE TABLE files (path TEXT PRIMARY KEY, mtime_ns INTEGER NOT NULL, size INTEGER NOT NULL,
+    sha256 TEXT NOT NULL, id INTEGER, error TEXT);
+CREATE TABLE memories (id INTEGER PRIMARY KEY, path TEXT NOT NULL UNIQUE, kind TEXT NOT NULL,
+    key TEXT NOT NULL, created TEXT NOT NULL, invalidated_at TEXT, superseded_by INTEGER, text TEXT NOT NULL);
+CREATE INDEX memories_key ON memories (key) WHERE key != '';
+CREATE TABLE key_spaces (id INTEGER NOT NULL, key_space TEXT NOT NULL);
+CREATE INDEX key_spaces_id ON key_spaces (id);
+CREATE TABLE supersessions (id INTEGER NOT NULL, superseded INTEGER NOT NULL);
+CREATE INDEX supersessions_superseded ON supersessions (superseded);
+CREATE VIRTUAL TABLE fts USING fts5 (title, summary, tags, body, tokenize = 'unicode61 remove_diacritics 2',
+    prefix = '2 3');
+INSERT INTO key_spaces (id, key_space) VALUES (1, '');
+PRAGMA user_version = 1;
+"""
+
+
+def test_a_version_1_index_is_rebuilt_without_its_key_tables(root: Path) -> None:
+    root.mkdir()
+    db = sqlite3.connect(root / "index.sqlite")
+    db.executescript(VERSION_1_SCHEMA)
+    db.close()
+    put(root, memory(1, summary="alpha"))
+    with Index(root) as opened:
+        opened.reconcile()
+        assert [h.memory.id for h in opened.search("alpha")] == [1]
+        names = {name for (name,) in opened.db.execute("SELECT name FROM sqlite_master")}
+        assert not names & {"key_spaces", "key_spaces_id", "memories_key"}
 
 
 def test_max_id_counts_every_indexed_memory(root: Path, index: Index) -> None:

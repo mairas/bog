@@ -40,7 +40,7 @@ WAL_RETRY_S = 0.01
 TERM_RE = re.compile(r'"([^"]*)"|(\S+)')
 # Raised when the schema, or what a row derives from a file, changes: an index
 # of another version is dropped and rebuilt from the files.
-INDEX_VERSION = 1
+INDEX_VERSION = 2
 
 SCHEMA = {
     "files": """CREATE TABLE IF NOT EXISTS files (
@@ -55,20 +55,11 @@ SCHEMA = {
         id INTEGER PRIMARY KEY,
         path TEXT NOT NULL UNIQUE,
         kind TEXT NOT NULL,
-        key TEXT NOT NULL,
         created TEXT NOT NULL,
         invalidated_at TEXT,
         superseded_by INTEGER,
         text TEXT NOT NULL
     )""",
-    "memories_key": "CREATE INDEX IF NOT EXISTS memories_key ON memories (key) WHERE key != ''",
-    # Each keyed memory's key spaces: a memory with a repo and a dir scope
-    # holds its key in both.
-    "key_spaces": """CREATE TABLE IF NOT EXISTS key_spaces (
-        id INTEGER NOT NULL,
-        key_space TEXT NOT NULL
-    )""",
-    "key_spaces_id": "CREATE INDEX IF NOT EXISTS key_spaces_id ON key_spaces (id)",
     # Each indexed memory's `supersedes`: a memory listed there is superseded
     # even when a writer stopped before marking its file.
     "supersessions": """CREATE TABLE IF NOT EXISTS supersessions (
@@ -80,6 +71,8 @@ SCHEMA = {
         title, summary, tags, body, tokenize = 'unicode61 remove_diacritics 2', prefix = '2 3'
     )""",
 }
+# Tables of earlier versions that this one no longer has: a rebuild drops them.
+RETIRED_TABLES = ("key_spaces",)
 CURRENT = (
     "m.superseded_by IS NULL AND m.invalidated_at IS NULL"
     " AND NOT EXISTS (SELECT 1 FROM supersessions s WHERE s.superseded = m.id)"
@@ -145,6 +138,8 @@ class Index:
         for name, statement in SCHEMA.items():
             if " TABLE " in statement:
                 self.db.execute(f"DROP TABLE IF EXISTS {name}")
+        for name in RETIRED_TABLES:
+            self.db.execute(f"DROP TABLE IF EXISTS {name}")
         for statement in SCHEMA.values():
             self.db.execute(statement)
         self.db.execute(f"PRAGMA user_version = {INDEX_VERSION}")
@@ -212,7 +207,6 @@ class Index:
             self.db.execute("DELETE FROM files")
             self.db.execute("DELETE FROM memories")
             self.db.execute("DELETE FROM supersessions")
-            self.db.execute("DELETE FROM key_spaces")
             self.db.execute("DELETE FROM fts")
             for path in sorted(self._scan()):
                 self._index(path)
@@ -243,7 +237,6 @@ class Index:
     def _drop_memory(self, path: str) -> None:
         self.db.execute("DELETE FROM fts WHERE rowid IN (SELECT id FROM memories WHERE path = ?)", (path,))
         self.db.execute("DELETE FROM supersessions WHERE id IN (SELECT id FROM memories WHERE path = ?)", (path,))
-        self.db.execute("DELETE FROM key_spaces WHERE id IN (SELECT id FROM memories WHERE path = ?)", (path,))
         self.db.execute("DELETE FROM memories WHERE path = ?", (path,))
 
     def _file_row(self, path: str, st: os.stat_result, sha: str, memory_id: int | None, error: str | None) -> None:
@@ -293,13 +286,12 @@ class Index:
             self._file_row(path, st, sha, memory.id, f"duplicate id {memory.id}: also in {holder[0]}")
             return
         self.db.execute(
-            "INSERT INTO memories (id, path, kind, key, created, invalidated_at, superseded_by, text)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            "INSERT INTO memories (id, path, kind, created, invalidated_at, superseded_by, text)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?)",
             (
                 memory.id,
                 path,
                 memory.kind,
-                memory.key,
                 index_time(memory.created),
                 None if memory.invalidated_at is None else index_time(memory.invalidated_at),
                 memory.superseded_by,
@@ -309,10 +301,6 @@ class Index:
         self.db.executemany(
             "INSERT INTO supersessions (id, superseded) VALUES (?, ?)", ((memory.id, s) for s in memory.supersedes)
         )
-        if memory.key:
-            self.db.executemany(
-                "INSERT INTO key_spaces (id, key_space) VALUES (?, ?)", ((memory.id, k) for k in memory.key_spaces)
-            )
         self.db.execute(
             "INSERT INTO fts (rowid, title, summary, tags, body) VALUES (?, ?, ?, ?, ?)",
             (memory.id, memory.title, memory.summary, " ".join(memory.tags), memory.body),
@@ -347,17 +335,6 @@ class Index:
             f"SELECT m.text FROM memories m WHERE {CURRENT if at is None else AS_OF}"
             " AND (:kind IS NULL OR m.kind = :kind) ORDER BY m.created DESC, m.id DESC",
             {"kind": kind, "t": None if at is None else index_time(at)},
-        )
-        return [parse(text) for (text,) in rows]
-
-    def key_holders(self, key: str, key_spaces: tuple[str, ...]) -> list[Memory]:
-        """The current memories holding a key in any of the key spaces, newest first."""
-        rows = self.db.execute(
-            f"SELECT m.text FROM memories m WHERE m.key = ? AND {CURRENT}"
-            " AND EXISTS (SELECT 1 FROM key_spaces k WHERE k.id = m.id"
-            f" AND k.key_space IN ({', '.join('?' * len(key_spaces))}))"
-            " ORDER BY m.created DESC, m.id DESC",
-            (key, *key_spaces),
         )
         return [parse(text) for (text,) in rows]
 
