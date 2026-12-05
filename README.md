@@ -6,7 +6,7 @@ The design is in [mairas/bog#1](https://github.com/mairas/bog/issues/1).
 
 ## Status
 
-Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. Recall and the Claude Code plugin do not exist yet, so there is nothing to install for Claude Code.
+Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. The recall pipeline, the selection a session starts with, an MCP server (`bog mcp`, with `search`, `get` and `save`) and the plugin's `bog-recall` agent exist too. The plugin's manifest and hooks do not yet, so there is still nothing to install for Claude Code.
 
 ## Configuration
 
