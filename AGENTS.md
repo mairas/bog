@@ -29,6 +29,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/store/store.py` | Writes under the store lock (ids, supersession, restore) and reads, current or as of a time |
 | `src/bog/context.py` | A session's context: the scopes its directory implies (repo or dir from git and the path, umbrellas from config, languages and tools from build files), and search reranked by scope match |
 | `src/bog/recall.py` | The recall pipeline: optional queries call, scoped search, floor, optional pick call, cap, and what the session already holds |
+| `src/bog/session_start.py` | What a session gets at its start: the repo's open checkpoints, scope-matched memories tier by tier, recent session summaries, within 9,000 characters |
 | `src/bog/render.py` | Recalled memories as text: the preamble with the warning line, one line per memory, quoted bodies, blocks kept within a character limit |
 | `src/bog/importer.py` | `bog import`: memories and their chains from a JSON Lines file, checked whole before anything is written |
 | `src/bog/cli.py` | The `bog` command |
