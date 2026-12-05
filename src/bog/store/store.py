@@ -1,9 +1,10 @@
-"""The store: memory files under one lock, with ids, keys and supersession.
+"""The store: memory files under one lock, with ids and supersession.
 
 A memory is immutable once written, except for the two fields that mark it
 superseded (`superseded_by`, `invalidated_at`). An update writes a new
 memory that supersedes the head of the old one's chain; `restore` writes a
-copy of an older memory the same way, so as-of answers never change.
+copy of an older memory the same way, so as-of answers never change. A save
+without a target supersedes nothing: it starts a new chain.
 
 Writers hold one flock while they allocate an id, write files and index
 them. Readers never take it: they reconcile the index from the files.
@@ -24,7 +25,7 @@ from pathlib import Path
 from types import TracebackType
 
 from bog.mask import scrub
-from bog.scopes import DIR_PREFIX, KEY_SPACE_PREFIXES, SCOPE_RE, normalize, shapes
+from bog.scopes import DIR_PREFIX, SCOPE_RE, normalize, shapes
 from bog.store.files import (
     CHECKPOINT_STATUSES,
     KINDS,
@@ -35,7 +36,6 @@ from bog.store.files import (
     SourceValue,
     filename,
     format_time,
-    key_spaces,
     parse,
     render,
 )
@@ -45,7 +45,6 @@ PRIVATE_DIR, PRIVATE_FILE = 0o700, 0o600
 STATE_DIR = "state"
 LOCK_FILE = "store.lock"
 COUNTER_FILE = "counter"
-CHECKPOINT_KEY_RE = re.compile(r"wip/[A-Za-z0-9][A-Za-z0-9._-]*")
 # A hand edit landing between reading a file and replacing it; past this
 # many in a row, something other than a person is rewriting the file.
 REWRITE_ATTEMPTS = 3
@@ -169,7 +168,7 @@ class Store:
     # Writing
 
     def save(self, draft: Draft, now: datetime) -> Memory:
-        """Write a memory; one with a held key supersedes its holders."""
+        """Write a memory that starts a new chain."""
         draft = self._checked(draft, now)
         with self._lock():
             self.index.reconcile()
@@ -253,17 +252,13 @@ class Store:
             if s.startswith(DIR_PREFIX) and (withheld := scrub(s, self.never_store)) != s:
                 raise StoreError(f"scope {withheld!r} holds never_store text")
         if draft.kind == "checkpoint":
-            if not CHECKPOINT_KEY_RE.fullmatch(draft.key):
-                raise StoreError(f"a checkpoint's key is wip/<slug>: {draft.key!r}")
             if draft.status not in CHECKPOINT_STATUSES:
                 raise StoreError(f"a checkpoint's status is {' or '.join(CHECKPOINT_STATUSES)}: {draft.status!r}")
         elif draft.status:
             raise StoreError("only a checkpoint has a status")
-        if draft.key and any(sum(s.startswith(p) for s in draft.scope) > 1 for p in KEY_SPACE_PREFIXES):
-            raise StoreError("a memory with a key has at most one repo and one dir scope: its key spaces")
         if draft.created is not None and draft.created.tzinfo is None:
             raise StoreError(f"created has no timezone: {draft.created}")
-        # A future valid time would make every later save to its key superseded on arrival.
+        # A future valid time would make every later update of its chain superseded on arrival.
         if draft.created is not None and draft.created > now:
             raise StoreError(f"created is later than now: {format_time(draft.created)}")
         if draft.source.get("type") not in LAYERS:
@@ -271,16 +266,8 @@ class Store:
         return draft
 
     def _write(self, draft: Draft, target: int | None, now: datetime) -> Memory:
-        """With the lock held and the index reconciled. A keyed save
-        supersedes the key's holder in each of its key spaces."""
-        heads = [] if target is None else [self._head(target)]
-        if draft.key:
-            holders = self.index.key_holders(draft.key, key_spaces(draft.scope))
-            for holder in holders:
-                if heads and holder.id != heads[0].id:
-                    raise StoreError(f"key {draft.key} is held by bog:{holder.id}, outside the chain of bog:{target}")
-            if not heads:
-                heads = holders
+        """With the lock held and the index reconciled."""
+        head = None if target is None else self._head(target)
         created = now if draft.created is None else draft.created
         memory = Memory(
             id=self._next_id(),
@@ -296,16 +283,14 @@ class Store:
             status=draft.status,
             body=draft.body,
         )
-        # A tie goes to the new write: it is the later word on the matter.
-        memory = replace(memory, supersedes=tuple(sorted(h.id for h in heads if created >= h.created)))
-        later = [h for h in heads if created < h.created]
-        if later:
-            # It lost the race to a later memory, or was backdated behind one.
-            # It ends at the earliest, which takes over its key there; the chain
-            # leads to the newest, the key's current holder.
-            latest = max(later, key=lambda h: (h.created, h.id))
-            ends = min(h.created for h in later)
-            memory = replace(memory, superseded_by=latest.id, invalidated_at=ends)
+        if head is not None:
+            # A tie goes to the new write: it is the later word on the matter.
+            if created >= head.created:
+                memory = replace(memory, supersedes=(head.id,))
+            else:
+                # It lost the race to a later memory, or was backdated behind
+                # its head: it ends where the head begins.
+                memory = replace(memory, superseded_by=head.id, invalidated_at=head.created)
         directory = self.root / MEMORIES_DIR / memory.kind
         directory.mkdir(mode=PRIVATE_DIR, exist_ok=True)
         path = directory / filename(memory)

@@ -66,7 +66,7 @@ def parser() -> argparse.ArgumentParser:
         command.add_argument("--status", help="a checkpoint's open or done")
         command.add_argument("--created", type=timestamp, help="valid time (default: now)")
 
-    content(commands.add_parser("save", help="save a memory; one with a held key supersedes its holder"), True)
+    content(commands.add_parser("save", help="save a memory that starts a new chain"), True)
     supersede = commands.add_parser(
         "supersede", help="save a memory that replaces the head of a memory's chain; fields not given are the head's"
     )

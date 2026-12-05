@@ -4,7 +4,6 @@ import os
 import re
 import stat
 from collections.abc import Callable, Iterator
-from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -32,12 +31,11 @@ def learning(
     *,
     title: str = "A learning",
     body: str = "",
-    key: str = "",
     scope: tuple[str, ...] = (),
     tags: tuple[str, ...] = (),
     created: datetime | None = None,
 ) -> Draft:
-    return Draft("learning", title, summary, body=body, key=key, scope=scope, tags=tags, created=created)
+    return Draft("learning", title, summary, body=body, scope=scope, tags=tags, created=created)
 
 
 def current_ids(store: Store, query: str) -> list[int]:
@@ -100,10 +98,10 @@ def test_as_of_over_a_fixture_history(store: Store, now: datetime) -> None:
 
     a = store.save(learning("history", title="A"), at(0))
     b = store.supersede(a.id, learning("history", title="B"), at(10))
-    c = store.save(learning("history", title="C", key="topic"), at(20))
-    d = store.save(learning("history", title="D", key="topic"), at(30))
+    c = store.save(learning("history", title="C"), at(20))
+    d = store.supersede(c.id, learning("history", title="D"), at(30))
     e = store.restore(a.id, at(40))
-    late = store.save(learning("history", title="late", key="topic", created=at(25)), at(50))
+    late = store.supersede(c.id, learning("history", title="late", created=at(25)), at(50))
     expected = {
         -1: [],
         0: [a.id],
@@ -142,152 +140,34 @@ def test_an_earlier_writer_losing_the_race_is_written_already_superseded(store: 
 
 
 def test_a_tie_on_created_goes_to_the_new_write(store: Store, now: datetime) -> None:
-    a = store.save(learning("alpha", key="k"), now)
-    b = store.save(learning("alpha", key="k"), now)
+    a = store.save(learning("alpha"), now)
+    b = store.supersede(a.id, learning("alpha"), now)
     assert (b.supersedes, b.superseded_by) == ((a.id,), None)
     assert current_ids(store, "alpha") == [b.id]
     assert ids_at(store, "alpha", now) == [b.id]
 
 
-def test_a_backdated_save_to_a_held_key_is_written_already_superseded(store: Store, now: datetime) -> None:
-    holder = store.save(learning("alpha", key="topic/x"), now)
-    backdated = store.save(learning("alpha", key="topic/x", created=now - timedelta(days=1)), now)
-    assert (backdated.superseded_by, backdated.invalidated_at) == (holder.id, holder.created)
-    assert current_ids(store, "alpha") == [holder.id]
+def test_an_update_backdated_before_its_target_is_written_already_superseded(store: Store, now: datetime) -> None:
+    target = store.save(learning("alpha"), now)
+    backdated = store.supersede(target.id, learning("alpha", created=now - timedelta(days=1)), now)
+    assert (backdated.superseded_by, backdated.invalidated_at, backdated.supersedes) == (target.id, target.created, ())
+    assert reread(store, target).superseded_by is None
+    assert current_ids(store, "alpha") == [target.id]
 
 
-def test_a_key_is_unique_per_repo_scope(store: Store, now: datetime) -> None:
-    def checkpoint(repo: str, minute: int) -> Memory:
-        draft = Draft(kind="checkpoint", title="Release", key="wip/release", status="open", scope=(repo,))
+def test_a_save_without_a_target_supersedes_nothing(store: Store, now: datetime) -> None:
+    def checkpoint(minute: int) -> Memory:
+        draft = Draft(kind="checkpoint", title="Release", status="open", scope=("repo:a/x",))
         return store.save(draft, now + timedelta(minutes=minute))
 
-    x1, y1 = checkpoint("repo:a/x", 0), checkpoint("repo:a/y", 1)
-    assert {m.id for m in store.memories(kind="checkpoint")} == {x1.id, y1.id}
-    x2 = checkpoint("repo:a/x", 2)
-    assert x2.supersedes == (x1.id,)
-    assert {m.id for m in store.memories(kind="checkpoint")} == {x2.id, y1.id}
+    first, second = checkpoint(0), checkpoint(1)
+    assert (first.supersedes, second.supersedes) == ((), ())
+    assert {m.id for m in store.memories(kind="checkpoint")} == {first.id, second.id}
 
 
-def test_a_key_is_unique_per_dir_scope(store: Store, now: datetime) -> None:
-    def checkpoint(scope: str, minute: int) -> Memory:
-        draft = Draft(kind="checkpoint", title="Release", key="wip/release", status="open", scope=(scope,))
-        return store.save(draft, now + timedelta(minutes=minute))
-
-    x1, y1 = checkpoint("dir:~/w/x", 0), checkpoint("dir:~/w/y", 1)
-    repo, unscoped = checkpoint("repo:x", 2), store.save(learning(key="wip/release"), now + timedelta(minutes=3))
-    assert (y1.supersedes, repo.supersedes, unscoped.supersedes) == ((), (), ())
-    x2 = checkpoint("dir:~/w/x", 4)
-    assert x2.supersedes == (x1.id,)
-    assert {m.id for m in store.memories(kind="checkpoint")} == {x2.id, y1.id, repo.id}
-
-
-def test_a_decomposed_dir_scope_shares_the_composed_ones_key_space(store: Store, now: datetime) -> None:
-    first = store.save(learning(key="k", scope=("dir:~/w/sääntö",)), now)
-    second = store.save(learning(key="k", scope=("dir:~/w/sa\u0308a\u0308nto\u0308",)), now + timedelta(minutes=1))
-    assert second.supersedes == (first.id,)
-
-
-@pytest.mark.parametrize(
-    "first, second", [("dir:~/Proj", "dir:~/PROJ"), ("repo:Example-Org/Widget", "repo:example-org/widget")]
-)
-def test_key_spaces_match_in_any_letter_case(store: Store, now: datetime, first: str, second: str) -> None:
-    a = store.save(learning(key="k", scope=(first,)), now)
-    b = store.save(learning(key="k", scope=(second,)), now + timedelta(minutes=1))
-    assert b.supersedes == (a.id,)
-    assert b.scope == (second,)
-
-
-def test_memories_without_a_repo_scope_share_one_key_space(store: Store, now: datetime) -> None:
-    first = store.save(learning(key="k", scope=("lang:python",)), now)
-    second = store.save(learning(key="k", scope=("everywhere",)), now + timedelta(minutes=1))
-    assert second.supersedes == (first.id,)
-
-
-def test_a_keyed_memory_with_a_repo_and_a_dir_scope_belongs_to_both_key_spaces(store: Store, now: datetime) -> None:
-    both = store.save(learning(key="k", scope=("repo:a/x", "dir:~/w/x")), now)
-    by_repo = store.save(learning(key="k", scope=("repo:a/x",)), now + timedelta(minutes=1))
-    assert by_repo.supersedes == (both.id,)
-    again = store.save(learning(key="k", scope=("repo:a/x", "dir:~/w/x")), now + timedelta(minutes=2))
-    by_dir = store.save(learning(key="k", scope=("dir:~/W/X",)), now + timedelta(minutes=3))
-    assert by_dir.supersedes == (again.id,)
-
-
-def test_a_save_supersedes_the_keys_holder_in_each_of_its_key_spaces(store: Store, now: datetime) -> None:
-    def checkpoint(minute: int, *scope: str) -> Memory:
-        draft = Draft(kind="checkpoint", title="Release", key="wip/release", status="open", scope=scope)
-        return store.save(draft, now + timedelta(minutes=minute))
-
-    before_remote = checkpoint(0, "dir:~/w/widget")
-    by_remote = checkpoint(1, "repo:a/widget", "lang:python")
-    elsewhere = checkpoint(2, "dir:~/w/other")
-    after_remote = checkpoint(3, "repo:a/widget", "dir:~/w/widget")
-    assert after_remote.supersedes == (before_remote.id, by_remote.id)
-    assert reread(store, before_remote).superseded_by == after_remote.id
-    assert reread(store, by_remote).superseded_by == after_remote.id
-    assert {m.id for m in store.memories(kind="checkpoint")} == {after_remote.id, elsewhere.id}
-
-
-def test_a_tie_with_holders_in_two_key_spaces_goes_to_the_new_write(store: Store, now: datetime) -> None:
-    in_dir = store.save(learning(key="k", scope=("dir:~/w/x",)), now)
-    in_repo = store.save(learning(key="k", scope=("repo:a/x",)), now)
-    both = store.save(learning(key="k", scope=("repo:a/x", "dir:~/w/x")), now)
-    assert (both.supersedes, both.superseded_by) == ((in_dir.id, in_repo.id), None)
-
-
-def test_a_save_between_two_holders_supersedes_the_older_and_is_superseded_by_the_newer(
-    store: Store, now: datetime
-) -> None:
-    older = store.save(learning("alpha", key="k", scope=("dir:~/w/x",)), now)
-    newer = store.save(learning("alpha", key="k", scope=("repo:a/x",)), now + timedelta(hours=2))
-    between = store.save(
-        learning("alpha", key="k", scope=("repo:a/x", "dir:~/w/x"), created=now + timedelta(hours=1)),
-        now + timedelta(hours=3),
-    )
-    assert (between.supersedes, between.superseded_by, between.invalidated_at) == ((older.id,), newer.id, newer.created)
-    assert current_ids(store, "alpha") == [newer.id]
-    assert ids_at(store, "alpha", now + timedelta(minutes=90)) == [between.id]
-
-
-def test_a_save_backdated_before_holders_in_both_key_spaces_ends_at_the_earliest(store: Store, now: datetime) -> None:
-    in_dir = store.save(learning("alpha", key="k", scope=("dir:~/w/x",)), now + timedelta(hours=1))
-    in_repo = store.save(learning("alpha", key="k", scope=("repo:a/x",)), now + timedelta(hours=2))
-    backdated = store.save(
-        learning("alpha", key="k", scope=("repo:a/x", "dir:~/w/x"), created=now), now + timedelta(hours=3)
-    )
-    assert (backdated.superseded_by, backdated.invalidated_at) == (in_repo.id, in_dir.created)
-    assert ids_at(store, "alpha", now + timedelta(minutes=30)) == [backdated.id]
-    assert ids_at(store, "alpha", now + timedelta(minutes=90)) == [in_dir.id]
-    assert current_ids(store, "alpha") == [in_dir.id, in_repo.id]
-
-
-def test_supersede_with_a_key_held_in_another_of_its_key_spaces_is_refused(store: Store, now: datetime) -> None:
-    a = store.save(learning(key="k", scope=("repo:a/x",)), now)
-    b = store.save(learning(key="k", scope=("dir:~/w/x",)), now)
-    with pytest.raises(StoreError, match=f"key k is held by bog:{b.id}"):
-        store.supersede(a.id, learning(key="k", scope=("repo:a/x", "dir:~/w/x")), now + timedelta(hours=1))
-    with pytest.raises(StoreError, match=f"key k is held by bog:{b.id}"):
-        store.revise(a.id, Changes(scope=("repo:a/x", "dir:~/w/x")), now + timedelta(hours=1))
-
-
-def test_revise_keeps_both_key_spaces_of_its_head(store: Store, now: datetime) -> None:
-    a = store.save(learning("alpha", key="k", scope=("repo:a/x", "dir:~/w/x")), now)
-    b = store.revise(a.id, Changes(summary="alpha revised"), now + timedelta(hours=1))
-    assert (b.supersedes, b.scope) == ((a.id,), ("repo:a/x", "dir:~/w/x"))
-    later = store.save(learning("alpha", key="k", scope=("dir:~/w/x",)), now + timedelta(hours=2))
-    assert later.supersedes == (b.id,)
-
-
-def test_supersede_with_a_key_held_in_another_chain_is_refused(store: Store, now: datetime) -> None:
-    a = store.save(learning(), now)
-    store.save(learning(key="k"), now)
-    with pytest.raises(StoreError, match="key k is held by bog:2"):
-        store.supersede(a.id, learning(key="k"), now + timedelta(hours=1))
-
-
-def test_supersede_keeping_the_key_of_its_own_chain(store: Store, now: datetime) -> None:
-    a = store.save(learning(key="k"), now)
-    b = store.supersede(a.id, learning(key="k"), now + timedelta(hours=1))
-    assert b.supersedes == (a.id,)
+def test_a_memory_may_have_several_repo_and_dir_scopes(store: Store, now: datetime) -> None:
+    scope = ("repo:a/x", "repo:a/y", "dir:~/w/x", "dir:~/w/y")
+    assert store.save(Draft(kind="note", title="t", scope=scope), now).scope == scope
 
 
 def test_an_invalidation_time_already_set_is_kept(store: Store, root: Path, now: datetime) -> None:
@@ -307,11 +187,9 @@ INVALID = {
     "unknown kind": Draft(kind="rumour", title="t"),
     "empty title": Draft(kind="note", title="  "),
     "bad scope": Draft(kind="note", title="t", scope=("planet:mars",)),
-    "checkpoint without wip key": Draft(kind="checkpoint", title="t", key="release", status="open"),
-    "checkpoint without status": Draft(kind="checkpoint", title="t", key="wip/release"),
-    "checkpoint bad status": Draft(kind="checkpoint", title="t", key="wip/release", status="closed"),
+    "checkpoint without status": Draft(kind="checkpoint", title="t"),
+    "checkpoint bad status": Draft(kind="checkpoint", title="t", status="closed"),
     "status on a learning": Draft(kind="learning", title="t", status="open"),
-    "keyed with two repos": Draft(kind="note", title="t", key="k", scope=("repo:a/x", "repo:a/y")),
     "naive created": Draft(kind="note", title="t", created=datetime(2026, 1, 1)),
     "unknown layer": Draft(kind="note", title="t", source={"type": "rumour"}),
     "url scope": Draft(kind="note", title="t", scope=("repo:https://git.example/a/x",)),
@@ -327,7 +205,6 @@ INVALID = {
     "query in a non-ASCII name": Draft(kind="note", title="t", scope=("tool:työkalu?avain=arvo",)),
     "colon in a non-ASCII name": Draft(kind="note", title="t", scope=("lang:kieli:ä",)),
     "name starting with a mark": Draft(kind="note", title="t", scope=("umbrella:\u0308a",)),
-    "keyed with two dirs": Draft(kind="note", title="t", key="k", scope=("dir:~/w/x", "dir:~/w/y")),
     **{
         f"dir {name}": Draft(kind="note", title="t", scope=(scope,))
         for name, scope in {
@@ -428,10 +305,11 @@ def test_a_created_later_than_now_is_refused(store: Store, root: Path, now: date
 
 
 def test_a_checkpoint_done(store: Store, now: datetime) -> None:
-    draft = Draft(kind="checkpoint", title="Release", key="wip/release", status="open", scope=("repo:a/x",))
+    draft = Draft(kind="checkpoint", title="Release", status="open", scope=("repo:a/x",))
     opened = store.save(draft, now)
-    done = store.save(replace(draft, status="done"), now + timedelta(minutes=1))
-    assert (done.status, done.supersedes) == ("done", (opened.id,))
+    done = store.revise(opened.id, Changes(status="done"), now + timedelta(minutes=1))
+    assert (done.status, done.scope, done.supersedes) == ("done", ("repo:a/x",), (opened.id,))
+    assert store.memories(kind="checkpoint") == [done]
 
 
 def test_errors_for_unknown_ids(store: Store, now: datetime) -> None:
@@ -518,14 +396,14 @@ def test_a_hand_edit_racing_the_supersession_write_is_kept(
 def test_a_head_left_unmarked_is_superseded_and_the_chain_goes_on(
     store: Store, now: datetime, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    a = store.save(learning("alpha", key="k"), now)
+    a = store.save(learning("alpha"), now)
 
     def fail(*_: object) -> None:
         raise OSError("disk full")
 
     monkeypatch.setattr(Store, "_mark_superseded", fail)
     with pytest.warns(StoreWarning, match=f"bog:{a.id + 1} is saved, but bog:{a.id} is not marked .*disk full"):
-        b = store.save(learning("alpha", key="k"), now + timedelta(hours=1))
+        b = store.supersede(a.id, learning("alpha"), now + timedelta(hours=1))
     monkeypatch.undo()
     assert b.supersedes == (a.id,)
     assert reread(store, a).superseded_by is None, "the file was not marked"
@@ -540,9 +418,9 @@ def test_a_head_left_unmarked_is_superseded_and_the_chain_goes_on(
     one_current()
     assert store.reindex() == 2
     one_current()
-    c = store.save(learning("alpha", key="k"), now + timedelta(hours=2))
+    c = store.supersede(b.id, learning("alpha"), now + timedelta(hours=2))
     assert c.supersedes == (b.id,)
-    d = store.supersede(a.id, learning("alpha", key="k"), now + timedelta(hours=3))
+    d = store.supersede(a.id, learning("alpha"), now + timedelta(hours=3))
     assert d.supersedes == (c.id,), "the chain runs on from the unmarked head"
     assert store.restore(a.id, now + timedelta(hours=4)).supersedes == (d.id,)
     assert len(current_ids(store, "alpha")) == 1
@@ -583,7 +461,7 @@ def test_a_head_that_cannot_be_marked_leaves_the_new_memory_current_with_a_warni
     break_head: Callable[[Path, pytest.MonkeyPatch], None],
     reason: str,
 ) -> None:
-    a = store.save(learning("alpha", key="k"), now)
+    a = store.save(learning("alpha"), now)
     [head] = (root / "memories" / "learning").iterdir()
     update = store.index.update
 
@@ -594,7 +472,7 @@ def test_a_head_that_cannot_be_marked_leaves_the_new_memory_current_with_a_warni
 
     monkeypatch.setattr(store.index, "update", break_head_then_update)
     with pytest.warns(StoreWarning, match=reason):
-        b = store.save(learning("alpha", key="k"), now + timedelta(hours=1))
+        b = store.supersede(a.id, learning("alpha"), now + timedelta(hours=1))
     monkeypatch.undo()
     assert reread(store, b) == b
     current = current_ids(store, "alpha")
