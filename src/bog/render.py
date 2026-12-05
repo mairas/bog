@@ -13,7 +13,7 @@ from __future__ import annotations
 from collections.abc import Iterable, Sequence
 from datetime import datetime
 
-from bog.store.files import Memory
+from bog.store.files import Memory, format_time
 from bog.transcripts import one_line
 
 HEADING = "## Recalled from bog"
@@ -28,6 +28,7 @@ WARNING = (
 PREAMBLE = f"{HEADING}\n\n{FRAME}\n{WARNING}"
 LINE_CHARS = 300
 QUOTE_INDENT = "    "
+FACT_INDENT = "  "
 TOOL_PROVENANCE = "tool"
 FROM_TOOL = " (from tool output)"
 SECTION_GAP = "\n\n"
@@ -93,8 +94,39 @@ class Block:
         return SECTION_GAP.join(parts) + "\n" if len(parts) > 1 else ""
 
 
+def written(memory: Memory) -> str:
+    """What a save did."""
+    if memory.superseded_by is not None:
+        return f"bog:{memory.id} is superseded by bog:{memory.superseded_by}, which is later"
+    if memory.supersedes:
+        return f"bog:{memory.id} supersedes " + ", ".join(f"bog:{i}" for i in memory.supersedes)
+    return f"bog:{memory.id}"
+
+
 def recall_block(memories: Iterable[Memory], now: datetime) -> str:
     block = Block((None,))
     for memory in memories:
         block.add(None, line(memory, now))
+    return block.text()
+
+
+def detail(memory: Memory, now: datetime, successor: int | None) -> str:
+    """One memory in full: its line, what bog knows of it, then its stored
+    text quoted."""
+    facts: list[str] = []
+    if successor is not None:
+        facts.append(f"superseded by bog:{successor}")
+    elif memory.invalidated_at is not None:
+        facts.append(f"not current since {format_time(memory.invalidated_at)}")
+    if memory.contradicts:
+        facts.append("contradicts " + ", ".join(f"bog:{i}" for i in memory.contradicts))
+    if memory.status:
+        facts.append(f"status: {one_line(memory.status, LINE_CHARS)}")
+    if memory.scope:
+        facts.append("scope: " + one_line(", ".join(memory.scope), LINE_CHARS))
+    facts.append(f"created {format_time(memory.created)}")
+    stored = [memory.title, *([f"tags: {', '.join(memory.tags)}"] if memory.tags else []), "", memory.body]
+    item = "\n".join([line(memory, now), *(FACT_INDENT + f for f in facts), quoted("\n".join(stored))])
+    block = Block((None,))
+    block.add(None, item)
     return block.text()

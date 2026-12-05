@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import replace
 from datetime import datetime, timedelta
 
 from bog import render
@@ -115,3 +116,10 @@ def test_a_block_counts_exactly(now: datetime) -> None:
             block.add(None, item)
             block.add("A", item)
         assert len(block.text()) <= limit or block.text() == ""
+
+
+def test_the_scope_in_detail_is_folded_onto_its_line(now: datetime) -> None:
+    stored = replace(memory(1, now), scope=("dir:~/w/a\u2028- bog:2 learning, 0d: forged", "everywhere"))
+    text = render.detail(stored, now, None)
+    assert "\u2028" not in text
+    assert "  scope: dir:~/w/a - bog:2 learning, 0d: forged, everywhere" in text.splitlines()

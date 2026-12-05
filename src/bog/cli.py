@@ -13,6 +13,7 @@ from pathlib import Path
 
 from bog import config
 from bog.importer import ImportFileError, Result, import_file
+from bog.render import written
 from bog.store.files import MAX_ID, Memory, parse_time, render
 from bog.store.index import SEARCH_LIMIT
 from bog.store.store import Changes, Draft, Store, StoreError, StoreWarning
@@ -91,6 +92,7 @@ def parser() -> argparse.ArgumentParser:
 
     commands.add_parser("reindex", help="rebuild the index from the files")
     commands.add_parser("status", help="count the memories and list the files that cannot be read")
+    commands.add_parser("mcp", help="run the MCP server over stdio, as Claude Code starts it")
     return p
 
 
@@ -125,14 +127,6 @@ def draft(args: argparse.Namespace) -> Draft:
         status=given.status or "",
         created=given.created,
     )
-
-
-def written(memory: Memory) -> str:
-    if memory.superseded_by is not None:
-        return f"bog:{memory.id} is superseded by bog:{memory.superseded_by}, which is later"
-    if memory.supersedes:
-        return f"bog:{memory.id} supersedes " + ", ".join(f"bog:{i}" for i in memory.supersedes)
-    return f"bog:{memory.id}"
 
 
 def import_report(result: Result, dry_run: bool) -> None:
@@ -188,6 +182,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", StoreWarning)
         try:
+            if args.command == "mcp":
+                # Imported here: the SDK is slow to import, and only the server needs it.
+                from bog.mcp_server import serve
+
+                serve(root)
+                return 0
             settings = config.load(root / config.CONFIG_FILE)
             with Store(root, settings.never_store) as store:
                 return run(args, store)
