@@ -304,6 +304,11 @@ def test_over_stdio_the_server_answers_search_and_save_in_the_project_claude_cod
     assert f"bog:{saved_id(reply)} " in found and f"bog:{first} " not in found
     memory = store.get(saved_id(ok(params, "save", kind="learning", title="Order spare gaskets")))
     assert memory is not None and REPO in memory.scope, "the scope comes from the project, not the cwd"
+    opened = saved_id(ok(params, "save", kind="checkpoint", status="open", title="Retorque after a week"))
+    context = detect(project, Config())
+    assert f"bog:{opened} checkpoint" in session_start(store, context, now)
+    ok(params, "save", kind="checkpoint", status="done", title="Retorque after a week", supersedes=opened)
+    assert f"bog:{opened} " not in session_start(store, context, now)
 
 
 PLUGIN = Path(__file__).parent.parent / "plugin"
