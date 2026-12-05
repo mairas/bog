@@ -597,3 +597,11 @@ def test_invalidate_refuses_a_time_outside_the_memory_s_life(
 def test_invalidate_an_unknown_memory_is_refused(store: Store, now: datetime) -> None:
     with pytest.raises(StoreError, match="no memory bog:7"):
         store.invalidate(7, now, now)
+
+
+def test_reserve_keeps_ids_below_a_floor_unused(store: Store, now: datetime) -> None:
+    store.save(learning(), now)
+    store.reserve(1000)
+    assert store.save(learning(), now).id == 1000
+    store.reserve(10)
+    assert store.save(learning(), now).id == 1001, "the counter never falls"

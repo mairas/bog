@@ -226,6 +226,13 @@ class Store:
             self._mark_superseded(memory_id, None, at)
             return self.index.get(memory_id)
 
+    def reserve(self, below: int) -> None:
+        """Never allocate an id below this one."""
+        with self._lock():
+            counter = self.root / STATE_DIR / COUNTER_FILE
+            if self._counter(counter) < below:
+                write_atomic(counter, f"{below}\n")
+
     def reindex(self) -> int:
         """Rebuild the index from the files; the number of memories indexed."""
         with self._lock():
@@ -372,14 +379,17 @@ class Store:
     def _next_id(self) -> int:
         """Never reused: the counter only rises, and stays above every indexed id."""
         counter = self.root / STATE_DIR / COUNTER_FILE
+        memory_id = max(self._counter(counter), self.index.max_id() + 1)
+        if memory_id > MAX_ID:
+            raise StoreError(f"no ids left: the next id {memory_id} is past {MAX_ID}")
+        write_atomic(counter, f"{memory_id + 1}\n")
+        return memory_id
+
+    def _counter(self, counter: Path) -> int:
         try:
             text = counter.read_text(encoding="utf-8").strip()
         except FileNotFoundError:
             text = "1"
         if not text.isascii() or not text.isdigit():
             raise StoreError(f"{counter} does not hold a number: {text!r}")
-        memory_id = max(int(text), self.index.max_id() + 1)
-        if memory_id > MAX_ID:
-            raise StoreError(f"no ids left: the next id {memory_id} is past {MAX_ID}")
-        write_atomic(counter, f"{memory_id + 1}\n")
-        return memory_id
+        return int(text)
