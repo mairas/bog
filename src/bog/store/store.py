@@ -154,6 +154,10 @@ class Store:
         self.index.reconcile()
         return self.index.search(query, at, limit)
 
+    def ranks(self, query: str, at: datetime | None = None, limit: int = SEARCH_LIMIT) -> dict[int, float]:
+        self.index.reconcile()
+        return self.index.ranks(query, at, limit)
+
     def memories(self, at: datetime | None = None, kind: str | None = None) -> list[Memory]:
         self.index.reconcile()
         return self.index.memories(at, kind)
