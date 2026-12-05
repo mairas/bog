@@ -21,7 +21,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/transcripts.py` | Reading Claude Code transcripts: prompts, condensing, chunking, eligibility, private files |
 | `src/bog/claude.py` | The one wrapper for background `claude -p` calls |
 | `src/bog/mask.py` | The write-path filters: credential masking and never-store withholding |
-| `src/bog/prompts.py` | Frozen, versioned prompt files and the registry that holds them to one text per version |
+| `src/bog/prompts/` | Frozen, versioned prompt files, and in `__init__.py` the registry that holds them to one text per version |
 | `src/bog/config.py` | The `~/.bog/config.toml` schema |
 | `src/bog/scopes.py` | The scope shapes, and the NFC and casefolded forms scopes are held and matched in |
 | `src/bog/store/files.py` | Memory files: the frontmatter schema, reading and writing |
