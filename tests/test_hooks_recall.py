@@ -24,6 +24,7 @@ from bog import context as context_module
 from bog import failures, hooks, inbox, injection_log, ledger, recall, render, spawn
 from bog.config import Config
 from bog.context import Context
+from bog.entrypoints import ENTRYPOINT_ENV
 from bog.injection_log import INJECTION_LOG
 from bog.state import LOG_DIR, session_dir
 from bog.store.files import Memory
@@ -88,7 +89,7 @@ class Env:
 @pytest.fixture
 def env(work: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Env]:
     monkeypatch.setenv("HOME", str(work / "home"))
-    monkeypatch.setenv(hooks.ENTRYPOINT_ENV, "cli")
+    monkeypatch.setenv(ENTRYPOINT_ENV, "cli")
     monkeypatch.delenv("BOG_WORKER", raising=False)
     (work / "transcripts").mkdir()
     cwd = work / "project"
@@ -521,7 +522,7 @@ def test_a_turns_deliveries_keep_to_its_budget(env: Env, spawned: list[list[str]
 # --- inert runs ---------------------------------------------------------------
 
 
-@pytest.mark.parametrize("variable", [("BOG_WORKER", "1"), (hooks.ENTRYPOINT_ENV, "sdk-cli")])
+@pytest.mark.parametrize("variable", [("BOG_WORKER", "1"), (ENTRYPOINT_ENV, "sdk-cli")])
 @pytest.mark.parametrize("event", hooks.EVENTS)
 def test_a_worker_or_a_non_interactive_run_gets_nothing(env: Env, variable: tuple[str, str], event: str) -> None:
     env.save("Commit style", "Write commit subjects in the imperative")
@@ -545,7 +546,7 @@ def test_a_worker_or_a_non_interactive_run_gets_nothing(env: Env, variable: tupl
 def test_the_command_runs_hooks_with_no_entrypoint_set(env: Env) -> None:
     memory = env.save("Commit style", "Write commit subjects in the imperative")
     bog = Path(sys.executable).parent / "bog"
-    environment = {k: v for k, v in os.environ.items() if k != hooks.ENTRYPOINT_ENV}
+    environment = {k: v for k, v in os.environ.items() if k != ENTRYPOINT_ENV}
     run = subprocess.run(
         [str(bog), "hook", "SessionStart", "--root", str(env.root)],
         input=json.dumps(env.payload("SessionStart", source="startup")),

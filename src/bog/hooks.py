@@ -14,8 +14,8 @@ PostToolBatch hooks.
 Every delivery skips what the ledger holds and keeps to the cap per
 injection and the turn's budget. A hook never fails a session: an error
 becomes a recorded failure and the hook exits 0 with no output. Every hook
-exits at once in a worker (BOG_WORKER=1) or under a non-interactive
-entrypoint. Imports are deferred to the paths that need them, so a tool
+exits at once in a worker (BOG_WORKER=1) or under an SDK entrypoint
+(sdk-*). Imports are deferred to the paths that need them, so a tool
 batch with nothing to deliver costs little more than starting Python.
 """
 
@@ -33,9 +33,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar, cast
 
 from bog import inbox, injection_log, ledger
-from bog.claude import WORKER_ENV
+from bog.entrypoints import inert_hook
 from bog.state import LOG_DIR, STATE_DIR, read_json, safe_name, session_dir, write_json
-from bog.transcripts import CHARS_PER_TOKEN, INTERACTIVE_ENTRYPOINTS
 
 if TYPE_CHECKING:
     import re
@@ -45,7 +44,6 @@ if TYPE_CHECKING:
 
 SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_BATCH = "SessionStart", "UserPromptSubmit", "PostToolBatch"
 EVENTS = (SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_BATCH)
-ENTRYPOINT_ENV = "CLAUDE_CODE_ENTRYPOINT"
 PRIVATE_UMASK = 0o077
 TURN_FILE = "turn.json"
 REQUEST_FILE = "request.json"
@@ -225,6 +223,8 @@ def never_store(root: Path) -> tuple[re.Pattern[str], ...]:
 
 
 def _new_turn(prompt_id: str, recall: Recall) -> Turn:
+    from bog.transcripts import CHARS_PER_TOKEN
+
     return Turn(
         prompt_id=prompt_id,
         submitted=time.time(),
@@ -426,14 +426,6 @@ def post_tool_batch(root: Path, payload: Payload) -> dict[str, object] | None:
 # --- entry --------------------------------------------------------------------
 
 
-def inert() -> bool:
-    """A worker's own model calls, and runs no person is watching, get nothing."""
-    if os.environ.get(WORKER_ENV) == "1":
-        return True
-    entrypoint = os.environ.get(ENTRYPOINT_ENV)
-    return bool(entrypoint) and entrypoint not in INTERACTIVE_ENTRYPOINTS
-
-
 def run(event: str, payload: Payload, root: Path, plugin_root: Path | None = None) -> dict[str, object] | None:
     if safe_name(payload.get("session_id")) is None:
         return None
@@ -456,7 +448,7 @@ def _record_error(root: Path, event: str, error: Exception) -> None:
 def main(argv: Sequence[str]) -> int:
     """Always 0: a hook never blocks or fails a session."""
     raw = sys.stdin.read()
-    if inert() or not argv or argv[0] not in EVENTS:
+    if inert_hook() or not argv or argv[0] not in EVENTS:
         return 0
     event = argv[0]
     root = Path.home() / ".bog"
