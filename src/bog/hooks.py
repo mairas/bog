@@ -34,7 +34,7 @@ from typing import TYPE_CHECKING, TypeVar, cast
 
 from bog import inbox, injection_log, ledger
 from bog.entrypoints import inert_hook
-from bog.state import LOG_DIR, STATE_DIR, read_json, safe_name, session_dir, write_json
+from bog.state import FAILURES_FILE, LOG_DIR, STATE_DIR, read_json, safe_name, session_dir, write_json
 
 if TYPE_CHECKING:
     import re
@@ -466,6 +466,10 @@ def main(argv: Sequence[str]) -> int:
         if not isinstance(payload, dict):
             return 0
         out = run(event, cast(Payload, payload), root, plugin_root)
+        if (root / STATE_DIR / FAILURES_FILE).exists():
+            from bog import failures
+
+            failures.succeed(root, "hook", event)
     except Exception as e:
         _record_error(root, event, e)
         return 0

@@ -24,9 +24,17 @@ from typing import cast
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from bog.mask import scrub
-from bog.state import LOG_DIR, PRIVATE_FILE, STATE_DIR, append_json_line, private_dir, read_json, write_json
+from bog.state import (
+    FAILURES_FILE,
+    LOG_DIR,
+    PRIVATE_FILE,
+    STATE_DIR,
+    append_json_line,
+    private_dir,
+    read_json,
+    write_json,
+)
 
-FAILURES_FILE = "failures.json"
 FAILURES_LOCK = "failures.lock"
 FAILURE_LOG = "failures.jsonl"
 PAUSE_FILE = "pause.json"

@@ -16,6 +16,8 @@ from typing import cast
 STATE_DIR = "state"
 LOG_DIR = "log"
 SESSIONS_DIR = "sessions"
+# Outstanding failures, under state/: hooks look for it before importing bog.failures.
+FAILURES_FILE = "failures.json"
 PRIVATE_DIR, PRIVATE_FILE = 0o700, 0o600
 # Session and prompt ids become file names: Claude Code's are UUIDs.
 SAFE_NAME_RE = re.compile(r"[A-Za-z0-9_-]{1,128}")

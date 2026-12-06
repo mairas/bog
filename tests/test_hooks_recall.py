@@ -629,6 +629,15 @@ def test_a_hook_error_is_recorded_and_the_hook_exits_quietly(env: Env) -> None:
     assert (failure.job, failure.unit) == ("hook", "SessionStart") and "ConfigError" in failure.detail
 
 
+def test_a_hook_error_ends_when_the_hook_next_succeeds(env: Env) -> None:
+    env.config("not = [valid")
+    env.hook("SessionStart", env.payload("SessionStart", source="startup"))
+    failures.record(env.root, "recall", "turn", "quota", datetime.now(UTC))
+    (env.root / "config.toml").unlink()
+    env.hook("SessionStart", env.payload("SessionStart", source="startup"))
+    assert [(f.job, f.unit) for f in failures.outstanding(env.root)] == [("recall", "turn")]
+
+
 def test_an_unsafe_session_id_or_bad_input_does_nothing(env: Env) -> None:
     assert env.hook("SessionStart", env.payload("SessionStart", session="../../x", source="startup")) is None
     assert env.hook("PostToolBatch", env.payload("PostToolBatch", session="", prompt_id="p-1")) is None
