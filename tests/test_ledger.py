@@ -181,3 +181,13 @@ def test_an_unreadable_ledger_file_loads_as_a_new_ledger(work: Path) -> None:
     directory.mkdir()
     (directory / ledger.LEDGER_FILE).write_text('{"offset": "x", "ids": [1]}')
     assert ledger.load(directory) == Ledger()
+
+
+def test_a_scan_says_whether_it_met_a_compaction(work: Path) -> None:
+    transcript = work / "s.jsonl"
+    write(transcript, tool_result("u1", "bog:1"))
+    book = Ledger()
+    assert book.scan(transcript) is False
+    write(transcript, boundary("b1"))
+    assert book.scan(transcript) is True
+    assert book.scan(transcript) is False

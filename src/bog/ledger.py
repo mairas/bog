@@ -102,26 +102,30 @@ class Ledger:
         self.offset = 0
         self.scan(transcript)
 
-    def scan(self, transcript: Path | None) -> None:
+    def scan(self, transcript: Path | None) -> bool:
+        """Read the transcript's new whole lines; whether they held a compaction."""
         if transcript is None:
-            return
+            return False
         end = size(transcript)
         if end < self.offset:
             self.offset = 0
         if end == self.offset:
-            return
+            return False
         try:
             with transcript.open("rb") as f:
                 f.seek(self.offset)
                 data = f.read(end - self.offset)
         except OSError:
-            return
+            return False
+        compacted = False
         for position, line in _lines(data, self.offset):
             entry = _boundary(line)
             if entry is not None:
+                compacted = True
                 self._compacted(transcript, position, _preserved(entry))
             self.deliver((int(m) for m in ID_RE.findall(line)), position)
             self.offset = position + len(line)
+        return compacted
 
     def _compacted(self, transcript: Path, position: int, preserved: tuple[str, str] | None) -> None:
         self.ids = {i: p for i, p in self.ids.items() if p > position}
