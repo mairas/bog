@@ -311,3 +311,36 @@ def test_pick_candidates_are_one_line_each_and_marked_from_tool_output(
             f"bog:{tool.id} learning: Gasket from a tool - Gasket from a tool{render.FROM_TOOL}",
         ]
     )
+
+
+# --- as of a time, for the harness ----------------------------------------------
+
+
+def test_recall_as_of_a_time_sees_memories_as_they_read_then(store: Store, now: datetime) -> None:
+    old = save(store, now - timedelta(days=5), "Deploy with the old script")
+    store.supersede(old.id, Draft("learning", "Deploy with the run script", "Deploy with ./run deploy"), now)
+    save(store, now, "Deploy notes written later", created=now)
+    then = now - timedelta(days=1)
+    found = recall(store, Request("deploy script"), SESSION, MODEL_FREE, MODEL, at=then)
+    assert ids(found.memories) == [old.id]
+    assert ids(search(store, "deploy", SESSION, MODEL_FREE, at=then)) == [old.id]
+
+
+def test_an_unavailable_memory_is_dropped_before_the_cap(store: Store, now: datetime) -> None:
+    hidden = [save(store, now, f"pump gasket {n}", body="pump gasket pump") for n in range(3)]
+    shown = save(store, now, "pump gasket torque")
+    settings = Recall(queries=False, pick=False, cap=1)
+    found = recall(store, Request("pump gasket"), SESSION, settings, MODEL, available=lambda m: m not in hidden)
+    assert ids(found.memories) == [shown.id]
+    assert ids(search(store, "pump gasket", SESSION, settings, available=lambda m: m not in hidden)) == [shown.id]
+
+
+def test_given_queries_are_searched_without_a_queries_call(
+    store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    gasket = save(store, now, "Torque the pump gasket to spec")
+    claude_stub.queue()
+    found = recall(store, Request("yes"), SESSION, Recall(queries=True, pick=False), MODEL, queries=["gasket"])
+    assert ids(found.memories) == [gasket.id]
+    assert found.queries == ["gasket"] and not found.calls
+    assert claude_stub.calls() == []

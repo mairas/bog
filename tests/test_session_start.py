@@ -215,3 +215,21 @@ def test_on_resume_a_held_session_summary_is_skipped(store: Store, now: datetime
     kept = save(store, now - timedelta(days=1), "Session: the one before", REPO, kind="summary")
     text = session_start(store, SESSION, now, held=frozenset({held.id}))
     assert [line.split()[1] for line in lines_starting(text, "- bog:")] == [f"bog:{kept.id}"]
+
+
+def test_as_of_a_time_the_start_shows_what_existed_then(store: Store, now: datetime) -> None:
+    then = now - timedelta(days=2)
+    early = checkpoint(store, then - timedelta(hours=1), "Wire the bilge pump")
+    checkpoint(store, now, "Checkpoint opened later")
+    tier = save(store, then - timedelta(hours=1), "Fuse the bilge pump circuit", REPO)
+    later = store.supersede(tier.id, Draft("learning", "Fuse it at 10 A"), now)
+    text = session_start(store, SESSION, then, at=then)
+    assert f"bog:{early.id}" in text and f"bog:{tier.id}" in text
+    assert "Checkpoint opened later" not in text and f"bog:{later.id}" not in text
+
+
+def test_an_unavailable_memory_is_left_out_of_the_start(store: Store, now: datetime) -> None:
+    hidden = checkpoint(store, now, "Hidden checkpoint")
+    shown = save(store, now, "Shown memory", REPO)
+    text = session_start(store, SESSION, now, available=lambda m: m.id != hidden.id)
+    assert f"bog:{shown.id}" in text and f"bog:{hidden.id}" not in text

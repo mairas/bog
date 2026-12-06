@@ -17,6 +17,7 @@ memories the session already holds are skipped.
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime, timedelta
 
 from bog import render
@@ -39,9 +40,18 @@ OWN_SECTIONS = ("checkpoint", "summary")
 
 
 def session_start(
-    store: Store, context: Context, now: datetime, held: frozenset[int] = frozenset(), limit: int = SESSION_START_CHARS
+    store: Store,
+    context: Context,
+    now: datetime,
+    held: frozenset[int] = frozenset(),
+    limit: int = SESSION_START_CHARS,
+    *,
+    at: datetime | None = None,
+    available: Callable[[Memory], bool] | None = None,
 ) -> str:
-    current = store.memories()
+    """The harness replays a start as of a time, with only the memories it
+    deems available then."""
+    current = [m for m in store.memories(at) if available is None or available(m)]
     in_repo = [m for m in current if context.boost(m.scope) == REPO_BOOST]
     checkpoints = [m for m in in_repo if m.kind == "checkpoint" and m.status == "open"]
     summaries = [m for m in in_repo if m.kind == "summary"]
@@ -55,7 +65,7 @@ def session_start(
         block.add(CHECKPOINTS, item)
     for memory in recent:
         block.add(SESSIONS, render.line(memory, now))
-    for memory in _tiered(store, context, current, held, _ranking_query([*checkpoints, *summaries[:1]])):
+    for memory in _tiered(store, context, current, held, _ranking_query([*checkpoints, *summaries[:1]]), at):
         block.add(CONTEXT, render.line(memory, now))
     return block.text()
 
@@ -95,7 +105,9 @@ def _ranking_query(memories: list[Memory]) -> str:
     return " ".join(words)
 
 
-def _tiered(store: Store, context: Context, current: list[Memory], held: frozenset[int], query: str) -> list[Memory]:
+def _tiered(
+    store: Store, context: Context, current: list[Memory], held: frozenset[int], query: str, at: datetime | None
+) -> list[Memory]:
     """Scope-matched memories outside the other sections, by tier, then by
     rank against the text; memories are newest first, and a stable sort keeps
     that order among memories the text does not rank."""
@@ -106,7 +118,7 @@ def _tiered(store: Store, context: Context, current: list[Memory], held: frozens
             tiers[memory.id] = TIERS.index(boost)
     ranks: dict[int, float] = {}
     if query.strip() and tiers:
-        ranks = store.ranks(query, limit=len(current))
+        ranks = store.ranks(query, at, limit=len(current))
     # bm25 is negative, lower is better; an unranked memory goes after every ranked one.
     unranked = 0.0
     matched = [m for m in current if m.id in tiers]
