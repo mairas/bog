@@ -4,7 +4,7 @@ For someone running bog on one machine. The examples assume the clone is at `~/s
 
 ## Installing
 
-bog is two parts installed from one clone: the `bog` command and the Claude Code plugin. The plugin's hooks run `bog hook <event>` and its MCP server runs `bog mcp`, both from `PATH` (`plugin/hooks/hooks.json`, `plugin/.mcp.json`).
+bog is two parts installed from one clone: the `bog` command and the Claude Code plugin. The plugin's hooks run `bog hook <event>`, its MCP server runs `bog mcp` and its `session-recall` skill runs `bog transcripts search` and `bog transcripts condense`, all from `PATH` (`plugin/hooks/hooks.json`, `plugin/.mcp.json`, `plugin/skills/session-recall/SKILL.md`). `bog transcripts` reads Claude Code's transcripts under `~/.claude/projects` (`--projects` names another directory) and never opens the store.
 
 ```sh
 git clone https://github.com/mairas/bog ~/src/bog

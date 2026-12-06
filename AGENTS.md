@@ -18,7 +18,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 
 | Path | What it holds |
 |---|---|
-| `src/bog/transcripts.py` | Reading Claude Code transcripts: prompts, condensing, chunking, eligibility, private files |
+| `src/bog/transcripts.py` | Reading Claude Code transcripts: prompts, condensing, chunking, eligibility, keyword search, private files |
 | `src/bog/claude.py` | The one wrapper for background `claude -p` calls |
 | `src/bog/mask.py` | The write-path filters: credential masking and never-store withholding |
 | `src/bog/prompts/` | Frozen, versioned prompt files, and in `__init__.py` the registry that holds them to one text per version |
@@ -47,7 +47,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/failures.py` | Outstanding failures, their log, and the pause after a run-stopping one |
 | `src/bog/state.py` | bog's own state and log files beside the store: private, written atomically |
 | `src/bog/eval/` | The recall replay harness, `python -m bog.eval` (`__main__.py`): a run's manifest and private files (`run.py`); recorded sessions as turns, steps and batches, rendering and the session split (`replay.py`); the store as of a turn's time, by layer, with an availability lag, and the judge's pool (`store_adapter.py`); what a session had in context, from bog ids and a prior-exposures file (`exposure.py`); the instruction files a session loaded (`instructions.py`); the two-stage judge (`judge.py`) and its resumable results (`results.py`); bog's recall arms replayed per variant (`injectors.py`); weighted ratios and the bootstrap (`stats.py`); the figures and the report (`report.py`) |
-| `plugin/` | The Claude Code plugin: its manifest, the hooks, the MCP server's config and the `bog-recall` agent |
+| `plugin/` | The Claude Code plugin: its manifest, the hooks, the MCP server's config, the `bog-recall` and `transcript-reader` agents and the `session-recall` skill, which runs `bog transcripts` |
 | `.claude-plugin/marketplace.json` | The directory marketplace that lists `plugin/`, so a clone installs the plugin |
 
 ## Rules that later changes keep

@@ -6,7 +6,7 @@ The design is in [mairas/bog#1](https://github.com/mairas/bog/issues/1).
 
 ## Status
 
-Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. The recall pipeline, an MCP server (`bog mcp`, with `search`, `get` and `save`), the plugin's `bog-recall` agent and its hooks exist too: a session gets its memories at startup and recall in the background at each prompt. A background sweep writes a summary of each quiet interactive session. Extraction does not exist yet.
+Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. The recall pipeline, an MCP server (`bog mcp`, with `search`, `get` and `save`), the plugin's `bog-recall` agent and its hooks exist too: a session gets its memories at startup and recall in the background at each prompt. A background sweep writes a summary of each quiet interactive session. The plugin's `session-recall` skill answers a question about an earlier session from its transcript, found through those summaries or `bog transcripts search`, condensed by `bog transcripts condense` and read by its `transcript-reader` agent. Extraction does not exist yet.
 
 ## Installing
 
@@ -18,7 +18,7 @@ uv tool install ~/src/bog
 bog --help                  # bog must be on PATH
 ```
 
-The plugin runs `bog` from `PATH`: its hooks run `bog hook <event>` and its MCP server `bog mcp`. If `bog --help` is not found, run `uv tool update-shell` and open a new shell.
+The plugin runs `bog` from `PATH`: its hooks run `bog hook <event>`, its MCP server `bog mcp` and its `session-recall` skill `bog transcripts`. If `bog --help` is not found, run `uv tool update-shell` and open a new shell.
 
 The clone is also a plugin marketplace, named `bog`, that lists the `plugin/` directory. Add it and install the plugin from Claude Code:
 
