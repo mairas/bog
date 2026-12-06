@@ -629,3 +629,15 @@ def test_the_state_and_log_are_private(env: Env, claude_stub: StubClaude) -> Non
         os.umask(previous)
     for path in (env.root / STATE_DIR / sweep.STATE_FILE, env.root / LOG_DIR / sweep.SWEEP_LOG):
         assert oct(path.stat().st_mode & 0o777) == "0o600"
+
+
+def test_a_lost_state_makes_no_model_call_for_a_session_already_summarized(env: Env, claude_stub: StubClaude) -> None:
+    env.session("s-quiet", conversation(env.project))
+    claude_stub.queue(FIRST)
+    env.run()
+    (env.root / STATE_DIR / sweep.STATE_FILE).unlink()
+    claude_stub.queue()
+    env.run(NOW + timedelta(hours=1))
+    assert claude_stub.calls() == [], "its summary ends at its last entry: nothing new to fold in"
+    assert len(env.summaries()) == 1
+    assert env.state().sessions["s-quiet"].handled_through == parse_time(ts(40))
