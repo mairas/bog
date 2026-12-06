@@ -21,6 +21,13 @@ PRIVATE_RE = re.compile(r"<private>.*?</private>", re.I | re.S)
 URL_PASSWORD_RE = re.compile(r"(\b[a-z][a-z0-9+.-]*://[^/\s:@\"'<>]*:)[^/\s@\"'<>]+(?=@)", re.I)
 # A command-line value: quoted, or a word that is not the next flag.
 FLAG_VALUE = r"(?:'[^'\n]*'|\"[^\"\n]*\"|(?!-)\S+)"
+# What may come between a keyword's line and a value starting the next one:
+# indentation; a code fence line that opens a block, with any info string and
+# at most one blank line before it; a list or quote marker; and an opening
+# quote, backtick or parenthesis. A blank line counts only before a fence.
+# The fence is three backticks or tildes and then the rest of its line, so a
+# longer fence needs no repeat that would backtrack against that rest.
+NEXT_LINE_LEAD = r"\n[ \t]*(?:(?:\r?\n[ \t]*)?(?:```|~~~)[^\n]*\n[ \t]*)?(?:[-*>][ \t]*)?[\"'`(]?"
 # An "sk-" key has an upper-case letter, a run of 20 alphanumerics, or a
 # segment of eight or more with a digit, as hex and UUID tails do; a
 # lower-case slug such as a topic key, even one with "v2" in it, has none.
@@ -50,10 +57,14 @@ SECRET_PATTERNS: list[tuple[re.Pattern[str], str | Callable[[re.Match[str]], str
     # A Telegram bot token, also inside a bot API URL's /bot<token>/ path.
     (re.compile(r"(?<!\d)\d{8,10}:AA[A-Za-z0-9_-]{30,}"), REDACTED),
     # An AWS secret key: 40 base64 characters shortly after "aws" or "secret",
-    # not all lowercase hex, which would be a git SHA.
+    # not all lowercase hex, which would be a git SHA. The key may start the
+    # next line, as after a backslash-continued export or a key pasted on its
+    # own line, also inside a code fence that a blank line may precede; a line
+    # of other text, or a blank line with no fence after it, in between and
+    # the keyword no longer vouches for it.
     (
         re.compile(
-            r"((?:aws|secret)[^\n]{0,30}?)(?<![A-Za-z0-9/+])(?![0-9a-f]{40}(?![A-Za-z0-9/+=]))"
+            rf"((?:aws|secret)[^\n]{{0,30}}?(?:{NEXT_LINE_LEAD})?)(?<![A-Za-z0-9/+])(?![0-9a-f]{{40}}(?![A-Za-z0-9/+=]))"
             r"[A-Za-z0-9/+]{40}(?![A-Za-z0-9/+=])",
             re.I,
         ),
