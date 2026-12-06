@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TypeGuard, cast
 
 from bog.entrypoints import INTERACTIVE_ENTRYPOINTS
+from bog.mask import mask
 
 CHARS_PER_TOKEN = 2.5
 # Haiku's window is 200k tokens. The chunk leaves room for the prompt, the
@@ -24,6 +25,7 @@ CHARS_PER_TOKEN = 2.5
 CHUNK_TOKEN_BUDGET = 100_000
 DEFAULT_QUIET_MINUTES = 30
 TARGET_MAX_CHARS = 200
+PROJECTS_ROOT = Path.home() / ".claude" / "projects"
 FIRST_PROMPT_MAX_CHARS = 120
 PLACEHOLDER = "-"
 DATE_CHARS = len("YYYY-MM-DD")  # the date prefix of an ISO timestamp
@@ -118,6 +120,12 @@ def one_line(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+def masked_line(text: str, limit: int) -> str:
+    """Joined, masked, then cut: a pattern may need its keyword on the value's line,
+    and a cut credential no longer matches."""
+    return one_line(mask(" ".join(text.split())), limit)
+
+
 def blocks(entry: Entry) -> list[Entry]:
     content = _mapping(entry.get("message")).get("content")
     if isinstance(content, str):
@@ -162,7 +170,7 @@ def tool_line(block: Entry) -> str:
     target = _first_text(inp.get(k) for k in TARGET_KEYS)
     if target is None:
         target = _first_text(inp.values()) or ""
-    target = one_line(target, TARGET_MAX_CHARS)
+    target = masked_line(target, TARGET_MAX_CHARS)
     return f"{name}: {target}" if target else str(name)
 
 
@@ -499,7 +507,7 @@ def search_transcripts(
                 hits += 1
                 first_hit = first_hit or date
         if first_hit is not None:
-            first_prompt = one_line(info.first_prompt or PLACEHOLDER, FIRST_PROMPT_MAX_CHARS)
+            first_prompt = masked_line(info.first_prompt or PLACEHOLDER, FIRST_PROMPT_MAX_CHARS)
             results.append(Result(info.session_id, first_hit, info.branch or PLACEHOLDER, first_prompt, hits))
     return sorted(results, key=lambda r: (r.date, r.session_id), reverse=True)
 

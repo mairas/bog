@@ -4,23 +4,26 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import sys
 import time
 import warnings
 from collections.abc import Sequence
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 from pathlib import Path
 
-from bog import config, failures
+from bog import config, failures, transcripts
 from bog.importer import ImportFileError, Result, import_file
+from bog.mask import mask
 from bog.render import written
 from bog.store.files import MAX_ID, Memory, parse_time, render
 from bog.store.index import SEARCH_LIMIT
 from bog.store.store import Changes, Draft, Store, StoreError, StoreWarning
-from bog.transcripts import one_line
+from bog.transcripts import PROJECTS_ROOT, one_line
 
 PRIVATE_UMASK = 0o077
 ERROR_CHARS = 200
+DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 
 
 def memory_id(text: str) -> int:
@@ -42,6 +45,17 @@ def id_floor(text: str) -> int:
     if not text.isascii() or not text.isdigit() or not 0 < int(text) <= MAX_ID:
         raise argparse.ArgumentTypeError(f"not an id: {text}")
     return int(text)
+
+
+def utc_date(text: str) -> str:
+    """A UTC date as YYYY-MM-DD: the search compares dates as text, so no other form will do."""
+    if DATE_RE.fullmatch(text):
+        try:
+            date.fromisoformat(text)
+            return text
+        except ValueError:
+            pass
+    raise argparse.ArgumentTypeError(f"not a date as YYYY-MM-DD: {text}")
 
 
 def line(memory: Memory) -> str:
@@ -97,6 +111,26 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("mcp", help="run the MCP server over stdio, as Claude Code starts it")
     failing = commands.add_parser("failures", help="list the outstanding failures, or clear them")
     failing.add_argument("action", nargs="?", choices=["clear"])
+
+    reading = commands.add_parser("transcripts", help="search and condense Claude Code transcripts; no store needed")
+    actions = reading.add_subparsers(dest="action", required=True)
+    find = actions.add_parser(
+        "search",
+        help="sessions with a prompt or reply holding every term: id, date, branch, first prompt, hits",
+    )
+    find.add_argument("query")
+    find.add_argument("--projects", type=Path, default=PROJECTS_ROOT, help="default: ~/.claude/projects")
+    find.add_argument("--project", help="the repo directory's name")
+    find.add_argument("--since", type=utc_date, help="a UTC date, YYYY-MM-DD, inclusive")
+    find.add_argument("--until", type=utc_date, help="a UTC date, YYYY-MM-DD, inclusive")
+    find.add_argument("--exclude-session", help="leave this session out, such as the asking one")
+    condensing = actions.add_parser(
+        "condense", help="a transcript as prompts, assistant text and one line per tool call"
+    )
+    condensing.add_argument("path", type=Path)
+    condensing.add_argument("--after", help="start after the entry with this uuid")
+    condensing.add_argument("--out-dir", type=Path, help="write chunk files into this private directory")
+    condensing.add_argument("--budget-tokens", type=transcripts.positive_int, default=transcripts.CHUNK_TOKEN_BUDGET)
     return p
 
 
@@ -153,6 +187,34 @@ def failures_command(root: Path, action: str | None) -> int:
         print("no failures outstanding")
     for f in found:
         print(f"{f.job}\t{f.unit}\t{f.count}\t{f.first.isoformat()}\t{f.last.isoformat()}\t{f.detail}")
+    return 0
+
+
+def transcripts_command(args: argparse.Namespace) -> int:
+    if args.action == "search":
+        found = transcripts.search_transcripts(
+            args.projects,
+            args.query,
+            project=args.project,
+            since=args.since,
+            until=args.until,
+            exclude_session=args.exclude_session,
+        )
+        # Transcript text goes back into a session: a credential pasted into an old prompt must not.
+        for result in found:
+            print(mask(transcripts.format_result(result)))
+        if not found:
+            print("no matches")
+        return 0
+    turns = [mask(turn) for turn in transcripts.condense_turns(transcripts.read_entries(args.path), args.after)]
+    if args.out_dir is None:
+        sys.stdout.write(transcripts.join_turns(turns))
+        return 0
+    out = transcripts.private_dir(args.out_dir)
+    for i, text in enumerate(transcripts.chunk(turns, args.budget_tokens), 1):
+        path = out / f"chunk-{i:03d}.md"
+        transcripts.write_private(path, text)
+        print(path)
     return 0
 
 
@@ -223,6 +285,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0
             if args.command == "failures":
                 return failures_command(root, args.action)
+            if args.command == "transcripts":
+                try:
+                    return transcripts_command(args)
+                # An empty query, an unknown --after entry, an unreadable transcript, a shared --out-dir.
+                except (ValueError, OSError) as e:
+                    print(f"bog: {e}", file=sys.stderr)
+                    return 1
             settings = config.load(root / config.CONFIG_FILE)
             with Store(root, settings.never_store) as store:
                 return run(args, store)
