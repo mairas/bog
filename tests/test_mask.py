@@ -73,6 +73,55 @@ MUST_REDACT = [
     (tok("key rk_", "test_51HabcdefghijKLMNOP"), "key [REDACTED]"),
     (tok("hf_", "abcdefghijklmnopqrstuvwxyzABCD used"), "[REDACTED] used"),
     (tok("the AWS secret wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY here"), "the AWS secret [REDACTED] here"),
+    # the key on the line after its keyword: a continued command, a key pasted on its own line
+    (
+        tok("export AWS_SECRET_ACCESS_KEY=\\\n  wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        "export AWS_SECRET_ACCESS_KEY=\\\n  [REDACTED]",
+    ),
+    (tok("the aws key\nwJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"), "the aws key\n[REDACTED]"),
+    (tok("the aws key\r\nwJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"), "the aws key\r\n[REDACTED]"),
+    # ... quoted, in inline code, as a list item or a quote, or inside a code fence
+    (
+        tok('export AWS_SECRET_ACCESS_KEY=\\\n  "wJalrXUtnFEMI/', 'K7MDENG/bPxRfiCYEXAMPLEKEY"'),
+        'export AWS_SECRET_ACCESS_KEY=\\\n  "[REDACTED]"',
+    ),
+    (
+        tok("aws_secret = (\n\t'wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY')"),
+        "aws_secret = (\n\t'[REDACTED]')",
+    ),
+    (tok("the aws key\n`wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY`"), "the aws key\n`[REDACTED]`"),
+    (tok("aws creds\n- wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"), "aws creds\n- [REDACTED]"),
+    (tok("the aws key\n> wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"), "the aws key\n> [REDACTED]"),
+    (
+        tok("here is the aws secret:\n```\nwJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY\n```"),
+        "here is the aws secret:\n```\n[REDACTED]\n```",
+    ),
+    (
+        tok("the aws key\n  ~~~text\n  wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY\n  ~~~"),
+        "the aws key\n  ~~~text\n  [REDACTED]\n  ~~~",
+    ),
+    (tok("aws creds\n* wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"), "aws creds\n* [REDACTED]"),
+    (
+        tok("Here is the aws secret:\n\n```\nwJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY\n```"),
+        "Here is the aws secret:\n\n```\n[REDACTED]\n```",
+    ),
+    (
+        tok("the aws key\n```.env\nwJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY\n```"),
+        "the aws key\n```.env\n[REDACTED]\n```",
+    ),
+    (
+        tok("the aws key\n```text title=x\nwJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY\n```"),
+        "the aws key\n```text title=x\n[REDACTED]\n```",
+    ),
+    (
+        tok("the aws key\n````\nwJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY\n````"),
+        "the aws key\n````\n[REDACTED]\n````",
+    ),
+    (tok("the aws key\r\n```\r\nwJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"), "the aws key\r\n```\r\n[REDACTED]"),
+    (
+        tok("the aws key\r\n \r\n```\r\nwJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"),
+        "the aws key\r\n \r\n```\r\n[REDACTED]",
+    ),
     (f"key: {PEM} end", "key: [REDACTED] end"),
     (f"tok {JWT}", "tok [REDACTED]"),
     (tok("gitlab glpat-", "x1Y2z3AbCdEfGhIjKlMn ok"), "gitlab [REDACTED] ok"),
@@ -231,6 +280,14 @@ MUST_SURVIVE = [
     "Basic handlingOfThings works",
     "secret rotation landed in fa79beb7c36aba266e35bceacd5b60cc50694010",
     "aws fix fa79beb7c36aba266e35bceacd5b60cc50694010",
+    "aws fix\nfa79beb7c36aba266e35bceacd5b60cc50694010",
+    "aws fix\n  - `fa79beb7c36aba266e35bceacd5b60cc50694010`",
+    "secret rotation:\n```\nfa79beb7c36aba266e35bceacd5b60cc50694010\n```",
+    # a keyword two lines up is too far away to vouch for a 40-character run;
+    # only a code fence line may sit in between
+    tok("the aws key\n\nwJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"),
+    tok("the aws key\nis below\nwJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"),
+    tok("the aws key\n```\n\nwJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY"),
     "max_tokens=100000",
     "--budget-tokens=200000",
     "tokenizer: cl100k_base",
