@@ -6,7 +6,7 @@ The design is in [mairas/bog#1](https://github.com/mairas/bog/issues/1).
 
 ## Status
 
-Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. The recall pipeline, an MCP server (`bog mcp`, with `search`, `get` and `save`), the plugin's `bog-recall` agent and its hooks exist too: a session gets its memories at startup and recall in the background at each prompt. Session summaries and extraction do not exist yet.
+Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. The recall pipeline, an MCP server (`bog mcp`, with `search`, `get` and `save`), the plugin's `bog-recall` agent and its hooks exist too: a session gets its memories at startup and recall in the background at each prompt. A background sweep writes a summary of each quiet interactive session. Extraction does not exist yet.
 
 ## Installing
 
@@ -25,6 +25,12 @@ The plugin runs `bog` from `PATH`: its hooks, `bog hook <event>`, and its MCP se
 - Every injection is logged to `~/.bog/log/injections.jsonl`.
 
 Hooks do nothing in bog's own background calls (`BOG_WORKER=1`) or under an Agent SDK `CLAUDE_CODE_ENTRYPOINT` (`sdk-*`); every other entrypoint gets them.
+
+## Session summaries
+
+A sweep writes one `summary` memory per quiet interactive session: one whose transcript has had no entry for 30 minutes. The session start and Stop hooks start it in the background, at most once per 15 minutes. A summary names its session in `source.session`, is scoped to the session's repo and dated to the session's last entry. A session that goes on and falls quiet again gets a new summary, folding in the new turns, that supersedes the earlier one, so a search as of a time between them finds the earlier. Sessions with fewer than three prompts get none, and `<private>...</private>` text never reaches the model.
+
+Only sessions whose last message is no earlier than `sweep.since` are swept; unset, that is the time of the sweep's first run, kept in `~/.bog/state/sweep-watermark.json` apart from the sweep's state so that clearing the state does not move it. After importing summaries from another system, set it to the import's time so that those sessions are not summarized again. A session the model keeps failing on is retried with growing delays and parked after five attempts, until its transcript grows; `bog status` lists parked sessions. Each sweep logs the sessions it handled to `~/.bog/log/sweep.jsonl`.
 
 ## Failures
 
@@ -75,6 +81,14 @@ requery_max = 2        # at most this many re-queries per turn
 cap = 5                # memories per injection
 budget_tokens = 500    # injected tokens per turn
 floor = -1.5           # relevance floor on the bm25 score; unset (the default): none
+
+# Session summaries.
+[sweep]
+since = 2026-03-01T09:00:00Z   # sessions whose last message is earlier are left alone;
+                               # unset (the default): the sweep's first run
+quiet_minutes = 30             # a session this long without an entry is summarized
+every_minutes = 15             # at most one sweep started per this long
+cap = 20                       # sessions summarized per sweep
 ```
 
 ## Importing memories
