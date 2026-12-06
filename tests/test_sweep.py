@@ -641,3 +641,19 @@ def test_a_lost_state_makes_no_model_call_for_a_session_already_summarized(env: 
     assert claude_stub.calls() == [], "its summary ends at its last entry: nothing new to fold in"
     assert len(env.summaries()) == 1
     assert env.state().sessions["s-quiet"].handled_through == parse_time(ts(40))
+
+
+def test_a_sweep_summary_is_among_the_recent_sessions_at_the_next_start_in_its_repo(
+    env: Env, claude_stub: StubClaude
+) -> None:
+    from bog.config import Config
+    from bog.context import detect
+    from bog.session_start import SESSIONS, session_start
+
+    env.session("s-quiet", conversation(env.project))
+    claude_stub.queue(FIRST)
+    env.run()
+    [memory] = env.summaries()
+    with Store(env.root) as store:
+        text = session_start(store, detect(env.project, Config()), NOW + timedelta(hours=1))
+    assert f"{SESSIONS}\n\n- bog:{memory.id} summary, 0d: Fix the bilge pump relay" in text
