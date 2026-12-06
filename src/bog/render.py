@@ -111,8 +111,8 @@ def recall_block(memories: Iterable[Memory], now: datetime) -> str:
 
 
 def detail(memory: Memory, now: datetime, successor: int | None) -> str:
-    """One memory in full: its line, what bog knows of it, then its stored
-    text quoted."""
+    """One memory in full: its line, what bog knows of it, the session it
+    came from included, then its stored text quoted."""
     facts: list[str] = []
     if successor is not None:
         facts.append(f"superseded by bog:{successor}")
@@ -125,6 +125,9 @@ def detail(memory: Memory, now: datetime, successor: int | None) -> str:
     if memory.scope:
         facts.append("scope: " + one_line(", ".join(memory.scope), LINE_CHARS))
     facts.append(f"created {format_time(memory.created)}")
+    session = memory.source.get("session")
+    if isinstance(session, str):
+        facts.append(f"session: {one_line(session, LINE_CHARS)}")
     stored = [memory.title, *([f"tags: {', '.join(memory.tags)}"] if memory.tags else []), "", memory.body]
     item = "\n".join([line(memory, now), *(FACT_INDENT + f for f in facts), quoted("\n".join(stored))])
     block = Block((None,))
