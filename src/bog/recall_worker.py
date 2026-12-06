@@ -30,7 +30,7 @@ from bog import claude, config, failures, inbox, ledger, recall, render, spawn
 from bog.hooks import PRIVATE_UMASK, REQUEST_FILE, context_for, never_store
 from bog.state import read_json, safe_name, session_dir
 from bog.store.store import Store
-from bog.transcripts import condense_turns, read_entries
+from bog.transcripts import Entry, condense_turns, read_entries
 
 JOB, UNIT = "recall", "turn"
 USER_HEADING = "## User\n"
@@ -38,15 +38,19 @@ USER_HEADING = "## User\n"
 SIGNAL_EXIT_BASE = 128
 
 
-def recent_turns(transcript: Path | None, prompt: str, requery: bool) -> list[str]:
+def recent(entries: list[Entry], prompt: str, requery: bool) -> list[str]:
     """The condensed turns before the prompt; on a re-query the current turn
     so far too, since what the turn has done since is why it runs again."""
-    if transcript is None or not transcript.exists():
-        return []
-    turns = condense_turns(read_entries(transcript))
+    turns = condense_turns(entries)
     if turns and turns[-1].startswith(USER_HEADING + prompt) and not requery:
         turns.pop()
     return turns
+
+
+def recent_turns(transcript: Path | None, prompt: str, requery: bool) -> list[str]:
+    if transcript is None or not transcript.exists():
+        return []
+    return recent(read_entries(transcript), prompt, requery)
 
 
 def run(root: Path, session: str, prompt_id: str, requery: bool, now: datetime) -> None:

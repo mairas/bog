@@ -82,21 +82,56 @@ class Recalled:
     failures: list[str] = field(default_factory=list[str])
 
 
-def search(store: Store, query: str, context: Context, settings: Recall, held: Held = Held()) -> list[Memory]:
-    """The model-free pipeline for one query: search, scope ranking, floor, cap."""
-    hits = scoped_search(store, query, context, limit=settings.cap, floor=settings.floor, exclude=held.holds)
+Available = Callable[[Memory], bool]
+
+
+def _excluded(held: Held, available: Available | None) -> Callable[[Memory], bool]:
+    if available is None:
+        return held.holds
+    return lambda m: held.holds(m) or not available(m)
+
+
+def search(
+    store: Store,
+    query: str,
+    context: Context,
+    settings: Recall,
+    held: Held = Held(),
+    *,
+    at: datetime | None = None,
+    available: Available | None = None,
+) -> list[Memory]:
+    """The model-free pipeline for one query: search, scope ranking, floor, cap.
+    The harness replays it as of a time, with only the memories it deems
+    available then."""
+    exclude = _excluded(held, available)
+    hits = scoped_search(store, query, context, at, limit=settings.cap, floor=settings.floor, exclude=exclude)
     return [h.memory for h in hits]
 
 
 def recall(
-    store: Store, request: Request, context: Context, settings: Recall, model: str, held: Held = Held()
+    store: Store,
+    request: Request,
+    context: Context,
+    settings: Recall,
+    model: str,
+    held: Held = Held(),
+    *,
+    at: datetime | None = None,
+    available: Available | None = None,
+    queries: Sequence[str] | None = None,
 ) -> Recalled:
+    """Given queries stand in for the queries call: the harness reuses one
+    call's queries across variants that differ only after it."""
     registry = store.root / STATE_DIR / REGISTRY_FILE
     result = Recalled([], [])
     message = _message(request)
-    result.queries = _queries(request, settings, model, registry, message, result)
+    if queries is None:
+        result.queries = _queries(request, settings, model, registry, message, result)
+    else:
+        result.queries = list(queries)
     pool = settings.cap * PICK_POOL_PER_SLOT if settings.pick else settings.cap
-    candidates = _candidates(store, result.queries, context, settings, held, pool)
+    candidates = _candidates(store, result.queries, context, settings, _excluded(held, available), pool, at)
     if settings.pick and candidates:
         candidates = _pick(candidates, settings, model, registry, message, result)
     result.memories = candidates[: settings.cap]
@@ -142,12 +177,18 @@ def _parse_queries(reply: str) -> list[str]:
 
 
 def _candidates(
-    store: Store, queries: list[str], context: Context, settings: Recall, held: Held, limit: int
+    store: Store,
+    queries: list[str],
+    context: Context,
+    settings: Recall,
+    exclude: Callable[[Memory], bool],
+    limit: int,
+    at: datetime | None,
 ) -> list[Memory]:
     """Every query's hits, each memory once at its best boosted rank."""
     best: dict[int, tuple[float, Memory]] = {}
     for query in queries:
-        for hit in scoped_search(store, query, context, limit=limit, floor=settings.floor, exclude=held.holds):
+        for hit in scoped_search(store, query, context, at, limit=limit, floor=settings.floor, exclude=exclude):
             score = hit.rank * context.boost(hit.memory.scope)
             if hit.memory.id not in best or score < best[hit.memory.id][0]:
                 best[hit.memory.id] = (score, hit.memory)

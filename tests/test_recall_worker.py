@@ -231,3 +231,9 @@ def test_an_item_interrupted_before_it_is_moved_in_leaves_no_staging_file(
 def test_main_refuses_an_unsafe_session_id(root: Path) -> None:
     assert recall_worker.main(["--root", str(root), "--session", "../x", "--prompt-id", PROMPT]) == 1
     assert not root.exists()
+
+
+def test_recent_from_entries_drops_the_prompts_own_turn_unless_requerying() -> None:
+    entries = [prompt_entry("first"), reply_entry("done"), prompt_entry("second"), reply_entry("working")]
+    assert recall_worker.recent(entries, "second", requery=False) == ["## User\nfirst\n\n## Assistant\ndone"]
+    assert len(recall_worker.recent(entries, "second", requery=True)) == 2

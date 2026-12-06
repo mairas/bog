@@ -75,6 +75,15 @@ def test_the_call_is_isolated(claude_stub: StubClaude, monkeypatch: pytest.Monke
     assert os.environ["ANTHROPIC_API_KEY"], "the caller's environment is untouched"
 
 
+def test_an_effort_is_passed_on_and_none_leaves_the_models_default(claude_stub: StubClaude) -> None:
+    claude_stub.queue("{}", "{}")
+    ask("SYSTEM", "MESSAGE", reply_object, MODEL, effort="high")
+    ask("SYSTEM", "MESSAGE", reply_object, MODEL)
+    with_effort, without = (cast(list[str], c["argv"]) for c in claude_stub.calls())
+    assert with_effort[5:7] == ["--effort", "high"] and with_effort[7:] == ISOLATION
+    assert "--effort" not in without
+
+
 def test_a_job_runs_on_its_configured_model(claude_stub: StubClaude, work: Path) -> None:
     path = work / "config.toml"
     path.write_text('[models]\nrecall = "claude-recall-test"\n')
