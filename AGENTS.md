@@ -46,6 +46,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/injection_log.py` | `log/injections.jsonl`: every block a hook injected |
 | `src/bog/failures.py` | Outstanding failures, their log, and the pause after a run-stopping one |
 | `src/bog/state.py` | bog's own state and log files beside the store: private, written atomically |
+| `src/bog/eval/` | The recall replay harness, `python -m bog.eval` (`__main__.py`): a run's manifest and private files (`run.py`); recorded sessions as turns, steps and batches, rendering and the session split (`replay.py`); the store as of a turn's time, by layer, with an availability lag, and the judge's pool (`store_adapter.py`); what a session had in context, from bog ids and a prior-exposures file (`exposure.py`); the instruction files a session loaded (`instructions.py`); the two-stage judge (`judge.py`) and its resumable results (`results.py`); bog's recall arms replayed per variant (`injectors.py`); weighted ratios and the bootstrap (`stats.py`); the figures and the report (`report.py`) |
 | `plugin/` | The Claude Code plugin: its manifest, the hooks, the MCP server's config and the `bog-recall` agent |
 
 ## Rules that later changes keep
@@ -84,6 +85,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
   - `now`: the fixed clock. Code that judges time takes the time as an argument.
   - `claude_stub`: a stub `claude` on a `PATH` that holds nothing else of the user's. It records argv, cwd, the worker marker, whether an API key reached it, stdin, the system prompt and file modes, and replies from queued specs. No test runs the real `claude`.
 - No test reads `~/.claude` or `~/.bog`; tests that need a home set `HOME` to a directory under `work`.
+- `tests/eval/builder.py` writes synthetic Claude Code transcripts for the harness's tests. Harness tests pass `--runs`, `--config` and `--instructions` explicitly, so no default under home is read.
 
 ## Public repository
 
