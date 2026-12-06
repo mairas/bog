@@ -33,8 +33,18 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/render.py` | Recalled memories as text: the preamble with the warning line, one line per memory, quoted bodies, blocks kept within a character limit |
 | `src/bog/importer.py` | `bog import`: memories and their chains from a JSON Lines file, checked whole before anything is written |
 | `src/bog/mcp_server.py` | `bog mcp`: the MCP server's model-free `search`, `get` and `save` |
+| `src/bog/entry.py` | The `bog` command's entry point: dispatches `bog hook` before the CLI's imports |
 | `src/bog/cli.py` | The `bog` command |
-| `plugin/` | The Claude Code plugin: the MCP server's config and the `bog-recall` agent |
+| `src/bog/entrypoints.py` | The worker marker and Claude Code's interactive entrypoints, light enough for a hook's first check |
+| `src/bog/hooks.py` | `bog hook <event>`: SessionStart, UserPromptSubmit and PostToolBatch |
+| `src/bog/recall_worker.py` | The detached background recall worker a prompt starts |
+| `src/bog/spawn.py` | Starting detached workers, and cancelling a session's older ones |
+| `src/bog/ledger.py` | A session's ledger: the memory ids its context holds, from deliveries and the transcript |
+| `src/bog/inbox.py` | A session's inbox: what workers found, claimed by an atomic rename |
+| `src/bog/injection_log.py` | `log/injections.jsonl`: every block a hook injected |
+| `src/bog/failures.py` | Outstanding failures, their log, and the pause after a run-stopping one |
+| `src/bog/state.py` | bog's own state and log files beside the store: private, written atomically |
+| `plugin/` | The Claude Code plugin: its manifest, the hooks, the MCP server's config and the `bog-recall` agent |
 
 ## Rules that later changes keep
 
@@ -52,6 +62,9 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 - **The import is a one-time cutover.** `bog import` runs once into a store with no memories, and refuses a store holding any memory or an unreadable memory file before it reads its file, dry run included; there is no `--since` and no reconciling afterwards. Every line is checked, the store's write checks included, before anything is written, and a bad line is refused by its number. A record supersedes only an earlier record that nothing else supersedes, that has no `ended`, and that is created no later than it, so the store never turns a supersession into a lost race. Records are written in `created` order, writes before ends at one time and file order within a time; the summary line is derived from the body after masking, so the cut cannot leave half a credential. Imported memories have `source.type` `imported`.
 - **Token budgets become characters at 2.5 a token** (`transcripts.CHARS_PER_TOKEN`).
 - **Every block of memories bog writes into a session goes through `render`**, which opens it with the frame and the warning line, once, and keeps stored text from starting a line of its own: summaries are folded onto the memory's line, bodies indented below it.
+- **A hook never fails a session and stays fast.** An error becomes a failure in `bog failures` and the hook exits 0 with no output. A hook exits before importing bog in a worker or an SDK run (entrypoint `sdk-*`); every other entrypoint, or none, gets injection. `hooks.py` imports what a path needs inside that path, so a tool batch with nothing to deliver costs little more than starting Python. Nothing on PostToolBatch's no-work path opens the store or reads a memory file.
+- **Every hook-written block skips what the session holds** (its ledger), keeps to the cap per injection and the turn's budget, and is appended to the injection log. Only the main agent gets recall: a PostToolBatch with an `agent_id` gets nothing.
+- **The plugin's version is the package's.** Raise `plugin/.claude-plugin/plugin.json`'s version with `pyproject.toml`'s; a test holds them equal.
 - **The MCP server takes the session's directory from `CLAUDE_PROJECT_DIR`**, which Claude Code sets for every MCP server it starts; its working directory is only the fallback, since Claude Code starts servers outside the project in some modes.
 
 ## Code
