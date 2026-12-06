@@ -21,15 +21,33 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/transcripts.py` | Reading Claude Code transcripts: prompts, condensing, chunking, eligibility, private files |
 | `src/bog/claude.py` | The one wrapper for background `claude -p` calls |
 | `src/bog/mask.py` | The write-path filters: credential masking and never-store withholding |
-| `src/bog/prompts.py` | Frozen, versioned prompt files and the registry that holds them to one text per version |
+| `src/bog/prompts/` | Frozen, versioned prompt files, and in `__init__.py` the registry that holds them to one text per version |
 | `src/bog/config.py` | The `~/.bog/config.toml` schema |
 | `src/bog/scopes.py` | The scope shapes, and the NFC and casefolded forms scopes are held and matched in |
 | `src/bog/store/files.py` | Memory files: the frontmatter schema, reading and writing |
 | `src/bog/store/index.py` | The derived SQLite and FTS5 index, reconciled from the files |
 | `src/bog/store/store.py` | Writes under the store lock (ids, supersession, restore) and reads, current or as of a time |
 | `src/bog/context.py` | A session's context: the scopes its directory implies (repo or dir from git and the path, umbrellas from config, languages and tools from build files), and search reranked by scope match |
+| `src/bog/recall.py` | The recall pipeline: optional queries call, scoped search, floor, optional pick call, cap, and what the session already holds |
+| `src/bog/session_start.py` | What a session gets at its start: the repo's open checkpoints, scope-matched memories tier by tier, recent session summaries, within 9,000 characters |
+| `src/bog/render.py` | Recalled memories as text: the preamble with the warning line, one line per memory, quoted bodies, blocks kept within a character limit |
 | `src/bog/importer.py` | `bog import`: memories and their chains from a JSON Lines file, checked whole before anything is written |
+| `src/bog/mcp_server.py` | `bog mcp`: the MCP server's model-free `search`, `get` and `save` |
+| `src/bog/entry.py` | The `bog` command's entry point: dispatches `bog hook` before the CLI's imports |
 | `src/bog/cli.py` | The `bog` command |
+| `src/bog/entrypoints.py` | The worker marker and Claude Code's interactive entrypoints, light enough for a hook's first check |
+| `src/bog/hooks.py` | `bog hook <event>`: SessionStart, UserPromptSubmit, PostToolBatch and Stop |
+| `src/bog/recall_worker.py` | The detached background recall worker a prompt starts |
+| `src/bog/spawn.py` | Starting detached workers, and cancelling a session's older ones |
+| `src/bog/summarize.py` | One session's summary: condensed, private blocks dropped, chunked, folded into the session's current summary, written as a `summary` memory |
+| `src/bog/sweep.py` | The detached sweep SessionStart and Stop start: which sessions are due a summary, attempts, backoff and parking, its state in `state/sweep.json`, and the first run's time, the watermark start when `sweep.since` is unset, in `state/sweep-watermark.json`, written once and never rewritten |
+| `src/bog/ledger.py` | A session's ledger: the memory ids its context holds, from deliveries and the transcript |
+| `src/bog/inbox.py` | A session's inbox: what workers found, claimed by an atomic rename |
+| `src/bog/injection_log.py` | `log/injections.jsonl`: every block a hook injected |
+| `src/bog/failures.py` | Outstanding failures, their log, and the pause after a run-stopping one |
+| `src/bog/state.py` | bog's own state and log files beside the store: private, written atomically |
+| `src/bog/eval/` | The recall replay harness, `python -m bog.eval` (`__main__.py`): a run's manifest and private files (`run.py`); recorded sessions as turns, steps and batches, rendering and the session split (`replay.py`); the store as of a turn's time, by layer, with an availability lag, and the judge's pool (`store_adapter.py`); what a session had in context, from bog ids and a prior-exposures file (`exposure.py`); the instruction files a session loaded (`instructions.py`); the two-stage judge (`judge.py`) and its resumable results (`results.py`); bog's recall arms replayed per variant (`injectors.py`); weighted ratios and the bootstrap (`stats.py`); the figures and the report (`report.py`) |
+| `plugin/` | The Claude Code plugin: its manifest, the hooks, the MCP server's config and the `bog-recall` agent |
 
 ## Rules that later changes keep
 
@@ -45,7 +63,13 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 - **Transcripts are only read.**
 - **bog names no other memory system.** No code, config, command, layer, fixture or doc depends on one; moving another system's memories into bog is a converter outside this repository that writes a file for `bog import`.
 - **The import is a one-time cutover.** `bog import` runs once into a store with no memories, and refuses a store holding any memory or an unreadable memory file before it reads its file, dry run included; there is no `--since` and no reconciling afterwards. Every line is checked, the store's write checks included, before anything is written, and a bad line is refused by its number. A record supersedes only an earlier record that nothing else supersedes, that has no `ended`, and that is created no later than it, so the store never turns a supersession into a lost race. Records are written in `created` order, writes before ends at one time and file order within a time; the summary line is derived from the body after masking, so the cut cannot leave half a credential. Imported memories have `source.type` `imported`.
+- **A session summary names its session in `source.session`** and the entry it ends at in `source.through`. A later summary of the session is found through `source.session`, current or superseded, since a revision through `bog update` drops it, and supersedes the head of that summary's chain, resuming after the newest of the session's summaries the head descends from; a head whose kind is no longer `summary` is left alone and the session starts a new chain. Summaries have no other link to their session. The sweep's state holds only what it handled and its failures, never model output, so losing it costs at most a model call per session.
 - **Token budgets become characters at 2.5 a token** (`transcripts.CHARS_PER_TOKEN`).
+- **Every block of memories bog writes into a session goes through `render`**, which opens it with the frame and the warning line, once, and keeps stored text from starting a line of its own: summaries are folded onto the memory's line, bodies indented below it.
+- **A hook never fails a session and stays fast.** An error becomes a failure in `bog failures` and the hook exits 0 with no output. A hook exits before importing bog in a worker or an SDK run (entrypoint `sdk-*`); every other entrypoint, or none, gets injection. `hooks.py` imports what a path needs inside that path, so a tool batch with nothing to deliver costs little more than starting Python. Nothing on PostToolBatch's no-work path opens the store or reads a memory file, and a Stop with no sweep due reads the sweep stamp and nothing else, not even the config.
+- **Every hook-written block skips what the session holds** (its ledger), keeps to the cap per injection and the turn's budget, and is appended to the injection log. Only the main agent gets recall: a PostToolBatch with an `agent_id` gets nothing.
+- **The plugin's version is the package's.** Raise `plugin/.claude-plugin/plugin.json`'s version with `pyproject.toml`'s; a test holds them equal.
+- **The MCP server takes the session's directory from `CLAUDE_PROJECT_DIR`**, which Claude Code sets for every MCP server it starts; its working directory is only the fallback, since Claude Code starts servers outside the project in some modes.
 
 ## Code
 
@@ -61,6 +85,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
   - `now`: the fixed clock. Code that judges time takes the time as an argument.
   - `claude_stub`: a stub `claude` on a `PATH` that holds nothing else of the user's. It records argv, cwd, the worker marker, whether an API key reached it, stdin, the system prompt and file modes, and replies from queued specs. No test runs the real `claude`.
 - No test reads `~/.claude` or `~/.bog`; tests that need a home set `HOME` to a directory under `work`.
+- `tests/eval/builder.py` writes synthetic Claude Code transcripts for the harness's tests. Harness tests pass `--runs`, `--config` and `--instructions` explicitly, so no default under home is read.
 
 ## Public repository
 

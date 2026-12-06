@@ -1,0 +1,9 @@
+{
+  "mcpServers": {
+    "bog": {
+      "type": "stdio",
+      "command": "bog",
+      "args": ["mcp"]
+    }
+  }
+}

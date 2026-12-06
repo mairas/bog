@@ -6,7 +6,35 @@ The design is in [mairas/bog#1](https://github.com/mairas/bog/issues/1).
 
 ## Status
 
-Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. Recall and the Claude Code plugin do not exist yet, so there is nothing to install for Claude Code.
+Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. The recall pipeline, an MCP server (`bog mcp`, with `search`, `get` and `save`), the plugin's `bog-recall` agent and its hooks exist too: a session gets its memories at startup and recall in the background at each prompt. A background sweep writes a summary of each quiet interactive session. Extraction does not exist yet.
+
+## Installing
+
+```sh
+uv tool install git+https://github.com/mairas/bog
+claude --plugin-dir <clone>/plugin
+```
+
+The plugin runs `bog` from `PATH`: its hooks, `bog hook <event>`, and its MCP server, `bog mcp`. The plugin's version must match the command's; a mismatch is reported as a failure.
+
+## Recall in a session
+
+- **At session start** the session gets its repo's open checkpoints, the memories that match its scopes and its repo's recent session summaries, within 9,000 characters.
+- **At each prompt**, in the default worker mode, a background worker runs the recall pipeline, model calls included, without delaying the prompt. What it finds is injected at the main agent's next tool boundary, or at the next prompt if the turn has ended. In sync mode the prompt hook searches the store itself, without a model, and injects before the model sees the prompt.
+- A memory the session already holds is not injected again: what bog delivered, and every `bog:<id>` in the session's transcript since its last compaction or `/clear`.
+- Every injection is logged to `~/.bog/log/injections.jsonl`.
+
+Hooks do nothing in bog's own background calls (`BOG_WORKER=1`) or under an Agent SDK `CLAUDE_CODE_ENTRYPOINT` (`sdk-*`); every other entrypoint gets them.
+
+## Session summaries
+
+A sweep writes one `summary` memory per quiet interactive session: one whose transcript has had no entry for 30 minutes. The session start and Stop hooks start it in the background, at most once per 15 minutes. A summary names its session in `source.session`, is scoped to the session's repo and dated to the session's last entry. A session that goes on and falls quiet again gets a new summary, folding in the new turns, that supersedes the earlier one, so a search as of a time between them finds the earlier. Sessions with fewer than three prompts get none, and `<private>...</private>` text never reaches the model.
+
+Only sessions whose last message is no earlier than `sweep.since` are swept; unset, that is the time of the sweep's first run, kept in `~/.bog/state/sweep-watermark.json` apart from the sweep's state so that clearing the state does not move it. After importing summaries from another system, set it to the import's time so that those sessions are not summarized again. A session the model keeps failing on is retried with growing delays and parked after five attempts, until its transcript grows; `bog status` lists parked sessions. Each sweep logs the sessions it handled to `~/.bog/log/sweep.jsonl`.
+
+## Failures
+
+A failed background job is shown once per session, at its start, while it is outstanding. It stays outstanding until the same job succeeds or `bog failures clear` dismisses it; `bog failures` lists them. A quota, auth or availability failure pauses the background workers until the reset time the error names, else for an hour; injection at session start goes on.
 
 ## Configuration
 
@@ -42,6 +70,25 @@ owners = ["acme-corp"]
 [aliases]
 "repo:acme-corp/old-name" = "repo:acme-corp/new-name"
 "dir:~/work/widget" = "repo:acme-corp/widget"
+
+# Background recall. The defaults come from the evaluation harness's replay of recorded sessions.
+[recall]
+mode = "worker"        # worker: a background worker per prompt; sync: model-free, in the prompt hook
+queries = true         # the worker's queries call
+pick = true            # the worker's pick call
+requery_every = 3      # recall again every N tool batches in a turn; unset (the default): never
+requery_max = 2        # at most this many re-queries per turn
+cap = 5                # memories per injection
+budget_tokens = 500    # injected tokens per turn
+floor = -1.5           # relevance floor on the bm25 score; unset (the default): none
+
+# Session summaries.
+[sweep]
+since = 2026-03-01T09:00:00Z   # sessions whose last message is earlier are left alone;
+                               # unset (the default): the sweep's first run
+quiet_minutes = 30             # a session this long without an entry is summarized
+every_minutes = 15             # at most one sweep started per this long
+cap = 20                       # sessions summarized per sweep
 ```
 
 ## Importing memories

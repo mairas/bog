@@ -17,6 +17,8 @@ from typing import cast
 
 VERSION_RE = re.compile(r"\Aversion: (\S+)\n\n")
 PRIVATE_DIR, PRIVATE_FILE = 0o700, 0o600
+REGISTRY_FILE = "prompts.jsonl"
+BUNDLED_DIR = Path(__file__).parent
 
 
 @dataclass(frozen=True)
@@ -89,3 +91,11 @@ def freeze(prompt: Prompt, registry: Path) -> None:
             f"the {prompt.name} prompt's text changed under version {prompt.version}, "
             f"which {registry} already holds: give it a new version"
         )
+
+
+def bundled(name: str, registry: Path) -> Prompt:
+    """One of bog's own prompts, from `<name>.md` beside this module, frozen
+    in the registry."""
+    prompt = load_prompt(name, BUNDLED_DIR / f"{name}.md")
+    freeze(prompt, registry)
+    return prompt

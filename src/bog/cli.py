@@ -11,13 +11,16 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
-from bog import config
+from bog import config, failures
 from bog.importer import ImportFileError, Result, import_file
+from bog.render import written
 from bog.store.files import MAX_ID, Memory, parse_time, render
 from bog.store.index import SEARCH_LIMIT
 from bog.store.store import Changes, Draft, Store, StoreError, StoreWarning
+from bog.transcripts import one_line
 
 PRIVATE_UMASK = 0o077
+ERROR_CHARS = 200
 
 
 def memory_id(text: str) -> int:
@@ -91,6 +94,9 @@ def parser() -> argparse.ArgumentParser:
 
     commands.add_parser("reindex", help="rebuild the index from the files")
     commands.add_parser("status", help="count the memories and list the files that cannot be read")
+    commands.add_parser("mcp", help="run the MCP server over stdio, as Claude Code starts it")
+    failing = commands.add_parser("failures", help="list the outstanding failures, or clear them")
+    failing.add_argument("action", nargs="?", choices=["clear"])
     return p
 
 
@@ -127,14 +133,6 @@ def draft(args: argparse.Namespace) -> Draft:
     )
 
 
-def written(memory: Memory) -> str:
-    if memory.superseded_by is not None:
-        return f"bog:{memory.id} is superseded by bog:{memory.superseded_by}, which is later"
-    if memory.supersedes:
-        return f"bog:{memory.id} supersedes " + ", ".join(f"bog:{i}" for i in memory.supersedes)
-    return f"bog:{memory.id}"
-
-
 def import_report(result: Result, dry_run: bool) -> None:
     """Tab-separated counts, the same in a dry run as in the real one."""
     write, invalidate = ("would write", "would invalidate") if dry_run else ("wrote", "invalidated")
@@ -143,6 +141,34 @@ def import_report(result: Result, dry_run: bool) -> None:
         print(f"kind\t{kind}\t{n}")
     for scope, n in sorted(result.by_scope.items()):
         print(f"scope\t{scope}\t{n}")
+
+
+def failures_command(root: Path, action: str | None) -> int:
+    if action == "clear":
+        count = failures.clear(root)
+        print(f"cleared {count} failure{'' if count == 1 else 's'}")
+        return 0
+    found = failures.outstanding(root)
+    if not found:
+        print("no failures outstanding")
+    for f in found:
+        print(f"{f.job}\t{f.unit}\t{f.count}\t{f.first.isoformat()}\t{f.last.isoformat()}\t{f.detail}")
+    return 0
+
+
+def sweep_status(root: Path) -> None:
+    from bog import sweep
+
+    try:
+        parked = sweep.parked(root)
+    except sweep.BadState as e:
+        print(e)
+        return
+    if parked:
+        sessions = "session" if len(parked) == 1 else "sessions"
+        print(f"{len(parked)} {sessions} parked by the sweep, each until its transcript grows:")
+        for sid, entry in parked:
+            print(f"  {sid}: {one_line(entry.error or '', ERROR_CHARS)}")
 
 
 def run(args: argparse.Namespace, store: Store) -> int:
@@ -176,6 +202,7 @@ def run(args: argparse.Namespace, store: Store) -> int:
             print(f"{len(status.errors)} file{'s' if len(status.errors) > 1 else ''} with errors:")
             for error in status.errors:
                 print(f"  {error.path}: {error.error}")
+        sweep_status(store.root)
     elif command == "import":
         import_report(import_file(store, args.file, now, args.id_floor, args.dry_run), args.dry_run)
     return 0
@@ -188,6 +215,14 @@ def main(argv: Sequence[str] | None = None) -> int:
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always", StoreWarning)
         try:
+            if args.command == "mcp":
+                # Imported here: the SDK is slow to import, and only the server needs it.
+                from bog.mcp_server import serve
+
+                serve(root)
+                return 0
+            if args.command == "failures":
+                return failures_command(root, args.action)
             settings = config.load(root / config.CONFIG_FILE)
             with Store(root, settings.never_store) as store:
                 return run(args, store)

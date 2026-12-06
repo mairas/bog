@@ -19,7 +19,7 @@ import re
 import sqlite3
 import stat
 import time
-from collections.abc import Generator
+from collections.abc import Generator, Iterable
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -38,6 +38,9 @@ BUSY_TIMEOUT_S = 30.0
 WAL_RETRY_S = 0.01
 # A double-quoted phrase, or a run of non-space characters.
 TERM_RE = re.compile(r'"([^"]*)"|(\S+)')
+# Each phrase adds to a query's cost, and one whitespace-free word of
+# back-to-back quoted strings is many phrases.
+MAX_QUERY_PHRASES = 200
 # Raised when the schema, or what a row derives from a file, changes: an index
 # of another version is dropped and rebuilt from the files.
 INDEX_VERSION = 2
@@ -102,10 +105,19 @@ def index_time(t: datetime) -> str:
 
 
 def fts_query(query: str) -> str:
-    """Each term an FTS5 phrase, ORed: no word in a query is an operator."""
+    """Each distinct term an FTS5 phrase, ORed: no word in a query is an
+    operator. FTS5 ends a query string at a NUL, so a NUL separates words; a
+    repeated term is dropped and the phrases are capped, because each adds
+    to the query's cost."""
+    query = query.replace("\0", " ")
     terms = [m.group(1) if m.group(1) is not None else m.group(2) for m in TERM_RE.finditer(query)]
-    phrases = ['"' + t.replace('"', '""') + '"' for t in terms if any(c.isalnum() for c in t)]
-    return " OR ".join(phrases)
+    distinct: dict[str, str] = {}
+    for term in terms:
+        if len(distinct) == MAX_QUERY_PHRASES:
+            break
+        if any(c.isalnum() for c in term):
+            distinct.setdefault(term.casefold(), term)
+    return " OR ".join('"' + t.replace('"', '""') + '"' for t in distinct.values())
 
 
 class Index:
@@ -317,17 +329,23 @@ class Index:
 
     def search(self, query: str, at: datetime | None = None, limit: int = SEARCH_LIMIT) -> list[Hit]:
         """Current memories, or those valid at a time, best first."""
+        return [Hit(parse(text), rank) for text, rank in self._search("m.text", query, at, limit)]
+
+    def ranks(self, query: str, at: datetime | None = None, limit: int = SEARCH_LIMIT) -> dict[int, float]:
+        """The search's ids and ranks, without reading the memories."""
+        return {memory_id: rank for memory_id, rank in self._search("m.id", query, at, limit)}
+
+    def _search(self, column: str, query: str, at: datetime | None, limit: int) -> Iterable[sqlite3.Row]:
         match = fts_query(query)
         if not match:
-            return []
+            return ()
         weights = ", ".join(str(w) for w in BM25_WEIGHTS)
-        rows = self.db.execute(
-            f"SELECT m.text, bm25(fts, {weights}) AS rank FROM fts JOIN memories m ON m.id = fts.rowid"
+        return self.db.execute(
+            f"SELECT {column}, bm25(fts, {weights}) AS rank FROM fts JOIN memories m ON m.id = fts.rowid"
             f" WHERE fts MATCH :match AND {CURRENT if at is None else AS_OF}"
             " ORDER BY rank, m.created DESC LIMIT :limit",
             {"match": match, "limit": limit, "t": None if at is None else index_time(at)},
         )
-        return [Hit(parse(text), rank) for text, rank in rows]
 
     def memories(self, at: datetime | None = None, kind: str | None = None) -> list[Memory]:
         """Current memories, or those valid at a time, newest first."""
@@ -335,6 +353,13 @@ class Index:
             f"SELECT m.text FROM memories m WHERE {CURRENT if at is None else AS_OF}"
             " AND (:kind IS NULL OR m.kind = :kind) ORDER BY m.created DESC, m.id DESC",
             {"kind": kind, "t": None if at is None else index_time(at)},
+        )
+        return [parse(text) for (text,) in rows]
+
+    def history(self, kind: str) -> list[Memory]:
+        """Every memory of a kind, current or not, newest first."""
+        rows = self.db.execute(
+            "SELECT m.text FROM memories m WHERE m.kind = ? ORDER BY m.created DESC, m.id DESC", (kind,)
         )
         return [parse(text) for (text,) in rows]
 

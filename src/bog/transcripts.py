@@ -6,6 +6,7 @@ Transcripts are only ever read.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -15,6 +16,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypeGuard, cast
 
+from bog.entrypoints import INTERACTIVE_ENTRYPOINTS
+
 CHARS_PER_TOKEN = 2.5
 # Haiku's window is 200k tokens. The chunk leaves room for the prompt, the
 # running summary, the reply, and the character estimate running low on code.
@@ -23,10 +26,11 @@ DEFAULT_QUIET_MINUTES = 30
 TARGET_MAX_CHARS = 200
 
 MESSAGE_TYPES = ("user", "assistant")
-# A session a person ran; sdk-* and every other entrypoint, or none, is not one.
-INTERACTIVE_ENTRYPOINTS = ("cli", "claude-desktop")
 SCRATCHPAD_RE = re.compile(r"^(/private)?/tmp/claude-[^/]+/.+/scratchpad(/|$)")
 WORKTREES_DIR = "/.worktrees/"
+CLAUDE_WORKTREES_DIR = "/.claude/worktrees/"
+# <parent>/<repo>-worktrees/<name>: a worktree kept beside its repo.
+SIBLING_WORKTREE_RE = re.compile(r"(?P<repo>.*[^/])-worktrees/[^/]+(?:/|\Z)")
 # Harness-generated text in user entries that no person typed.
 NON_PROMPT_PREFIXES = (
     "<task-notification>",
@@ -93,6 +97,13 @@ def read_entries(path: StrPath) -> list[Entry]:
     return list(iter_entries(path))
 
 
+def kept(entries: Iterable[Entry], into: list[Entry]) -> Iterator[Entry]:
+    """Yield entries, appending each to `into`, so one pass both scans and keeps."""
+    for e in entries:
+        into.append(e)
+        yield e
+
+
 def parse_time(value: str) -> datetime:
     """An ISO timestamp; one without an offset is UTC."""
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -104,7 +115,7 @@ def one_line(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _blocks(entry: Entry) -> list[Entry]:
+def blocks(entry: Entry) -> list[Entry]:
     content = _mapping(entry.get("message")).get("content")
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
@@ -123,7 +134,7 @@ def prompt_text(entry: Entry) -> str | None:
     interrupt markers, settings and session commands, and a bare /compact."""
     if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isCompactSummary"):
         return None
-    text = "\n".join(_block_text(b) for b in _blocks(entry) if b.get("type") == "text").strip()
+    text = "\n".join(_block_text(b) for b in blocks(entry) if b.get("type") == "text").strip()
     if not text or text.startswith(NON_PROMPT_PREFIXES):
         return None
     name = COMMAND_NAME_RE.search(text)
@@ -156,7 +167,7 @@ def assistant_lines(entry: Entry) -> list[str]:
     if entry.get("type") != "assistant":
         return []
     lines: list[str] = []
-    for b in _blocks(entry):
+    for b in blocks(entry):
         if b.get("type") == "text" and _block_text(b).strip():
             lines.append(_block_text(b).strip())
         elif b.get("type") == "tool_use":
@@ -167,7 +178,7 @@ def assistant_lines(entry: Entry) -> list[str]:
 def assistant_text(entry: Entry) -> str:
     if entry.get("type") != "assistant":
         return ""
-    return "\n".join(_block_text(b) for b in _blocks(entry) if b.get("type") == "text")
+    return "\n".join(_block_text(b) for b in blocks(entry) if b.get("type") == "text")
 
 
 # --- condensing and chunking --------------------------------------------------
@@ -315,10 +326,15 @@ def scan(path: StrPath, entries: Iterable[Entry] | None = None) -> Info:
 
 
 def effective_cwd(cwd: str) -> str:
-    """A deleted worktree under <repo>/.worktrees/ stands for its parent repo."""
-    if WORKTREES_DIR in cwd and not os.path.isdir(cwd):
-        return cwd.split(WORKTREES_DIR, 1)[0]
-    return cwd
+    """A deleted worktree stands for its repo: one under <repo>/.worktrees/
+    or <repo>/.claude/worktrees/, or one in a sibling <repo>-worktrees/."""
+    if os.path.isdir(cwd):
+        return cwd
+    for marker in (WORKTREES_DIR, CLAUDE_WORKTREES_DIR):
+        if marker in cwd:
+            return cwd.split(marker, 1)[0]
+    sibling = SIBLING_WORKTREE_RE.match(cwd)
+    return sibling["repo"] if sibling else cwd
 
 
 def repo_root(cwd: str) -> str:
@@ -396,7 +412,10 @@ def list_transcripts(
     message first; status is "eligible" or the exclusion reason."""
     listing: list[tuple[Info, str, str | None]] = []
     for path in top_level_transcripts(root):
-        info = scan(path)
+        try:
+            info = scan(path)
+        except FileNotFoundError:  # removed since the listing
+            continue
         status, project = classify(info, now, quiet, summarized_through, resolve)
         listing.append((info, status, project))
     listing.sort(key=lambda r: (r[0].last_message_at is None, r[0].last_message_at or "", str(r[0].path)))
@@ -422,3 +441,17 @@ def write_private(path: Path, text: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
+
+
+# --- command lines ------------------------------------------------------------
+
+
+def positive_int(value: str) -> int:
+    """An argparse type: a whole number of at least 1."""
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number

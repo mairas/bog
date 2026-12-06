@@ -1,11 +1,12 @@
 from __future__ import annotations
 
 import re
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from bog.config import Config, ConfigError, Models, Recall, Umbrella, default_path, load
+from bog.config import Config, ConfigError, Models, Recall, Sweep, Umbrella, default_path, load
 from bog.mask import scrub
 
 FULL = """
@@ -38,6 +39,12 @@ requery_max = 4
 cap = 7
 budget_tokens = 600
 floor = -1.5
+
+[sweep]
+since = 2026-03-01T11:00:00+02:00
+quiet_minutes = 45
+every_minutes = 10
+cap = 8
 """
 
 
@@ -54,7 +61,7 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
     assert config.recall == Recall(
         mode="worker",
         queries=True,
-        pick=False,
+        pick=True,
         requery_every=None,
         requery_max=2,
         cap=5,
@@ -63,6 +70,7 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
     )
     assert (config.never_store, config.umbrellas, dict(config.aliases)) == ((), (), {})
     assert config.remote == "origin"
+    assert config.sweep == Sweep(since=None, quiet_minutes=30, every_minutes=15, cap=20)
 
 
 def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -81,6 +89,7 @@ def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> N
     }
     assert config.recall == Recall("sync", False, True, 3, 4, 7, 600, -1.5)
     assert config.remote == "upstream"
+    assert config.sweep == Sweep(datetime(2026, 3, 1, 9, 0, tzinfo=UTC), 45, 10, 8)
 
 
 def test_a_partial_file_keeps_the_other_defaults(work: Path) -> None:
@@ -186,12 +195,25 @@ def test_a_single_quoted_pattern_keeps_its_backslashes(work: Path) -> None:
         ('[recall]\nfloor = "low"\n', "recall.floor must be a number"),
         ("[recall]\nfloor = nan\n", "recall.floor must be a number"),
         ("[recall]\nfloor = -inf\n", "recall.floor must be a number"),
+        ("[sweep]\nsince = 2026-03-01T09:00:00\n", "sweep.since must be a date and time with an offset"),
+        ("[sweep]\nsince = 2026-03-01\n", "sweep.since must be a date and time with an offset"),
+        ('[sweep]\nsince = "2026-03-01T09:00:00Z"\n', "sweep.since must be a date and time with an offset"),
+        ("[sweep]\nquiet_minutes = 0\n", "sweep.quiet_minutes must be a positive integer"),
+        ("[sweep]\nevery_minutes = 1.5\n", "sweep.every_minutes must be a positive integer"),
+        ("[sweep]\ncap = -1\n", "sweep.cap must be a positive integer"),
+        ("[sweep]\nlimit = 3\n", "unknown key sweep.limit"),
     ],
 )
 def test_an_invalid_setting_is_refused_with_its_key(work: Path, text: str, message: str) -> None:
     with pytest.raises(ConfigError, match="^" + re.escape(f"{work / 'config.toml'}: ")) as raised:
         load(write(work, text))
     assert message in str(raised.value)
+
+
+def test_a_pattern_that_matches_empty_text_is_named_by_index_not_quoted(work: Path) -> None:
+    with pytest.raises(ConfigError) as raised:
+        load(write(work, "never_store = ['harbour-ledger|']\n"))
+    assert "never_store[0]" in str(raised.value) and "harbour-ledger" not in str(raised.value)
 
 
 def test_an_umbrella_name_may_hold_non_ascii_letters_and_is_read_composed(work: Path) -> None:

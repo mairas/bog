@@ -30,9 +30,9 @@ from pathlib import Path
 from typing import Generic, TypeVar, cast
 
 from bog import transcripts as t
+from bog.entrypoints import WORKER_ENV
 
 CLAUDE = "claude"
-WORKER_ENV = "BOG_WORKER"
 API_KEY_ENV = "ANTHROPIC_API_KEY"
 ISOLATION_FLAGS = [
     "--tools",
@@ -131,8 +131,10 @@ class Invalid(ValueError):
     """A reply that is not of the shape the caller asked for."""
 
 
-def claude_argv(model: str, system_path: Path) -> list[str]:
-    return [CLAUDE, "-p", "--model", model, "--system-prompt-file", str(system_path), *ISOLATION_FLAGS]
+def claude_argv(model: str, system_path: Path, effort: str | None = None) -> list[str]:
+    """No effort leaves the model's default."""
+    chosen = ["--effort", effort] if effort else []
+    return [CLAUDE, "-p", "--model", model, "--system-prompt-file", str(system_path), *chosen, *ISOLATION_FLAGS]
 
 
 def worker_env() -> dict[str, str]:
@@ -185,7 +187,7 @@ def _since(started: float) -> float:
     return round(time.monotonic() - started, 2)
 
 
-def run_model(system: str, user: str, model: str, timeout_seconds: int) -> tuple[str, Call]:
+def run_model(system: str, user: str, model: str, timeout_seconds: int, effort: str | None = None) -> tuple[str, Call]:
     """One isolated `claude -p` call: its reply text and the call's record.
     A failure raises ModelFailure with its class."""
     work = Path(tempfile.mkdtemp(prefix="bog-"))  # 0700
@@ -198,7 +200,7 @@ def run_model(system: str, user: str, model: str, timeout_seconds: int) -> tuple
         try:
             with open(message_path, encoding="utf-8") as stdin:
                 p = subprocess.run(
-                    claude_argv(model, system_path),
+                    claude_argv(model, system_path, effort),
                     stdin=stdin,
                     cwd=cwd,
                     env=worker_env(),
@@ -257,6 +259,7 @@ def ask(
     parse: Callable[[str], T],
     model: str,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
+    effort: str | None = None,
 ) -> Answer[T]:
     """The parsed reply and the calls made. A reply parse refuses with
     Invalid is asked again once; a failure that stops the run raises Abort."""
@@ -264,7 +267,7 @@ def ask(
     detail = ""
     for _ in range(1 + INVALID_REPLY_RETRIES):
         try:
-            reply, call = run_model(system, user, model, timeout_seconds)
+            reply, call = run_model(system, user, model, timeout_seconds, effort)
         except ModelFailure as f:
             if f.status in ABORT_STATUSES:
                 raise Abort(f.status, f.detail) from None

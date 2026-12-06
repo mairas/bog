@@ -1,6 +1,7 @@
 """Memory files: YAML frontmatter, then the body.
 
-Frontmatter is read with PyYAML's BaseLoader, which keeps every scalar a
+Frontmatter is read with PyYAML's BaseLoader (libyaml's when PyYAML has it,
+for hook latency), which keeps every scalar a
 string, and coerced field by field: safe_load would turn `no` into False,
 `0123` into 83, `1.10` into 1.1 and `12:30:45` into a number of seconds.
 It is written with safe_dump, which quotes any string a YAML 1.1 reader
@@ -26,6 +27,7 @@ KINDS = ("learning", "decision", "preference", "checkpoint", "summary", "note")
 LAYERS = ("explicit", "imported", "summary", "extracted")
 CHECKPOINT_STATUSES = ("open", "done")
 DELIMITER = "---\n"
+LOADER: type[yaml.BaseLoader] = getattr(yaml, "CBaseLoader", yaml.BaseLoader)
 SLUG_CHARS = 60
 # The index stores ids in SQLite INTEGER columns.
 MAX_ID = 2**63 - 1
@@ -132,7 +134,7 @@ def parse(text: str) -> Memory:
             end = len(rest) - len("\n---")
         head, body = rest[: end + 1], rest[end + 1 + len(DELIMITER) :]
     try:
-        data: object = yaml.load(head, Loader=yaml.BaseLoader)
+        data: object = yaml.load(head, Loader=LOADER)
     except yaml.YAMLError as e:
         raise MemoryFileError(f"invalid frontmatter: {e}") from None
     if not isinstance(data, dict):

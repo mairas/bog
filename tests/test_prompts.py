@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 
-from bog.prompts import PromptChanged, freeze, load_prompt
+from bog.prompts import PromptChanged, bundled, freeze, load_prompt
 
 
 def sha(text: str) -> str:
@@ -75,3 +75,11 @@ def test_a_torn_last_line_is_ignored_and_the_next_record_starts_its_own(work: Pa
     lines = registry.read_text().splitlines()
     assert json.loads(lines[-1]) == {"name": "queries", "version": "q-1", "sha256": sha("Ask.\n")}
     assert lines[1] == '{"name": "qu'
+
+
+@pytest.mark.parametrize("name", ["recall-queries", "recall-pick", "judge-screen", "judge-grade"])
+def test_a_bundled_prompt_is_frozen_when_used(work: Path, name: str) -> None:
+    registry = work / "prompts.jsonl"
+    prompt = bundled(name, registry)
+    assert prompt.name == name and prompt.version.startswith(name) and prompt.text.strip()
+    assert registry_lines(registry) == [{"name": name, "version": prompt.version, "sha256": prompt.sha256}]
