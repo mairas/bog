@@ -675,3 +675,11 @@ def test_the_plugin_version_is_the_packages() -> None:
     manifest = json.loads((REPO_ROOT / "plugin" / ".claude-plugin" / "plugin.json").read_text())
     project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
     assert manifest["name"] == "bog" and manifest["version"] == project["project"]["version"]
+
+
+def test_the_marketplace_lists_the_plugin_at_the_packages_version() -> None:
+    marketplace = json.loads((REPO_ROOT / ".claude-plugin" / "marketplace.json").read_text())
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    [entry] = marketplace["plugins"]
+    assert entry["name"] == "bog" and entry["source"] == "./plugin"
+    assert entry["version"] == project["project"]["version"]

@@ -1,0 +1,17 @@
+{
+  "name": "bog",
+  "owner": {
+    "name": "Matti Airas"
+  },
+  "metadata": {
+    "description": "bog's Claude Code plugin, installed from a clone of the repository"
+  },
+  "plugins": [
+    {
+      "name": "bog",
+      "source": "./plugin",
+      "version": "0.1.0",
+      "description": "A local memory service for Claude Code: memories recalled at session start and in the background"
+    }
+  ]
+}
