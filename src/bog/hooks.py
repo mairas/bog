@@ -1,0 +1,482 @@
+"""`bog hook <event>`: Claude Code's SessionStart, UserPromptSubmit and
+PostToolBatch hooks.
+
+- SessionStart injects what the session starts with, sets the ledger up
+  (new at startup, rebuilt from the transcript on resume and fork, reset on
+  compact and clear), checks the plugin's version against bog's, and shows
+  outstanding failures once per session.
+- UserPromptSubmit delivers what earlier turns' recall left undelivered, and
+  in sync mode recalls for the prompt itself, model-free; in worker mode it
+  cancels the session's older workers and starts one for this prompt.
+- PostToolBatch, in the main agent only, delivers what this turn's worker
+  has found, and starts a mid-turn re-query every N batches when N is set.
+
+Every delivery skips what the ledger holds and keeps to the cap per
+injection and the turn's budget. A hook never fails a session: an error
+becomes a recorded failure and the hook exits 0 with no output. Every hook
+exits at once in a worker (BOG_WORKER=1) or under a non-interactive
+entrypoint. Imports are deferred to the paths that need them, so a tool
+batch with nothing to deliver costs little more than starting Python.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import sys
+import time
+from collections.abc import Callable, Sequence
+from dataclasses import asdict, dataclass
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import TYPE_CHECKING, TypeVar, cast
+
+from bog import inbox, injection_log, ledger
+from bog.claude import WORKER_ENV
+from bog.state import LOG_DIR, STATE_DIR, read_json, safe_name, session_dir, write_json
+from bog.transcripts import CHARS_PER_TOKEN, INTERACTIVE_ENTRYPOINTS
+
+if TYPE_CHECKING:
+    import re
+
+    from bog.config import Config, Recall
+    from bog.context import Context
+
+SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_BATCH = "SessionStart", "UserPromptSubmit", "PostToolBatch"
+EVENTS = (SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_BATCH)
+ENTRYPOINT_ENV = "CLAUDE_CODE_ENTRYPOINT"
+PRIVATE_UMASK = 0o077
+TURN_FILE = "turn.json"
+REQUEST_FILE = "request.json"
+SCOPES_FILE = "scopes.json"
+NOTICE_FILE = "notice"
+WORKER_LOG = "worker.log"
+PLUGIN_MANIFEST = Path(".claude-plugin") / "plugin.json"
+# Within a hook's latency budget: context detection runs git, which can hang,
+# and scans directories, which can stall on a mount; past this the session
+# gets no scope rather than a late answer.
+DETECT_DEADLINE_S = 1.0
+# The sync search's budget before the prompt goes to the model, after
+# detection's own deadline, so a hung detection still leaves the search its time.
+SYNC_RECALL_BUDGET_S = 1.0
+MS_PER_S = 1000
+
+T = TypeVar("T")
+Payload = dict[str, object]
+
+
+@dataclass
+class Turn:
+    """The current turn, as UserPromptSubmit set it up: the recall settings
+    are kept here so that PostToolBatch need not read the config."""
+
+    prompt_id: str
+    submitted: float  # epoch seconds
+    cap: int
+    budget_chars: int
+    requery_every: int | None
+    requery_max: int
+    batches: int = 0
+    requeries: int = 0
+    used_chars: int = 0
+
+
+def _turn(directory: Path) -> Turn | None:
+    data = read_json(directory / TURN_FILE) or {}
+    prompt_id, submitted, every = data.get("prompt_id"), data.get("submitted"), data.get("requery_every")
+    counts = [data.get(k) for k in ("cap", "budget_chars", "requery_max", "batches", "requeries", "used_chars")]
+    ints = [c for c in counts if isinstance(c, int)]
+    if not isinstance(prompt_id, str) or not isinstance(submitted, (int, float)) or len(ints) != len(counts):
+        return None
+    if every is not None and not isinstance(every, int):
+        return None
+    cap, budget, most, batches, requeries, used = ints
+    return Turn(prompt_id, float(submitted), cap, budget, every, most, batches, requeries, used)
+
+
+def _save_turn(directory: Path, turn: Turn) -> None:
+    write_json(directory / TURN_FILE, asdict(turn))
+
+
+def _text(payload: Payload, key: str) -> str | None:
+    value = payload.get(key)
+    return value if isinstance(value, str) and value else None
+
+
+def _ms(started: float) -> int:
+    return round((time.monotonic() - started) * MS_PER_S)
+
+
+def _within(work: Callable[[], T], seconds: float) -> tuple[bool, T | None]:
+    """Run work in a thread for at most `seconds`: whether it finished, and its
+    result. A late thread is left behind as a daemon, so it cannot hold the
+    hook open."""
+    import threading
+
+    box: list[T] = []
+    errors: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            box.append(work())
+        except BaseException as e:
+            errors.append(e)
+
+    thread = threading.Thread(target=target, daemon=True)
+    thread.start()
+    thread.join(seconds)
+    if thread.is_alive():
+        return False, None
+    if errors:
+        raise errors[0]
+    return True, box[0]
+
+
+def context_for(directory: Path, cwd: str, settings: Config, deadline: float | None) -> Context:
+    """The session's context for its directory, detected once per session and
+    directory; past the deadline, no scope, and nothing cached."""
+    from bog.context import Context, detect
+
+    cached = read_json(directory / SCOPES_FILE) or {}
+    scopes = cached.get("scopes")
+    if cached.get("cwd") == cwd and isinstance(scopes, list):
+        return Context(tuple(s for s in cast(list[object], scopes) if isinstance(s, str)), settings.aliases)
+    if deadline is None:
+        found: Context | None = detect(cwd, settings)
+    else:
+        _, found = _within(lambda: detect(cwd, settings), deadline)
+    if found is None:
+        return Context((), settings.aliases)
+    write_json(directory / SCOPES_FILE, {"cwd": cwd, "scopes": list(found.scopes)})
+    return found
+
+
+def _transcript(payload: Payload) -> Path | None:
+    path = _text(payload, "transcript_path")
+    return Path(path) if path else None
+
+
+def _output(event: str, context: str | None, message: str | None = None) -> dict[str, object] | None:
+    out: dict[str, object] = {}
+    if context:
+        out["hookSpecificOutput"] = {"hookEventName": event, "additionalContext": context}
+    if message:
+        out["systemMessage"] = message
+    return out or None
+
+
+def _deliver(
+    root: Path,
+    directory: Path,
+    payload: Payload,
+    event: str,
+    turn: Turn,
+    candidates: Sequence[tuple[int, str]],
+    started: float,
+    batch: int | None = None,
+) -> str | None:
+    """The block of candidates the ledger does not hold, within the cap and
+    what is left of the turn's budget, recorded in the ledger, the turn and
+    the injection log."""
+    from bog import render
+
+    transcript = _transcript(payload)
+    book = ledger.load(directory)
+    book.scan(transcript)
+    held = book.held()
+    block = render.Block((None,), max(0, turn.budget_chars - turn.used_chars))
+    shown: list[int] = []
+    for memory_id, line in candidates:
+        if len(shown) == turn.cap:
+            break
+        if memory_id not in held and memory_id not in shown and block.add(None, line):
+            shown.append(memory_id)
+    text = block.text() if shown else ""
+    if shown:
+        book.deliver(shown, ledger.size(transcript))
+        turn.used_chars += len(text)
+        _save_turn(directory, turn)
+    ledger.save(directory, book)
+    if not shown:
+        return None
+    now = datetime.now(UTC)
+    since = round((time.time() - turn.submitted) * MS_PER_S)
+    session = cast(str, payload["session_id"])
+    injection_log.append(root, now, session, turn.prompt_id, event, shown, _ms(started), since, batch)
+    return text
+
+
+def _load_settings(root: Path) -> Config:
+    from bog import config
+
+    return config.load(root / config.CONFIG_FILE)
+
+
+def never_store(root: Path) -> tuple[re.Pattern[str], ...]:
+    """The config's never-store patterns, for recording an error; none when
+    the config cannot be read, since the error may be the config's own."""
+    from bog.config import ConfigError
+
+    try:
+        return _load_settings(root).never_store
+    except ConfigError:
+        return ()
+
+
+def _new_turn(prompt_id: str, recall: Recall) -> Turn:
+    return Turn(
+        prompt_id=prompt_id,
+        submitted=time.time(),
+        cap=recall.cap,
+        budget_chars=int(recall.budget_tokens * CHARS_PER_TOKEN),
+        requery_every=recall.requery_every,
+        requery_max=recall.requery_max,
+    )
+
+
+def _start_worker(root: Path, directory: Path, session: str, prompt_id: str, requery: bool) -> None:
+    from bog import spawn
+
+    argv = [sys.executable, "-m", "bog.recall_worker", "--root", str(root), "--session", session]
+    argv += ["--prompt-id", prompt_id, *(["--requery"] if requery else [])]
+    spawn.start(directory, argv, root / STATE_DIR, root / LOG_DIR / WORKER_LOG, prompt_id)
+
+
+def _paused(root: Path) -> bool:
+    from bog import failures
+
+    return failures.paused_until(root, datetime.now(UTC)) is not None
+
+
+# --- SessionStart -------------------------------------------------------------
+
+
+def _plugin_version(plugin_root: Path) -> str | None:
+    version = (read_json(plugin_root / PLUGIN_MANIFEST) or {}).get("version")
+    return version if isinstance(version, str) else None
+
+
+def _check_version(root: Path, plugin_root: Path, now: datetime) -> None:
+    from importlib.metadata import version
+
+    from bog import failures
+
+    plugin, cli = _plugin_version(plugin_root), version("bog")
+    if plugin == cli:
+        failures.succeed(root, "version", "plugin")
+    else:
+        failures.record(root, "version", "plugin", f"the plugin is version {plugin}, the bog CLI {cli}", now)
+
+
+def session_start(root: Path, payload: Payload, plugin_root: Path | None) -> dict[str, object] | None:
+    from bog import failures
+    from bog.session_start import session_start as starting
+    from bog.store.store import Store
+
+    started = time.monotonic()
+    now = datetime.now(UTC)
+    session = cast(str, payload["session_id"])
+    directory = session_dir(root, session)
+    transcript = _transcript(payload)
+    source = _text(payload, "source") or "startup"
+    book = ledger.Ledger(context_started=now.isoformat()) if source == "startup" else ledger.load(directory)
+    if source in ("resume", "fork"):
+        book.rebuild(transcript)
+    elif source == "compact":
+        if not book.scan(transcript):
+            book.reset(ledger.size(transcript))
+        book.context_started = now.isoformat()
+    elif source == "clear":
+        book.reset(ledger.size(transcript))
+        book.context_started = now.isoformat()
+    else:
+        book.scan(transcript)
+    ledger.save(directory, book)
+
+    settings = _load_settings(root)
+    cwd = _text(payload, "cwd") or os.getcwd()
+    context = context_for(directory, cwd, settings, DETECT_DEADLINE_S)
+    with Store(root, settings.never_store) as store:
+        text = starting(store, context, now, held=book.held())
+    if text:
+        ids = [int(m) for m in ledger.ID_RE.findall(text.encode())]
+        book.deliver(ids, ledger.size(transcript))
+        ledger.save(directory, book)
+        injection_log.append(root, now, session, _text(payload, "prompt_id"), SESSION_START, ids, _ms(started))
+
+    if plugin_root is not None:
+        # The ledger already records the delivery, so a failed write must not cost the output.
+        with contextlib.suppress(OSError):
+            _check_version(root, plugin_root, now)
+    message = None
+    found = failures.outstanding(root)
+    if found and not (directory / NOTICE_FILE).exists():
+        message = failures.notice(found)
+        (directory / NOTICE_FILE).touch(mode=0o600)
+    return _output(SESSION_START, text or None, message)
+
+
+# --- UserPromptSubmit ---------------------------------------------------------
+
+
+def _sync_recall(root: Path, directory: Path, payload: Payload, settings: Config, prompt: str) -> list[tuple[int, str]]:
+    from bog import failures, recall, render
+    from bog.store.store import Store
+
+    book = ledger.load(directory)
+    book.scan(_transcript(payload))
+    started = book.context_started
+    held = recall.Held(book.held(), cast(str, payload["session_id"]), _time(started))
+    context = context_for(directory, _text(payload, "cwd") or os.getcwd(), settings, DETECT_DEADLINE_S)
+
+    def run() -> list[tuple[int, str]]:
+        now = datetime.now(UTC)
+        with Store(root, settings.never_store) as store:
+            return [(m.id, render.line(m, now)) for m in recall.search(store, prompt, context, settings.recall, held)]
+
+    finished, found = _within(run, SYNC_RECALL_BUDGET_S)
+    if not finished:
+        detail = f"sync recall took longer than {SYNC_RECALL_BUDGET_S} s"
+        failures.record(root, "recall", "turn", detail, datetime.now(UTC), settings.never_store)
+        return []
+    failures.succeed(root, "recall", "turn")
+    return found or []
+
+
+def _time(text: str | None) -> datetime | None:
+    try:
+        return datetime.fromisoformat(text) if text else None
+    except ValueError:
+        return None
+
+
+def user_prompt_submit(root: Path, payload: Payload) -> dict[str, object] | None:
+    from bog import spawn
+
+    started = time.monotonic()
+    session = cast(str, payload["session_id"])
+    prompt_id = safe_name(payload.get("prompt_id"))
+    prompt = _text(payload, "prompt") or ""
+    if prompt_id is None:
+        return None
+    directory = session_dir(root, session)
+    settings = _load_settings(root)
+    turn = _new_turn(prompt_id, settings.recall)
+    _save_turn(directory, turn)
+    spawn.cancel(directory, keep=prompt_id)
+
+    candidates: list[tuple[int, str]] = []
+    if settings.recall.mode == "sync":
+        candidates += _sync_recall(root, directory, payload, settings, prompt)
+    elif prompt.strip() and not _paused(root):
+        write_json(
+            directory / REQUEST_FILE,
+            {"prompt_id": prompt_id, "prompt": prompt, "cwd": _text(payload, "cwd") or os.getcwd(),
+             "transcript_path": _text(payload, "transcript_path")},
+        )  # fmt: skip
+        _start_worker(root, directory, session, prompt_id, requery=False)
+    # What earlier turns' workers found after their turn ended.
+    for path in inbox.ready(directory):
+        if inbox.prompt_of(path) != prompt_id:
+            item = inbox.claim(path)
+            if item is not None:
+                candidates += item.memories
+    if not candidates:
+        return None
+    text = _deliver(root, directory, payload, USER_PROMPT_SUBMIT, turn, candidates, started)
+    return _output(USER_PROMPT_SUBMIT, text)
+
+
+# --- PostToolBatch ------------------------------------------------------------
+
+
+def post_tool_batch(root: Path, payload: Payload) -> dict[str, object] | None:
+    started = time.monotonic()
+    prompt_id = safe_name(payload.get("prompt_id"))
+    if payload.get("agent_id") is not None or prompt_id is None:
+        return None
+    session = cast(str, payload["session_id"])
+    directory = session_dir(root, session)
+    turn = _turn(directory)
+    if turn is None or turn.prompt_id != prompt_id:
+        return None
+    if turn.requery_every is not None:
+        turn.batches += 1
+        due = turn.batches % turn.requery_every == 0 and turn.requeries < turn.requery_max
+        if due and (directory / REQUEST_FILE).exists() and not _paused(root):
+            turn.requeries += 1
+            _start_worker(root, directory, session, prompt_id, requery=True)
+        _save_turn(directory, turn)
+    mine = [p for p in inbox.ready(directory) if inbox.prompt_of(p) == prompt_id]
+    if not mine:
+        return None
+    candidates: list[tuple[int, str]] = []
+    for path in mine:
+        item = inbox.claim(path)
+        if item is not None:
+            candidates += item.memories
+    if not candidates:
+        return None
+    batch = turn.batches if turn.requery_every is not None else None
+    text = _deliver(root, directory, payload, POST_TOOL_BATCH, turn, candidates, started, batch)
+    return _output(POST_TOOL_BATCH, text)
+
+
+# --- entry --------------------------------------------------------------------
+
+
+def inert() -> bool:
+    """A worker's own model calls, and runs no person is watching, get nothing."""
+    if os.environ.get(WORKER_ENV) == "1":
+        return True
+    entrypoint = os.environ.get(ENTRYPOINT_ENV)
+    return bool(entrypoint) and entrypoint not in INTERACTIVE_ENTRYPOINTS
+
+
+def run(event: str, payload: Payload, root: Path, plugin_root: Path | None = None) -> dict[str, object] | None:
+    if safe_name(payload.get("session_id")) is None:
+        return None
+    if event == SESSION_START:
+        return session_start(root, payload, plugin_root)
+    if event == USER_PROMPT_SUBMIT:
+        return user_prompt_submit(root, payload)
+    return post_tool_batch(root, payload)
+
+
+def _record_error(root: Path, event: str, error: Exception) -> None:
+    # Recording can fail too, on a store it cannot write; the hook still exits cleanly.
+    with contextlib.suppress(Exception):
+        from bog import failures
+
+        detail = f"{type(error).__name__}: {error}"
+        failures.record(root, "hook", event, detail, datetime.now(UTC), never_store(root))
+
+
+def main(argv: Sequence[str]) -> int:
+    """Always 0: a hook never blocks or fails a session."""
+    raw = sys.stdin.read()
+    if inert() or not argv or argv[0] not in EVENTS:
+        return 0
+    event = argv[0]
+    root = Path.home() / ".bog"
+    plugin_root: Path | None = None
+    rest = list(argv[1:])
+    while len(rest) >= 2 and rest[0] in ("--root", "--plugin-root"):
+        if rest[0] == "--root":
+            root = Path(rest[1])
+        else:
+            plugin_root = Path(rest[1])
+        rest = rest[2:]
+    os.umask(PRIVATE_UMASK)
+    try:
+        payload: object = json.loads(raw)
+        if not isinstance(payload, dict):
+            return 0
+        out = run(event, cast(Payload, payload), root, plugin_root)
+    except Exception as e:
+        _record_error(root, event, e)
+        return 0
+    if out is not None:
+        sys.stdout.write(json.dumps(out))
+    return 0
