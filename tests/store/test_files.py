@@ -5,7 +5,9 @@ from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 
 import pytest
+import yaml
 
+from bog.store import files
 from bog.store.files import Memory, MemoryFileError, filename, format_time, parse, render
 
 T = datetime(2026, 3, 10, 12, 0, tzinfo=UTC)
@@ -113,6 +115,34 @@ def test_a_dir_scope_round_trips(scope: str) -> None:
 def test_a_hand_written_decomposed_scope_is_read_composed() -> None:
     text = render(memory(scope=("umbrella:sääntö",))).replace("sääntö", "sa\u0308a\u0308nto\u0308")
     assert parse(text).scope == ("umbrella:sääntö",)
+
+
+TRICKY = [
+    "no",
+    "0123",
+    "1.10",
+    "12:30:45",
+    "a: b",
+    "# c",
+    "'q' \"q\"",
+    "\u00e4\u00f6 \u2028 \u0085 \t",
+    "- x",
+    "~",
+    "null",
+    "x" * 500,
+]
+
+
+def test_the_fast_loader_reads_what_the_pure_one_does() -> None:
+    tricky = memory(
+        title=" ".join(TRICKY),
+        summary=TRICKY[-5],
+        tags=tuple(TRICKY),
+        source={"type": "explicit", "note": TRICKY[7], "list": tuple(TRICKY)},
+    )
+    head = render(tricky).split("---\n")[1]
+    assert files.LOADER is getattr(yaml, "CBaseLoader", yaml.BaseLoader)
+    assert yaml.load(head, Loader=files.LOADER) == yaml.load(head, Loader=yaml.BaseLoader)
 
 
 def test_an_empty_body() -> None:

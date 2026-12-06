@@ -11,7 +11,7 @@ from collections.abc import Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 
-from bog import config
+from bog import config, failures
 from bog.importer import ImportFileError, Result, import_file
 from bog.render import written
 from bog.store.files import MAX_ID, Memory, parse_time, render
@@ -93,6 +93,8 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("reindex", help="rebuild the index from the files")
     commands.add_parser("status", help="count the memories and list the files that cannot be read")
     commands.add_parser("mcp", help="run the MCP server over stdio, as Claude Code starts it")
+    failing = commands.add_parser("failures", help="list the outstanding failures, or clear them")
+    failing.add_argument("action", nargs="?", choices=["clear"])
     return p
 
 
@@ -137,6 +139,19 @@ def import_report(result: Result, dry_run: bool) -> None:
         print(f"kind\t{kind}\t{n}")
     for scope, n in sorted(result.by_scope.items()):
         print(f"scope\t{scope}\t{n}")
+
+
+def failures_command(root: Path, action: str | None) -> int:
+    if action == "clear":
+        count = failures.clear(root)
+        print(f"cleared {count} failure{'' if count == 1 else 's'}")
+        return 0
+    found = failures.outstanding(root)
+    if not found:
+        print("no failures outstanding")
+    for f in found:
+        print(f"{f.job}\t{f.unit}\t{f.count}\t{f.first.isoformat()}\t{f.last.isoformat()}\t{f.detail}")
+    return 0
 
 
 def run(args: argparse.Namespace, store: Store) -> int:
@@ -188,6 +203,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                 serve(root)
                 return 0
+            if args.command == "failures":
+                return failures_command(root, args.action)
             settings = config.load(root / config.CONFIG_FILE)
             with Store(root, settings.never_store) as store:
                 return run(args, store)

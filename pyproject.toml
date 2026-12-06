@@ -13,7 +13,7 @@ dependencies = [
 ]
 
 [project.scripts]
-bog = "bog.cli:main"
+bog = "bog.entry:main"
 
 [project.urls]
 Homepage = "https://github.com/mairas/bog"

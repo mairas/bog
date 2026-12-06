@@ -194,6 +194,12 @@ def test_an_invalid_setting_is_refused_with_its_key(work: Path, text: str, messa
     assert message in str(raised.value)
 
 
+def test_a_pattern_that_matches_empty_text_is_named_by_index_not_quoted(work: Path) -> None:
+    with pytest.raises(ConfigError) as raised:
+        load(write(work, "never_store = ['harbour-ledger|']\n"))
+    assert "never_store[0]" in str(raised.value) and "harbour-ledger" not in str(raised.value)
+
+
 def test_an_umbrella_name_may_hold_non_ascii_letters_and_is_read_composed(work: Path) -> None:
     text = '[umbrellas."sa\u0308a\u0308nto\u0308toimikunta"]\nowners = ["yhdistys"]\n'
     assert load(write(work, text)).umbrellas == (Umbrella("sääntötoimikunta", (), ("yhdistys",)),)

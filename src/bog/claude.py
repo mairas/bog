@@ -30,9 +30,9 @@ from pathlib import Path
 from typing import Generic, TypeVar, cast
 
 from bog import transcripts as t
+from bog.entrypoints import WORKER_ENV
 
 CLAUDE = "claude"
-WORKER_ENV = "BOG_WORKER"
 API_KEY_ENV = "ANTHROPIC_API_KEY"
 ISOLATION_FLAGS = [
     "--tools",

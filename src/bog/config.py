@@ -210,7 +210,7 @@ def _patterns(value: object) -> tuple[re.Pattern[str], ...]:
             raise ConfigError(f"never_store[{i}] is not a valid pattern: {e}") from None
         # A pattern that matches empty text would put [withheld] between every character.
         if pattern.search("") is not None:
-            raise ConfigError(f"never_store[{i}] matches empty text: {source}")
+            raise ConfigError(f"never_store[{i}] matches empty text")
         patterns.append(pattern)
     return tuple(patterns)
 

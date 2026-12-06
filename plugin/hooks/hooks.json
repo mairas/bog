@@ -1,0 +1,12 @@
+{
+  "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup|resume|clear|compact|fork",
+        "hooks": [{ "type": "command", "command": "bog hook SessionStart --plugin-root \"${CLAUDE_PLUGIN_ROOT}\"" }]
+      }
+    ],
+    "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "bog hook UserPromptSubmit" }] }],
+    "PostToolBatch": [{ "hooks": [{ "type": "command", "command": "bog hook PostToolBatch" }] }]
+  }
+}

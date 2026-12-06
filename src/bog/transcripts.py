@@ -15,6 +15,8 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypeGuard, cast
 
+from bog.entrypoints import INTERACTIVE_ENTRYPOINTS
+
 CHARS_PER_TOKEN = 2.5
 # Haiku's window is 200k tokens. The chunk leaves room for the prompt, the
 # running summary, the reply, and the character estimate running low on code.
@@ -23,8 +25,6 @@ DEFAULT_QUIET_MINUTES = 30
 TARGET_MAX_CHARS = 200
 
 MESSAGE_TYPES = ("user", "assistant")
-# A session a person ran; sdk-* and every other entrypoint, or none, is not one.
-INTERACTIVE_ENTRYPOINTS = ("cli", "claude-desktop")
 SCRATCHPAD_RE = re.compile(r"^(/private)?/tmp/claude-[^/]+/.+/scratchpad(/|$)")
 WORKTREES_DIR = "/.worktrees/"
 # Harness-generated text in user entries that no person typed.
