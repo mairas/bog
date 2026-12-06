@@ -1,5 +1,5 @@
-"""`bog hook <event>`: Claude Code's SessionStart, UserPromptSubmit and
-PostToolBatch hooks.
+"""`bog hook <event>`: Claude Code's SessionStart, UserPromptSubmit,
+PostToolBatch and Stop hooks.
 
 - SessionStart injects what the session starts with, sets the ledger up
   (new at startup, rebuilt from the transcript on resume and fork, reset on
@@ -10,13 +10,16 @@ PostToolBatch hooks.
   cancels the session's older workers and starts one for this prompt.
 - PostToolBatch, in the main agent only, delivers what this turn's worker
   has found, and starts a mid-turn re-query every N batches when N is set.
+- SessionStart and Stop start the summary sweep, detached, when the one
+  stamp they share says it is due: at most once per `sweep.every_minutes`.
 
 Every delivery skips what the ledger holds and keeps to the cap per
 injection and the turn's budget. A hook never fails a session: an error
 becomes a recorded failure and the hook exits 0 with no output. Every hook
 exits at once in a worker (BOG_WORKER=1) or under an SDK entrypoint
 (sdk-*). Imports are deferred to the paths that need them, so a tool
-batch with nothing to deliver costs little more than starting Python.
+batch with nothing to deliver, or a Stop with no sweep due, costs little
+more than starting Python.
 """
 
 from __future__ import annotations
@@ -34,7 +37,16 @@ from typing import TYPE_CHECKING, TypeVar, cast
 
 from bog import inbox, injection_log, ledger
 from bog.entrypoints import inert_hook
-from bog.state import FAILURES_FILE, LOG_DIR, STATE_DIR, read_json, safe_name, session_dir, write_json
+from bog.state import (
+    FAILURES_FILE,
+    LOG_DIR,
+    STATE_DIR,
+    private_dir,
+    read_json,
+    safe_name,
+    session_dir,
+    write_json,
+)
 
 if TYPE_CHECKING:
     import re
@@ -43,13 +55,20 @@ if TYPE_CHECKING:
     from bog.context import Context
 
 SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_BATCH = "SessionStart", "UserPromptSubmit", "PostToolBatch"
-EVENTS = (SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_BATCH)
+STOP = "Stop"
+EVENTS = (SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_BATCH, STOP)
 PRIVATE_UMASK = 0o077
 TURN_FILE = "turn.json"
 REQUEST_FILE = "request.json"
 SCOPES_FILE = "scopes.json"
 NOTICE_FILE = "notice"
 WORKER_LOG = "worker.log"
+SWEEP_WORKER_LOG = "sweep.log"
+# Under state/: the earliest time, in epoch seconds, the next sweep may start.
+SWEEP_STAMP = "sweep-next.json"
+# The hook failure unit of a sweep that SessionStart could not start; a later start ends it.
+SWEEP_START = "sweep-start"
+S_PER_MINUTE = 60
 PLUGIN_MANIFEST = Path(".claude-plugin") / "plugin.json"
 # Within a hook's latency budget: context detection runs git, which can hang,
 # and scans directories, which can stall on a mount; past this the session
@@ -249,6 +268,39 @@ def _paused(root: Path) -> bool:
     return failures.paused_until(root, datetime.now(UTC)) is not None
 
 
+# --- the sweep ----------------------------------------------------------------
+
+
+def start_sweep(root: Path, transcripts: Path) -> None:
+    from bog import spawn
+
+    argv = [sys.executable, "-m", "bog.sweep", "--root", str(root), "--transcripts", str(transcripts)]
+    spawn.detach(argv, private_dir(root / STATE_DIR), root / LOG_DIR / SWEEP_WORKER_LOG)
+
+
+def sweep_if_due(root: Path, payload: Payload, settings: Config | None) -> None:
+    """Start the sweep when the stamp says one is due, and push the stamp on
+    by the configured interval. The transcripts are
+    those beside the session's own, so a sweep reads the root this Claude
+    Code writes to."""
+    stamp = root / STATE_DIR / SWEEP_STAMP
+    due = (read_json(stamp) or {}).get("next")
+    now = time.time()
+    if isinstance(due, (int, float)) and now < due:
+        return
+    transcript = _transcript(payload)
+    if transcript is None:
+        return
+    every = (settings or _load_settings(root)).sweep.every_minutes
+    # Before the start: a sweep that fails to start is tried again after the interval, not on every Stop.
+    write_json(stamp, {"next": now + every * S_PER_MINUTE})
+    start_sweep(root, transcript.parent.parent)
+    if (root / STATE_DIR / FAILURES_FILE).exists():
+        from bog import failures
+
+        failures.succeed(root, "hook", SWEEP_START)
+
+
 # --- SessionStart -------------------------------------------------------------
 
 
@@ -314,6 +366,11 @@ def session_start(root: Path, payload: Payload, plugin_root: Path | None) -> dic
     if found and not (directory / NOTICE_FILE).exists():
         message = failures.notice(found)
         (directory / NOTICE_FILE).touch(mode=0o600)
+    # Like the version check: the ledger already records the delivery.
+    try:
+        sweep_if_due(root, payload, settings)
+    except Exception as e:
+        _record_error(root, SWEEP_START, e)
     return _output(SESSION_START, text or None, message)
 
 
@@ -433,6 +490,9 @@ def run(event: str, payload: Payload, root: Path, plugin_root: Path | None = Non
         return session_start(root, payload, plugin_root)
     if event == USER_PROMPT_SUBMIT:
         return user_prompt_submit(root, payload)
+    if event == STOP:
+        sweep_if_due(root, payload, None)
+        return None
     return post_tool_batch(root, payload)
 
 

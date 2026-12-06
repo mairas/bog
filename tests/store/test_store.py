@@ -156,6 +156,16 @@ def test_an_update_backdated_before_its_target_is_written_already_superseded(sto
     assert current_ids(store, "alpha") == [target.id]
 
 
+def test_history_lists_superseded_memories_and_head_follows_the_chain(store: Store, now: datetime) -> None:
+    first = store.save(learning("The first word"), now)
+    other = store.save(Draft("decision", "Another kind"), now)
+    second = store.revise(first.id, Changes(summary="The second word"), now + timedelta(minutes=1))
+    assert [m.id for m in store.history("learning")] == [second.id, first.id]
+    assert store.head(first.id).id == second.id and store.head(other.id).id == other.id
+    with pytest.raises(StoreError, match="no memory"):
+        store.head(999)
+
+
 def test_a_save_without_a_target_supersedes_nothing(store: Store, now: datetime) -> None:
     def checkpoint(minute: int) -> Memory:
         draft = Draft(kind="checkpoint", title="Release", status="open", scope=("repo:a/x",))
