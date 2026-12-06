@@ -37,8 +37,26 @@ from bog.store.store import Store
 from bog.transcripts import effective_cwd
 
 GIT_TIMEOUT_S = 5.0
-# Variables that would point git at another repository than the directory's.
-GIT_LOCATION_VARS = ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR")
+# Variables that would point git at another repository than the directory's:
+# the ones git itself clears when it switches repository, as listed by
+# `git rev-parse --local-env-vars` (git 2.56).
+GIT_LOCAL_ENV_VARS = (
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_CONFIG",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_COUNT",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_GRAFT_FILE",
+    "GIT_INDEX_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+    "GIT_COMMON_DIR",
+)
 # A file at a project's top, in one of its immediate subdirectories, or in a
 # directory between the top and the session's directory names these scopes.
 BUILD_FILES: dict[str, tuple[str, ...]] = {
@@ -176,7 +194,7 @@ class _GitUnavailable(Exception):
 
 def _git(directory: Path, *args: str) -> str | None:
     """Git's output; None when git ran and failed, as outside a repo."""
-    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCATION_VARS}
+    env = {k: v for k, v in os.environ.items() if k not in GIT_LOCAL_ENV_VARS}
     try:
         result = subprocess.run(
             ["git", "-C", str(directory), *args],
