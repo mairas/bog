@@ -404,7 +404,10 @@ def list_transcripts(
     message first; status is "eligible" or the exclusion reason."""
     listing: list[tuple[Info, str, str | None]] = []
     for path in top_level_transcripts(root):
-        info = scan(path)
+        try:
+            info = scan(path)
+        except FileNotFoundError:  # removed since the listing
+            continue
         status, project = classify(info, now, quiet, summarized_through, resolve)
         listing.append((info, status, project))
     listing.sort(key=lambda r: (r[0].last_message_at is None, r[0].last_message_at or "", str(r[0].path)))

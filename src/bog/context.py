@@ -72,6 +72,7 @@ class Context:
     # Folded old repo: and dir: scopes and the current ones, applied to
     # memories' scopes.
     aliases: Mapping[str, str] = field(default_factory=dict[str, str])
+    git_unavailable: bool = False  # so whether the directory is in a repo is unknown
 
     def boost(self, scope: Iterable[str]) -> float:
         """The multiplier for a memory's scope: its best match with the session."""
@@ -119,6 +120,7 @@ def detect(cwd: str | os.PathLike[str], config: Config) -> Context:
     toplevel: str | None = None
     main: Path | None = None
     found: list[str | None] = []
+    git_unavailable = False
     try:
         toplevel = _git(directory, "rev-parse", "--show-toplevel")
         listing = _git(directory, "worktree", "list", "--porcelain")
@@ -129,7 +131,7 @@ def detect(cwd: str | os.PathLike[str], config: Config) -> Context:
             main = Path(first.removeprefix("worktree ")) if first.startswith("worktree ") else None
             found = [_repo(directory, config), _dir_scope(main or directory, config.never_store)]
     except _GitUnavailable:
-        pass
+        git_unavailable = True
     projects = [s for s in found if s is not None]
     current = [config.aliases.get(fold(s), s) for s in projects]
     top = Path(toplevel.strip()) if toplevel else None
@@ -139,7 +141,7 @@ def detect(cwd: str | os.PathLike[str], config: Config) -> Context:
     built = _build_scopes(_scan_dirs(directory, top))
     scopes.extend(sorted(s for s in built if s.startswith("lang:")))
     scopes.extend(sorted(s for s in built if s.startswith("tool:")))
-    return Context(tuple(scopes), config.aliases)
+    return Context(tuple(scopes), config.aliases, git_unavailable)
 
 
 def remote_identity(url: str) -> str | None:
