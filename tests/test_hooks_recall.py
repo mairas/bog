@@ -9,6 +9,7 @@ import subprocess
 import sys
 import threading
 import time
+import tomllib
 from collections.abc import Callable, Iterator
 from contextlib import redirect_stdout
 from dataclasses import dataclass
@@ -615,6 +616,11 @@ def test_a_plugin_version_other_than_the_clis_is_a_failure(env: Env) -> None:
     assert out is not None and "version (plugin)" in cast(str, out["systemMessage"])
 
 
+def test_the_shipped_plugin_matches_the_cli_version(env: Env) -> None:
+    env.hook("SessionStart", env.payload("SessionStart", source="startup"), "--plugin-root", str(REPO_ROOT / "plugin"))
+    assert failures.outstanding(env.root) == []
+
+
 def test_a_hook_error_is_recorded_and_the_hook_exits_quietly(env: Env) -> None:
     env.config("not = [valid")
     assert env.hook("SessionStart", env.payload("SessionStart", source="startup")) is None
@@ -629,3 +635,25 @@ def test_an_unsafe_session_id_or_bad_input_does_nothing(env: Env) -> None:
     env.monkeypatch.setattr(sys, "stdin", io.StringIO("[1, 2]"))
     assert hooks.main(["PostToolBatch", "--root", str(env.root)]) == 0
     assert hooks.main(["Stop", "--root", str(env.root)]) == 0
+
+
+# --- the plugin ---------------------------------------------------------------
+
+
+def test_the_plugin_runs_bog_hook_for_each_event() -> None:
+    config = json.loads((REPO_ROOT / "plugin" / "hooks" / "hooks.json").read_text())
+    events = config["hooks"]
+    assert sorted(events) == sorted(hooks.EVENTS)
+    for event, groups in events.items():
+        [group] = groups
+        [command] = group["hooks"]
+        assert command["type"] == "command"
+        assert command["command"].split()[:3] == ["bog", "hook", event]
+    assert events["SessionStart"][0]["matcher"] == "startup|resume|clear|compact|fork"
+    assert '--plugin-root "${CLAUDE_PLUGIN_ROOT}"' in events["SessionStart"][0]["hooks"][0]["command"]
+
+
+def test_the_plugin_version_is_the_packages() -> None:
+    manifest = json.loads((REPO_ROOT / "plugin" / ".claude-plugin" / "plugin.json").read_text())
+    project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    assert manifest["name"] == "bog" and manifest["version"] == project["project"]["version"]
