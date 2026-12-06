@@ -656,3 +656,10 @@ def test_an_umbrella_owner_matches_a_remote_across_normal_forms(work: Path, owne
 def test_detect_carries_the_configured_aliases(work: Path) -> None:
     config = Config(aliases={"repo:recall-eval": "repo:example-org/bog"})
     assert dict(detect(work, config).aliases) == {"repo:recall-eval": "repo:example-org/bog"}
+
+
+def test_excluded_memories_are_dropped_before_the_cut(store: Store, now: datetime) -> None:
+    held = save(store, now, "Gasket torque", "repo:example-org/bog")
+    other = save(store, now, "Gasket", "everywhere", body="gasket")
+    assert ids(search(store, "gasket torque", SESSION, limit=1)) == [held]
+    assert ids(search(store, "gasket torque", SESSION, limit=1, exclude=lambda m: m.id == held)) == [other]

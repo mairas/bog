@@ -12,6 +12,7 @@ import pytest
 from bog.mask import REDACTED, WITHHELD
 from bog.store import store as store_module
 from bog.store.files import Memory
+from bog.store.index import MAX_QUERY_PHRASES, fts_query
 from bog.store.store import Changes, Draft, Store, StoreError, StoreWarning
 
 
@@ -605,3 +606,31 @@ def test_reserve_keeps_ids_below_a_floor_unused(store: Store, now: datetime) -> 
     assert store.save(learning(), now).id == 1000
     store.reserve(10)
     assert store.save(learning(), now).id == 1001, "the counter never falls"
+
+
+def test_ranks_are_the_search_hits_ids_and_ranks(store: Store, now: datetime) -> None:
+    old = store.save(learning("Gasket torque"), now)
+    store.supersede(old.id, learning("Gasket torque values"), now)
+    store.save(learning("Gasket"), now)
+    store.save(learning("Unrelated"), now)
+    hits = store.search("gasket torque")
+    assert len(hits) == 2
+    assert store.ranks("gasket torque") == {h.memory.id: h.rank for h in hits}
+    assert store.ranks("gasket torque", limit=1) == {hits[0].memory.id: hits[0].rank}
+    assert store.ranks("") == {}
+
+
+def test_a_query_word_repeated_becomes_one_phrase() -> None:
+    assert fts_query("gasket\0Gasket gasket torque") == '"gasket" OR "torque"'
+
+
+def test_a_query_is_cut_to_a_bounded_number_of_phrases() -> None:
+    packed = "".join(f'"!gasket{i}#"' for i in range(MAX_QUERY_PHRASES * 3))
+    assert fts_query(packed).count(" OR ") == MAX_QUERY_PHRASES - 1
+
+
+def test_a_nul_in_a_query_separates_words(store: Store, now: datetime) -> None:
+    memory = store.save(learning("Gasket torque"), now)
+    assert current_ids(store, "gasket\0torque") == [memory.id]
+    assert current_ids(store, '"gasket\0torque"') == [memory.id]
+    assert list(store.ranks("valve\0gasket")) == [memory.id]
