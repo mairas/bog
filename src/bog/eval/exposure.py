@@ -89,9 +89,10 @@ class ExposureLog:
     def _live(self, position: int) -> list[Exposure]:
         return [e for e in self.exposures if e.position <= position and (e.expires is None or position < e.expires)]
 
-    def in_context(self, position: int) -> set[int]:
-        """Every memory in context at the entry at position, its own included."""
-        return {e.memory_id for e in self._live(position)}
+    def in_context(self, position: int, priors: bool = True) -> set[int]:
+        """Every memory in context at the entry at position, its own included;
+        without priors, only what bog ids show, as bog's ledger sees it."""
+        return {e.memory_id for e in self._live(position) if priors or e.route != ROUTE_PRIOR}
 
     def seen(self, memory_id: int, position: int) -> Exposure | None:
         """The first exposure of the memory still in context at position."""
