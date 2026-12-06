@@ -25,7 +25,7 @@ of the wrong shape, is refused with the file and the key named.
     [recall]
     mode = "worker"                   # worker or sync
     queries = true                    # the queries call
-    pick = false                      # the pick call
+    pick = true                       # the pick call
     requery_every = 3                 # tool batches; unset: no mid-turn re-query
     requery_max = 2                   # mid-turn re-queries per turn
     cap = 5                           # memories per injection
@@ -74,7 +74,7 @@ ALIAS_SHAPES = "repo:[<owner>/]<name> or dir:~/<path>"
 DEFAULT_RECALL_MODEL = "haiku"
 DEFAULT_RECALL_MODE: RecallMode = "worker"
 DEFAULT_QUERIES = True
-DEFAULT_PICK = False
+DEFAULT_PICK = True
 DEFAULT_REQUERY_MAX = 2
 DEFAULT_CAP = 5
 DEFAULT_BUDGET_TOKENS = 500

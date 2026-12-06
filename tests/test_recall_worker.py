@@ -55,6 +55,8 @@ def setup_turn(root: Path, work: Path, prompt: str, *entries: dict[str, object],
     cwd.mkdir(exist_ok=True)
     request = {"prompt_id": PROMPT, "prompt": prompt, "cwd": str(cwd), "transcript_path": str(transcript)}
     write_json(directory / REQUEST_FILE, request)
+    # These tests queue the queries call's replies only.
+    (root / "config.toml").write_text("[recall]\npick = false\n")
     if register:
         (directory / WORKERS_DIR).mkdir(parents=True, exist_ok=True)
         (directory / WORKERS_DIR / str(os.getpid())).write_text(PROMPT)

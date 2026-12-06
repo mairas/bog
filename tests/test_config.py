@@ -61,7 +61,7 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
     assert config.recall == Recall(
         mode="worker",
         queries=True,
-        pick=False,
+        pick=True,
         requery_every=None,
         requery_max=2,
         cap=5,

@@ -126,7 +126,7 @@ def test_a_failed_queries_call_falls_back_to_the_prompt_and_is_reported(
 ) -> None:
     gasket = save(store, now, "Torque the pump gasket to spec")
     claude_stub.queue("not json", "still not json")
-    found = recall(store, Request("pump gasket"), SESSION, Recall(queries=True), MODEL)
+    found = recall(store, Request("pump gasket"), SESSION, Recall(queries=True, pick=False), MODEL)
     assert ids(found.memories) == [gasket.id]
     assert found.queries == ["pump gasket"]
     assert len(found.failures) == 1 and "queries" in found.failures[0]

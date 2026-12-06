@@ -71,11 +71,11 @@ owners = ["acme-corp"]
 "repo:acme-corp/old-name" = "repo:acme-corp/new-name"
 "dir:~/work/widget" = "repo:acme-corp/widget"
 
-# Background recall. Starting values; the evaluation harness tunes them.
+# Background recall. The defaults come from the evaluation harness's replay of recorded sessions.
 [recall]
 mode = "worker"        # worker: a background worker per prompt; sync: model-free, in the prompt hook
 queries = true         # the worker's queries call
-pick = false           # the worker's pick call
+pick = true            # the worker's pick call
 requery_every = 3      # recall again every N tool batches in a turn; unset (the default): never
 requery_max = 2        # at most this many re-queries per turn
 cap = 5                # memories per injection
