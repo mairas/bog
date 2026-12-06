@@ -76,6 +76,9 @@ class Hidden:
         return content.startswith((render.HEADING, *self.hook_prefixes))
 
 
+BOG_ONLY = Hidden()
+
+
 # --- model ------------------------------------------------------------------------
 
 
@@ -394,7 +397,7 @@ def clip(text: str, limit: int | None) -> str:
     return text[: limit - len(marker)] + marker if limit >= len(marker) else ""
 
 
-def render_turn(session: Session, turn: Turn, budget_tokens: int, hidden: Hidden = Hidden()) -> str:
+def render_turn(session: Session, turn: Turn, budget_tokens: int, hidden: Hidden = BOG_ONLY) -> str:
     """The turn as text of at most budget_tokens * CHARS_PER_TOKEN characters:
     SessionStart hook output before its prompt, the prompt, assistant text,
     numbered steps with their input and result, mid-turn messages, compaction
