@@ -26,8 +26,8 @@ WORKERS_DIR = "workers"
 WORKER_MAX_AGE_S = 15 * 60
 
 
-def start(directory: Path, argv: Sequence[str], cwd: Path, log: Path, tag: str) -> int:
-    """Start the worker detached and register it under the directory with its tag."""
+def detach(argv: Sequence[str], cwd: Path, log: Path) -> int:
+    """Start the process detached, its stderr appended to the log; its pid."""
     private_dir(log.parent)
     err = os.open(log, os.O_WRONLY | os.O_CREAT | os.O_APPEND, PRIVATE_FILE)
     try:
@@ -41,11 +41,17 @@ def start(directory: Path, argv: Sequence[str], cwd: Path, log: Path, tag: str) 
         )
     finally:
         os.close(err)
-    entry = private_dir(directory / WORKERS_DIR) / str(process.pid)
+    return process.pid
+
+
+def start(directory: Path, argv: Sequence[str], cwd: Path, log: Path, tag: str) -> int:
+    """Start the worker detached and register it under the directory with its tag."""
+    pid = detach(argv, cwd, log)
+    entry = private_dir(directory / WORKERS_DIR) / str(pid)
     fd = os.open(entry, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, PRIVATE_FILE)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(tag)
-    return process.pid
+    return pid
 
 
 def registered(directory: Path, pid: int) -> bool:

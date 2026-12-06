@@ -26,7 +26,7 @@ from bog.config import Config
 from bog.context import Context
 from bog.entrypoints import ENTRYPOINT_ENV
 from bog.injection_log import INJECTION_LOG
-from bog.state import LOG_DIR, session_dir
+from bog.state import LOG_DIR, STATE_DIR, session_dir, write_json
 from bog.store.files import Memory
 from bog.store.store import Draft, Store
 from bog.transcripts import CHARS_PER_TOKEN
@@ -86,11 +86,17 @@ class Env:
         return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
 
 
+def no_sweep(root: Path, transcripts: Path) -> None:
+    return None
+
+
 @pytest.fixture
 def env(work: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Env]:
     monkeypatch.setenv("HOME", str(work / "home"))
     monkeypatch.setenv(ENTRYPOINT_ENV, "cli")
     monkeypatch.delenv("BOG_WORKER", raising=False)
+    # Sweeps are tested in test_hooks_sweep; here they would only race the recall under test.
+    monkeypatch.setattr(hooks, "start_sweep", no_sweep)
     (work / "transcripts").mkdir()
     cwd = work / "project"
     cwd.mkdir()
@@ -545,6 +551,8 @@ def test_a_worker_or_a_non_interactive_run_gets_nothing(env: Env, variable: tupl
 
 def test_the_command_runs_hooks_with_no_entrypoint_set(env: Env) -> None:
     memory = env.save("Commit style", "Write commit subjects in the imperative")
+    # A separate process: no sweep is due, so none outlives the test.
+    write_json(env.root / STATE_DIR / hooks.SWEEP_STAMP, {"next": time.time() + 3600})
     bog = Path(sys.executable).parent / "bog"
     environment = {k: v for k, v in os.environ.items() if k != ENTRYPOINT_ENV}
     run = subprocess.run(
