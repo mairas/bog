@@ -31,6 +31,13 @@ of the wrong shape, is refused with the file and the key named.
     cap = 5                           # memories per injection
     budget_tokens = 500               # injected tokens per turn
     floor = -1.5                      # relevance floor on the bm25 score; unset: none
+
+    [sweep]                           # session summaries
+    since = 2026-03-01T09:00:00Z      # sessions whose last message is earlier are
+                                      # left alone; unset: the sweep's first run
+    quiet_minutes = 30                # since a session's last message
+    every_minutes = 15                # at most one sweep started per this long
+    cap = 20                          # sessions summarized per sweep
 """
 
 from __future__ import annotations
@@ -40,6 +47,7 @@ import re
 import tomllib
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field, fields
+from datetime import datetime
 from pathlib import Path
 from typing import Literal, cast
 
@@ -53,6 +61,7 @@ from bog.scopes import (
     fold,
     normalize,
 )
+from bog.transcripts import DEFAULT_QUIET_MINUTES
 
 CONFIG_FILE = "config.toml"
 RecallMode = Literal["worker", "sync"]
@@ -70,6 +79,9 @@ DEFAULT_REQUERY_MAX = 2
 DEFAULT_CAP = 5
 DEFAULT_BUDGET_TOKENS = 500
 DEFAULT_FLOOR: float | None = None
+DEFAULT_SWEEP_EVERY_MINUTES = 15
+# Sessions per sweep, so that a backlog drains over several sweeps.
+DEFAULT_SWEEP_CAP = 20
 
 
 @dataclass(frozen=True)
@@ -99,6 +111,16 @@ class Recall:
 
 
 @dataclass(frozen=True)
+class Sweep:
+    # Set at cutover to the import's time, so that sessions the import
+    # already summarized are left alone.
+    since: datetime | None = None
+    quiet_minutes: int = DEFAULT_QUIET_MINUTES
+    every_minutes: int = DEFAULT_SWEEP_EVERY_MINUTES
+    cap: int = DEFAULT_SWEEP_CAP
+
+
+@dataclass(frozen=True)
 class Config:
     models: Models = Models()
     never_store: tuple[re.Pattern[str], ...] = ()
@@ -106,6 +128,7 @@ class Config:
     aliases: Mapping[str, str] = field(default_factory=dict[str, str])
     remote: str = "origin"
     recall: Recall = Recall()
+    sweep: Sweep = Sweep()
 
 
 class ConfigError(ValueError):
@@ -139,7 +162,7 @@ def load(path: Path) -> Config:
 
 
 def _config(data: dict[str, object]) -> Config:
-    _known(data, ("never_store", "models", "umbrellas", "aliases", "remote", "recall"), "")
+    _known(data, ("never_store", "models", "umbrellas", "aliases", "remote", "recall", "sweep"), "")
     never_store = _patterns(data.get("never_store", []))
     return Config(
         models=_models(data.get("models", {})),
@@ -148,6 +171,7 @@ def _config(data: dict[str, object]) -> Config:
         aliases=_aliases(data.get("aliases", {})),
         remote=_string(data.get("remote", "origin"), "remote"),
         recall=_recall(data.get("recall", {})),
+        sweep=_sweep(data.get("sweep", {})),
     )
 
 
@@ -308,3 +332,17 @@ def _recall(value: object) -> Recall:
         budget_tokens=_positive_int(table.get("budget_tokens", default.budget_tokens), "recall.budget_tokens"),
         floor=None if floor is None else float(floor),
     )
+
+
+def _sweep(value: object) -> Sweep:
+    table = _table(value, "sweep")
+    _known(table, (f.name for f in fields(Sweep)), "sweep.")
+    default = Sweep()
+    since = table.get("since")
+    if since is not None and (not isinstance(since, datetime) or since.tzinfo is None):
+        raise ConfigError("sweep.since must be a date and time with an offset, such as 2026-03-01T09:00:00Z")
+    counts = {
+        key: _positive_int(table.get(key, getattr(default, key)), f"sweep.{key}")
+        for key in ("quiet_minutes", "every_minutes", "cap")
+    }
+    return Sweep(since=since, **counts)
