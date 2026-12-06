@@ -3,6 +3,7 @@ from __future__ import annotations
 import io
 import os
 from collections.abc import Iterator
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
@@ -173,6 +174,33 @@ def test_the_config_never_store_patterns_apply(root: Path, capsys: pytest.Captur
     bog(root, capsys, "save", "--kind", "note", "--title", "For Acme Corp")
     out = bog(root, capsys, "get", "1")[1]
     assert "[withheld]" in out and "acme" not in out.lower()
+
+
+def test_status_lists_parked_sessions(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    from bog import sweep
+
+    when = datetime(2026, 3, 10, 12, 0, tzinfo=UTC)
+    entries = {
+        "s-bad": sweep.Entry(attempts=5, parked=True, failed_through=when, error="summary has no Terms: line"),
+        "s-backing-off": sweep.Entry(attempts=2, failed_through=when),
+        "s-done": sweep.Entry(handled_through=when),
+    }
+    root.mkdir(mode=0o700)
+    sweep.save_state(root, sweep.State(entries))
+    code, out, _ = bog(root, capsys, "status")
+    assert code == 0
+    assert out.splitlines() == [
+        "0 memories, 0 current",
+        "1 session parked by the sweep, each until its transcript grows:",
+        "  s-bad: summary has no Terms: line",
+    ]
+
+
+def test_status_reports_an_unreadable_sweep_state(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    (root / "state").mkdir(parents=True)
+    (root / "state" / "sweep.json").write_text("[]")
+    code, out, _ = bog(root, capsys, "status")
+    assert code == 0 and out.splitlines()[1].startswith("the sweep state ")
 
 
 def test_a_broken_config_exits_1(root: Path, capsys: pytest.CaptureFixture[str]) -> None:

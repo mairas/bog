@@ -17,8 +17,10 @@ from bog.render import written
 from bog.store.files import MAX_ID, Memory, parse_time, render
 from bog.store.index import SEARCH_LIMIT
 from bog.store.store import Changes, Draft, Store, StoreError, StoreWarning
+from bog.transcripts import one_line
 
 PRIVATE_UMASK = 0o077
+ERROR_CHARS = 200
 
 
 def memory_id(text: str) -> int:
@@ -154,6 +156,21 @@ def failures_command(root: Path, action: str | None) -> int:
     return 0
 
 
+def sweep_status(root: Path) -> None:
+    from bog import sweep
+
+    try:
+        parked = sweep.parked(root)
+    except sweep.BadState as e:
+        print(e)
+        return
+    if parked:
+        sessions = "session" if len(parked) == 1 else "sessions"
+        print(f"{len(parked)} {sessions} parked by the sweep, each until its transcript grows:")
+        for sid, entry in parked:
+            print(f"  {sid}: {one_line(entry.error or '', ERROR_CHARS)}")
+
+
 def run(args: argparse.Namespace, store: Store) -> int:
     now = datetime.now(UTC)
     command: str = args.command
@@ -185,6 +202,7 @@ def run(args: argparse.Namespace, store: Store) -> int:
             print(f"{len(status.errors)} file{'s' if len(status.errors) > 1 else ''} with errors:")
             for error in status.errors:
                 print(f"  {error.path}: {error.error}")
+        sweep_status(store.root)
     elif command == "import":
         import_report(import_file(store, args.file, now, args.id_floor, args.dry_run), args.dry_run)
     return 0
