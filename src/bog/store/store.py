@@ -162,6 +162,16 @@ class Store:
         self.index.reconcile()
         return self.index.memories(at, kind)
 
+    def history(self, kind: str) -> list[Memory]:
+        """Every memory of a kind, current or superseded, newest first."""
+        self.index.reconcile()
+        return self.index.history(kind)
+
+    def head(self, memory_id: int) -> Memory:
+        """The current end of a memory's chain; StoreError when it has none."""
+        self.index.reconcile()
+        return self._head(memory_id)
+
     def status(self) -> Status:
         self.index.reconcile()
         memories, current = self.index.counts()

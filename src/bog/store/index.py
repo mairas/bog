@@ -356,6 +356,13 @@ class Index:
         )
         return [parse(text) for (text,) in rows]
 
+    def history(self, kind: str) -> list[Memory]:
+        """Every memory of a kind, current or not, newest first."""
+        rows = self.db.execute(
+            "SELECT m.text FROM memories m WHERE m.kind = ? ORDER BY m.created DESC, m.id DESC", (kind,)
+        )
+        return [parse(text) for (text,) in rows]
+
     def superseder(self, memory_id: int) -> int | None:
         """The latest memory that lists this one in its `supersedes`."""
         row = self.db.execute(
