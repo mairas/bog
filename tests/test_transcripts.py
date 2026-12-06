@@ -6,6 +6,7 @@ import argparse
 import json
 import os
 import stat
+from collections.abc import Iterator
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -485,3 +486,146 @@ def test_positive_int_takes_a_positive_number(text: str, number: int) -> None:
 def test_positive_int_refuses_anything_else(text: str) -> None:
     with pytest.raises(argparse.ArgumentTypeError, match="must be a positive integer"):
         t.positive_int(text)
+
+
+# --- search -------------------------------------------------------------------
+
+
+def build_search_root(work: Path) -> Path:
+    root = work / "search-projects"
+    a = T(cwd="/work/alpha", branch="feat/widget")
+    a.user("Add the Widget cache\nwith details", "2026-03-01T10:00:00.000Z")
+    a.text("2026-03-01T10:01:00.000Z", "The widget cache uses an LRU.")
+    a.tool("2026-03-01T10:02:00.000Z", "Bash", command="grep zebra src")
+    a.tool_result("2026-03-01T10:02:01.000Z", "zebra found in output")
+    a.text("2026-03-01T10:03:00.000Z", "Widget done.")
+    write_session(root, "-work-alpha", "sa", a)
+
+    b = T(cwd="/work/beta")
+    b.user("widget question", "2026-02-01T09:00:00.000Z")
+    b.text("2026-02-01T09:00:30.000Z", "answer")
+    write_session(root, "-work-beta", "sb", b)
+
+    c = T(cwd="/work/gamma")
+    c.user("Plan the trip", "2026-01-10T09:00:00.000Z")
+    c.text("2026-01-12T09:00:00.000Z", "A quokka sighting.")
+    c.text("2026-01-14T09:00:00.000Z", "Another quokka.")
+    write_session(root, "-work-gamma", "sc", c)
+
+    live = T(cwd="/work/alpha")  # the session running the search, still active
+    live.user("search for selfquery notes", ts(2))
+    live.tool(ts(1), "Bash", command="bog transcripts search selfquery")
+    write_session(root, "-work-alpha", "s-live", live)
+
+    sdk = T(cwd="/work/alpha", entrypoint="sdk-cli")
+    sdk.user("widget observer prompt", "2026-03-02T09:00:00.000Z")
+    write_session(root, "-work-alpha", "s-sdk", sdk)
+    return root
+
+
+def by_dir_name(session_id: str, cwd: str) -> str | None:
+    return os.path.basename(cwd)
+
+
+def rows(results: list[t.Result]) -> list[tuple[str, str, str, str, int]]:
+    return [(r.session_id, r.date, r.branch, r.first_prompt, r.hits) for r in results]
+
+
+def test_search_finds_user_and_assistant_text_case_insensitively(work: Path) -> None:
+    root = build_search_root(work)
+    assert rows(t.search_transcripts(root, "widget", resolve=by_dir_name)) == [
+        ("sa", "2026-03-01", "feat/widget", "Add the Widget cache with details", 3),
+        ("sb", "2026-02-01", "main", "widget question", 1),
+    ]
+
+
+def test_search_filters_by_project_and_inclusive_dates(work: Path) -> None:
+    root = build_search_root(work)
+    assert rows(t.search_transcripts(root, "widget", project="beta", resolve=by_dir_name)) == [
+        ("sb", "2026-02-01", "main", "widget question", 1)
+    ]
+    assert [r.session_id for r in t.search_transcripts(root, "widget", since="2026-02-15", resolve=by_dir_name)] == [
+        "sa"
+    ]
+    assert [r.session_id for r in t.search_transcripts(root, "widget", until="2026-02-01", resolve=by_dir_name)] == [
+        "sb"
+    ]
+
+
+def test_search_skips_tool_calls_and_tool_output(work: Path) -> None:
+    assert t.search_transcripts(build_search_root(work), "zebra", resolve=by_dir_name) == []
+
+
+def test_a_result_is_dated_by_its_first_hit_in_range(work: Path) -> None:
+    root = build_search_root(work)
+    assert rows(t.search_transcripts(root, "quokka", resolve=by_dir_name)) == [
+        ("sc", "2026-01-12", "main", "Plan the trip", 2)
+    ]
+    assert rows(t.search_transcripts(root, "quokka", since="2026-01-13", resolve=by_dir_name)) == [
+        ("sc", "2026-01-14", "main", "Plan the trip", 1)
+    ]
+
+
+def test_search_reads_each_transcript_once(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = build_search_root(work)
+    opened: list[str] = []
+    real_iter_entries = t.iter_entries
+
+    def recording(path: t.StrPath) -> Iterator[t.Entry]:
+        opened.append(Path(path).name)
+        return real_iter_entries(path)
+
+    monkeypatch.setattr(t, "iter_entries", recording)
+    t.search_transcripts(root, "widget", resolve=by_dir_name)
+    assert sorted(opened) == sorted(["sa.jsonl", "sb.jsonl", "sc.jsonl", "s-live.jsonl", "s-sdk.jsonl"])
+
+
+def test_search_leaves_out_the_excluded_session(work: Path) -> None:
+    root = build_search_root(work)
+    assert [r.session_id for r in t.search_transcripts(root, "selfquery", resolve=by_dir_name)] == ["s-live"]
+    assert t.search_transcripts(root, "selfquery", resolve=by_dir_name, exclude_session="s-live") == []
+
+
+def test_every_term_must_appear_in_one_entry(work: Path) -> None:
+    assert rows(t.search_transcripts(build_search_root(work), "widget cache", resolve=by_dir_name)) == [
+        ("sa", "2026-03-01", "feat/widget", "Add the Widget cache with details", 2)
+    ]
+
+
+def test_a_query_with_no_terms_is_refused(work: Path) -> None:
+    with pytest.raises(ValueError, match="empty query"):
+        t.search_transcripts(build_search_root(work), " ", resolve=by_dir_name)
+
+
+def test_a_result_formats_as_one_tab_separated_line() -> None:
+    result = t.Result("id", "2026-01-01", "b", "tab\there", 2)
+    assert t.format_result(result) == "id\t2026-01-01\tb\ttab here\t2"
+
+
+def test_the_project_filter_counts_live_worktrees_as_their_repo(work: Path) -> None:
+    root = work / "search-projects"
+    repo = work / "repo"
+    cwds = {
+        "s-main": repo,
+        "s-sibling": work / "repo-worktrees" / "feat",
+        "s-claude": repo / ".claude" / "worktrees" / "feat",
+        "s-dot": repo / ".worktrees" / "feat",
+        "s-nested": work / "repo-worktrees" / "feat" / ".claude" / "worktrees" / "spike",
+    }
+    for sid, cwd in cwds.items():
+        cwd.mkdir(parents=True, exist_ok=True)
+        s = T(cwd=str(cwd))
+        s.user("lantern work", "2026-03-01T10:00:00.000Z")
+        write_session(root, "p", sid, s)
+    assert sorted(r.session_id for r in t.search_transcripts(root, "lantern", project="repo")) == sorted(cwds)
+
+
+def test_search_skips_a_transcript_removed_since_the_listing(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    root = build_search_root(work)
+    listed = t.top_level_transcripts(root)
+
+    def listing(_: t.StrPath) -> list[Path]:
+        return [*listed, root / "p" / "gone.jsonl"]
+
+    monkeypatch.setattr(t, "top_level_transcripts", listing)
+    assert [r.session_id for r in t.search_transcripts(root, "widget", resolve=by_dir_name)] == ["sa", "sb"]

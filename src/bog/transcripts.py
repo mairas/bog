@@ -1,5 +1,5 @@
-"""Claude Code transcripts: reading, prompt detection, condensing, chunking
-and eligibility.
+"""Claude Code transcripts: reading, prompt detection, condensing, chunking,
+eligibility and keyword search.
 
 Transcripts are only ever read.
 """
@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import TypeGuard, cast
 
 from bog.entrypoints import INTERACTIVE_ENTRYPOINTS
+from bog.mask import mask
 
 CHARS_PER_TOKEN = 2.5
 # Haiku's window is 200k tokens. The chunk leaves room for the prompt, the
@@ -24,6 +25,10 @@ CHARS_PER_TOKEN = 2.5
 CHUNK_TOKEN_BUDGET = 100_000
 DEFAULT_QUIET_MINUTES = 30
 TARGET_MAX_CHARS = 200
+PROJECTS_ROOT = Path.home() / ".claude" / "projects"
+FIRST_PROMPT_MAX_CHARS = 120
+PLACEHOLDER = "-"
+DATE_CHARS = len("YYYY-MM-DD")  # the date prefix of an ISO timestamp
 
 MESSAGE_TYPES = ("user", "assistant")
 SCRATCHPAD_RE = re.compile(r"^(/private)?/tmp/claude-[^/]+/.+/scratchpad(/|$)")
@@ -115,6 +120,12 @@ def one_line(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
+def masked_line(text: str, limit: int) -> str:
+    """Joined, masked, then cut: a pattern may need its keyword on the value's line,
+    and a cut credential no longer matches."""
+    return one_line(mask(" ".join(text.split())), limit)
+
+
 def blocks(entry: Entry) -> list[Entry]:
     content = _mapping(entry.get("message")).get("content")
     if isinstance(content, str):
@@ -159,7 +170,7 @@ def tool_line(block: Entry) -> str:
     target = _first_text(inp.get(k) for k in TARGET_KEYS)
     if target is None:
         target = _first_text(inp.values()) or ""
-    target = one_line(target, TARGET_MAX_CHARS)
+    target = masked_line(target, TARGET_MAX_CHARS)
     return f"{name}: {target}" if target else str(name)
 
 
@@ -325,16 +336,27 @@ def scan(path: StrPath, entries: Iterable[Entry] | None = None) -> Info:
     return info
 
 
-def effective_cwd(cwd: str) -> str:
-    """A deleted worktree stands for its repo: one under <repo>/.worktrees/
-    or <repo>/.claude/worktrees/, or one in a sibling <repo>-worktrees/."""
-    if os.path.isdir(cwd):
-        return cwd
+def _one_worktree_up(cwd: str) -> str:
     for marker in (WORKTREES_DIR, CLAUDE_WORKTREES_DIR):
         if marker in cwd:
             return cwd.split(marker, 1)[0]
     sibling = SIBLING_WORKTREE_RE.match(cwd)
     return sibling["repo"] if sibling else cwd
+
+
+def worktree_repo(cwd: str) -> str:
+    """The repo a worktree path belongs to, whether or not it exists: one
+    under <repo>/.worktrees/ or <repo>/.claude/worktrees/, or one in a
+    sibling <repo>-worktrees/, and a worktree made inside another worktree
+    the outermost repo. Any other path is its own."""
+    while (up := _one_worktree_up(cwd)) != cwd:
+        cwd = up
+    return cwd
+
+
+def effective_cwd(cwd: str) -> str:
+    """A deleted worktree stands for its repo; an existing directory for itself."""
+    return cwd if os.path.isdir(cwd) else worktree_repo(cwd)
 
 
 def repo_root(cwd: str) -> str:
@@ -420,6 +442,74 @@ def list_transcripts(
         listing.append((info, status, project))
     listing.sort(key=lambda r: (r[0].last_message_at is None, r[0].last_message_at or "", str(r[0].path)))
     return listing
+
+
+# --- search -------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Result:
+    session_id: str
+    date: str
+    branch: str
+    first_prompt: str
+    hits: int
+
+
+def format_result(r: Result) -> str:
+    first_prompt = one_line(r.first_prompt, FIRST_PROMPT_MAX_CHARS)
+    return "\t".join([r.session_id, r.date, r.branch, first_prompt, str(r.hits)])
+
+
+def _in_range(date: str, since: str | None, until: str | None) -> bool:
+    return (since is None or date >= since) and (until is None or date <= until)
+
+
+def query_terms(query: str) -> list[str]:
+    terms = query.split()
+    if not terms:
+        raise ValueError("empty query")
+    return terms
+
+
+def search_transcripts(
+    root: StrPath,
+    query: str,
+    project: str | None = None,
+    since: str | None = None,
+    until: str | None = None,
+    resolve: Resolver = offline_resolver,
+    exclude_session: str | None = None,
+) -> list[Result]:
+    """Interactive sessions with an entry, a prompt or assistant text, that
+    contains every query term, case-insensitive; newest first. Dates are UTC
+    YYYY-MM-DD, inclusive, and a result is dated by its first hit in range.
+    exclude_session, the asking session, is never a result."""
+    terms = query_terms(query.lower())
+    results: list[Result] = []
+    for path in top_level_transcripts(root):
+        entries: list[Entry] = []
+        try:
+            info = scan(path, kept(iter_entries(path), entries))
+        except FileNotFoundError:  # removed since the listing
+            continue
+        if info.session_id == exclude_session or static_exclusion(info):
+            continue
+        # A live worktree's sessions belong to its repo too: the project is the repo, wherever the session ran.
+        if project is not None and resolve(info.session_id, worktree_repo(info.cwd or "")) != project:
+            continue
+        hits = 0
+        first_hit: str | None = None
+        for e in entries:
+            text = prompt_text(e) or assistant_text(e)
+            date = (_text(e.get("timestamp")) or "")[:DATE_CHARS]
+            if text and date and _in_range(date, since, until) and all(term in text.lower() for term in terms):
+                hits += 1
+                first_hit = first_hit or date
+        if first_hit is not None:
+            first_prompt = masked_line(info.first_prompt or PLACEHOLDER, FIRST_PROMPT_MAX_CHARS)
+            results.append(Result(info.session_id, first_hit, info.branch or PLACEHOLDER, first_prompt, hits))
+    return sorted(results, key=lambda r: (r.date, r.session_id), reverse=True)
 
 
 # --- private files ------------------------------------------------------------

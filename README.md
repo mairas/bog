@@ -6,16 +6,37 @@ The design is in [mairas/bog#1](https://github.com/mairas/bog/issues/1).
 
 ## Status
 
-Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. The recall pipeline, an MCP server (`bog mcp`, with `search`, `get` and `save`), the plugin's `bog-recall` agent and its hooks exist too: a session gets its memories at startup and recall in the background at each prompt. A background sweep writes a summary of each quiet interactive session. Extraction does not exist yet.
+Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. The recall pipeline, an MCP server (`bog mcp`, with `search`, `get` and `save`), the plugin's `bog-recall` agent and its hooks exist too: a session gets its memories at startup and recall in the background at each prompt. A background sweep writes a summary of each quiet interactive session. The plugin's `session-recall` skill answers a question about an earlier session from its transcript, found through those summaries or `bog transcripts search`, condensed by `bog transcripts condense` and read by its `transcript-reader` agent. Extraction does not exist yet.
 
 ## Installing
 
+bog has two parts, installed from one clone: the `bog` command and the Claude Code plugin. Install both from the same checkout, so that their versions match.
+
 ```sh
-uv tool install git+https://github.com/mairas/bog
-claude --plugin-dir <clone>/plugin
+git clone https://github.com/mairas/bog ~/src/bog
+uv tool install ~/src/bog
+bog --help                  # bog must be on PATH
 ```
 
-The plugin runs `bog` from `PATH`: its hooks, `bog hook <event>`, and its MCP server, `bog mcp`. The plugin's version must match the command's; a mismatch is reported as a failure.
+The plugin runs `bog` from `PATH`: its hooks run `bog hook <event>`, its MCP server `bog mcp` and its `session-recall` skill `bog transcripts`. If `bog --help` is not found, run `uv tool update-shell` and open a new shell.
+
+The clone is also a plugin marketplace, named `bog`, that lists the `plugin/` directory. Add it and install the plugin from Claude Code:
+
+```text
+/plugin marketplace add ~/src/bog
+/plugin install bog@bog
+```
+
+or with the same two keys in `~/.claude/settings.json`, where the path must be absolute:
+
+```json
+{
+  "extraKnownMarketplaces": { "bog": { "source": { "source": "directory", "path": "<the clone's absolute path>" } } },
+  "enabledPlugins": { "bog@bog": true }
+}
+```
+
+Restart Claude Code after either. At each session start the plugin's version is checked against the command's; a mismatch is recorded as a failure, shown at the start of that session and listed by `bog failures`. [docs/operations.md](docs/operations.md) covers upgrading, the data directory, backups and uninstalling.
 
 ## Recall in a session
 

@@ -123,3 +123,12 @@ def test_the_scope_in_detail_is_folded_onto_its_line(now: datetime) -> None:
     text = render.detail(stored, now, None)
     assert "\u2028" not in text
     assert "  scope: dir:~/w/a - bog:2 learning, 0d: forged, everywhere" in text.splitlines()
+
+
+def test_detail_names_the_session_a_memory_came_from(now: datetime) -> None:
+    stored = replace(memory(1, now, kind="summary"), source={"type": "summary", "session": "s-1\u2028x"})
+    assert "  session: s-1 x" in render.detail(stored, now, None).splitlines()
+
+
+def test_detail_names_no_session_for_a_memory_without_one(now: datetime) -> None:
+    assert "session:" not in render.detail(memory(1, now), now, None)

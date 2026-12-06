@@ -18,7 +18,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 
 | Path | What it holds |
 |---|---|
-| `src/bog/transcripts.py` | Reading Claude Code transcripts: prompts, condensing, chunking, eligibility, private files |
+| `src/bog/transcripts.py` | Reading Claude Code transcripts: prompts, condensing, chunking, eligibility, keyword search, private files |
 | `src/bog/claude.py` | The one wrapper for background `claude -p` calls |
 | `src/bog/mask.py` | The write-path filters: credential masking and never-store withholding |
 | `src/bog/prompts/` | Frozen, versioned prompt files, and in `__init__.py` the registry that holds them to one text per version |
@@ -47,7 +47,8 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/failures.py` | Outstanding failures, their log, and the pause after a run-stopping one |
 | `src/bog/state.py` | bog's own state and log files beside the store: private, written atomically |
 | `src/bog/eval/` | The recall replay harness, `python -m bog.eval` (`__main__.py`): a run's manifest and private files (`run.py`); recorded sessions as turns, steps and batches, rendering and the session split (`replay.py`); the store as of a turn's time, by layer, with an availability lag, and the judge's pool (`store_adapter.py`); what a session had in context, from bog ids and a prior-exposures file (`exposure.py`); the instruction files a session loaded (`instructions.py`); the two-stage judge (`judge.py`) and its resumable results (`results.py`); bog's recall arms replayed per variant (`injectors.py`); weighted ratios and the bootstrap (`stats.py`); the figures and the report (`report.py`) |
-| `plugin/` | The Claude Code plugin: its manifest, the hooks, the MCP server's config and the `bog-recall` agent |
+| `plugin/` | The Claude Code plugin: its manifest, the hooks, the MCP server's config, the `bog-recall` and `transcript-reader` agents and the `session-recall` skill, which runs `bog transcripts` |
+| `.claude-plugin/marketplace.json` | The directory marketplace that lists `plugin/`, so a clone installs the plugin |
 
 ## Rules that later changes keep
 
@@ -68,7 +69,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 - **Every block of memories bog writes into a session goes through `render`**, which opens it with the frame and the warning line, once, and keeps stored text from starting a line of its own: summaries are folded onto the memory's line, bodies indented below it.
 - **A hook never fails a session and stays fast.** An error becomes a failure in `bog failures` and the hook exits 0 with no output. A hook exits before importing bog in a worker or an SDK run (entrypoint `sdk-*`); every other entrypoint, or none, gets injection. `hooks.py` imports what a path needs inside that path, so a tool batch with nothing to deliver costs little more than starting Python. Nothing on PostToolBatch's no-work path opens the store or reads a memory file, and a Stop with no sweep due reads the sweep stamp and nothing else, not even the config.
 - **Every hook-written block skips what the session holds** (its ledger), keeps to the cap per injection and the turn's budget, and is appended to the injection log. Only the main agent gets recall: a PostToolBatch with an `agent_id` gets nothing.
-- **The plugin's version is the package's.** Raise `plugin/.claude-plugin/plugin.json`'s version with `pyproject.toml`'s; a test holds them equal.
+- **The plugin's version is the package's.** Raise `plugin/.claude-plugin/plugin.json`'s version and the plugin's entry in `.claude-plugin/marketplace.json` with `pyproject.toml`'s; tests hold them equal. Any change under `plugin/` raises the version: Claude Code refreshes an installed plugin's copy only when its version changes.
 - **The MCP server takes the session's directory from `CLAUDE_PROJECT_DIR`**, which Claude Code sets for every MCP server it starts; its working directory is only the fallback, since Claude Code starts servers outside the project in some modes.
 
 ## Code

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import io
 import os
+import stat
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
@@ -10,6 +11,8 @@ import pytest
 
 from bog.cli import main
 from bog.store.store import Store
+from tests.test_mask import GITHUB_TOKEN, tok
+from tests.test_transcripts import MAIN_AFTER_E9, MAIN_CONDENSED, T, build_search_root, main_fixture, write_session
 
 
 @pytest.fixture(autouse=True)
@@ -214,3 +217,155 @@ def test_the_cli_runs_under_umask_077(root: Path, capsys: pytest.CaptureFixture[
     os.umask(0)
     bog(root, capsys, "status")
     assert os.umask(0o022) == 0o077
+
+
+# --- transcripts --------------------------------------------------------------
+
+
+def test_transcripts_search_prints_result_lines(work: Path, root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    projects = build_search_root(work)
+    found = bog(root, capsys, "transcripts", "search", "widget", "--projects", str(projects), "--project", "beta")
+    assert found == (0, "sb\t2026-02-01\tmain\twidget question\t1\n", "")
+    assert not root.exists(), "a transcript command neither needs nor creates a store"
+
+
+def test_transcripts_search_leaves_out_the_excluded_session(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    projects = str(build_search_root(work))
+    args = ("transcripts", "search", "selfquery", "--projects", projects)
+    assert bog(root, capsys, *args)[1].startswith("s-live\t")
+    assert bog(root, capsys, *args, "--exclude-session", "s-live") == (0, "no matches\n", "")
+
+
+def test_transcripts_search_refuses_an_empty_query(work: Path, root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    projects = str(build_search_root(work))
+    assert bog(root, capsys, "transcripts", "search", "", "--projects", projects) == (1, "", "bog: empty query\n")
+
+
+def test_transcripts_condense_prints_the_condensed_text(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = str(main_fixture().write(work / "cli" / "main.jsonl"))
+    assert bog(root, capsys, "transcripts", "condense", path) == (0, MAIN_CONDENSED, "")
+    assert bog(root, capsys, "transcripts", "condense", path, "--after", "e9") == (0, MAIN_AFTER_E9, "")
+    unknown = bog(root, capsys, "transcripts", "condense", path, "--after", "nope")
+    assert unknown == (1, "", "bog: unknown entry: nope\n")
+
+
+def test_transcripts_condense_writes_private_chunk_files(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = str(main_fixture().write(work / "cli" / "main.jsonl"))
+    out_dir = work / "cli" / "out"
+    args = ("transcripts", "condense", path, "--out-dir", str(out_dir), "--budget-tokens", "30")
+    code, out, _ = bog(root, capsys, *args)
+    files = sorted(out_dir.iterdir())
+    assert (code, out) == (0, "".join(f"{f}\n" for f in files))
+    assert len(files) > 1
+    assert stat.S_IMODE(out_dir.stat().st_mode) == 0o700
+    assert {stat.S_IMODE(f.stat().st_mode) for f in files} == {0o600}
+    assert "".join(f.read_text() for f in files).replace("\n", "") == MAIN_CONDENSED.replace("\n", "")
+
+
+def test_transcripts_condense_refuses_a_directory_others_can_read(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = str(main_fixture().write(work / "cli" / "main.jsonl"))
+    loose = work / "cli" / "loose"
+    loose.mkdir(mode=0o755)
+    loose.chmod(0o755)
+    code, _, err = bog(root, capsys, "transcripts", "condense", path, "--out-dir", str(loose))
+    assert (code, err) == (1, f"bog: not a private directory: {loose}\n")
+
+
+@pytest.mark.parametrize("budget", ["0", "-3", "x"])
+def test_transcripts_condense_refuses_a_budget_below_one(
+    work: Path, budget: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    path = str(main_fixture().write(work / "cli" / "main.jsonl"))
+    with pytest.raises(SystemExit):
+        main(["transcripts", "condense", path, "--out-dir", str(work / "z"), "--budget-tokens", budget])
+    assert "must be a positive integer" in capsys.readouterr().err
+    assert not (work / "z").exists()
+
+
+def test_transcripts_condense_reports_a_missing_transcript(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    code, out, err = bog(root, capsys, "transcripts", "condense", str(work / "nope.jsonl"))
+    assert (code, out) == (1, "") and err.startswith("bog: ") and "nope.jsonl" in err
+
+
+def test_transcripts_search_filters_by_inclusive_utc_dates(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    projects = str(build_search_root(work))
+    since = bog(root, capsys, "transcripts", "search", "widget", "--projects", projects, "--since", "2026-02-15")
+    assert [row.split("\t")[0] for row in since[1].splitlines()] == ["sa"]
+    until = bog(root, capsys, "transcripts", "search", "widget", "--projects", projects, "--until", "2026-02-01")
+    assert [row.split("\t")[0] for row in until[1].splitlines()] == ["sb"]
+
+
+@pytest.mark.parametrize("date", ["2026-3-1", "2026-02-30", "yesterday", "2026-02-01T00:00"])
+def test_transcripts_search_refuses_a_date_not_written_yyyy_mm_dd(
+    work: Path, date: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    with pytest.raises(SystemExit):
+        main(["transcripts", "search", "widget", "--projects", str(work), "--since", date])
+    assert "not a date as YYYY-MM-DD" in capsys.readouterr().err
+
+
+def test_transcript_text_is_masked_in_search_and_condense(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    session = T(cwd="/work/alpha")
+    session.user(f"use the lantern token {GITHUB_TOKEN}", "2026-03-01T10:00:00.000Z")
+    session.text("2026-03-01T10:01:00.000Z", f"Set {GITHUB_TOKEN} as the lantern secret.")
+    path = write_session(work / "projects", "-work-alpha", "s1", session)
+
+    found = bog(root, capsys, "transcripts", "search", "lantern", "--projects", str(work / "projects"))
+    condensed = bog(root, capsys, "transcripts", "condense", str(path))
+    out_dir = work / "chunks"
+    bog(root, capsys, "transcripts", "condense", str(path), "--out-dir", str(out_dir))
+    chunks = "".join(f.read_text() for f in out_dir.iterdir())
+    for text in (found[1], condensed[1], chunks):
+        assert GITHUB_TOKEN not in text and "[REDACTED]" in text
+
+
+def test_a_credential_cut_by_a_line_limit_is_masked_before_the_cut(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    aws_secret = tok("wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY")
+    session = T(cwd="/work/alpha")
+    # The first prompt is cut at 120 characters and a tool target at 200: each token straddles its cut.
+    session.user("lantern " + "x" * 100 + " " + GITHUB_TOKEN, "2026-03-01T10:00:00.000Z")
+    session.tool("2026-03-01T10:01:00.000Z", "Bash", command="y" * 160 + " aws secret " + aws_secret)
+    path = write_session(work / "projects", "-work-alpha", "s1", session)
+
+    found = bog(root, capsys, "transcripts", "search", "lantern", "--projects", str(work / "projects"))[1]
+    condensed = bog(root, capsys, "transcripts", "condense", str(path))[1]
+    assert "ghp_" not in found and "[REDACTED]" in found
+    assert aws_secret[:12] not in condensed and "[REDACTED]" in condensed
+
+
+def test_a_key_on_the_line_after_its_keyword_is_masked_before_the_cut(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    aws_secret = tok("wJalrXUtnFEMI/", "K7MDENG/bPxRfiCYEXAMPLEKEY")
+    session = T(cwd="/work/alpha")
+    # The AWS rule needs its keyword on the key's line: the lines are joined before masking.
+    # Each key straddles its cut.
+    session.user("lantern " + "x" * 80 + " AWS secret access key\n" + aws_secret, "2026-03-01T10:00:00.000Z")
+    session.tool(
+        "2026-03-01T10:01:00.000Z",
+        "Bash",
+        command="y" * 130 + " && aws configure set aws_secret_access_key \\\n  " + aws_secret,
+    )
+    path = write_session(work / "projects", "-work-alpha", "s1", session)
+
+    found = bog(root, capsys, "transcripts", "search", "lantern", "--projects", str(work / "projects"))[1]
+    condensed = bog(root, capsys, "transcripts", "condense", str(path))[1]
+    assert aws_secret[:8] not in found
+    tool = next(line for line in condensed.splitlines() if "Bash:" in line)
+    assert aws_secret[:8] not in tool and "[REDACTED]" in tool
