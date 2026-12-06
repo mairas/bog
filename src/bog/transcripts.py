@@ -27,6 +27,9 @@ TARGET_MAX_CHARS = 200
 MESSAGE_TYPES = ("user", "assistant")
 SCRATCHPAD_RE = re.compile(r"^(/private)?/tmp/claude-[^/]+/.+/scratchpad(/|$)")
 WORKTREES_DIR = "/.worktrees/"
+CLAUDE_WORKTREES_DIR = "/.claude/worktrees/"
+# <parent>/<repo>-worktrees/<name>: a worktree kept beside its repo.
+SIBLING_WORKTREE_RE = re.compile(r"(?P<repo>.*[^/])-worktrees/[^/]+(?:/|\Z)")
 # Harness-generated text in user entries that no person typed.
 NON_PROMPT_PREFIXES = (
     "<task-notification>",
@@ -315,10 +318,15 @@ def scan(path: StrPath, entries: Iterable[Entry] | None = None) -> Info:
 
 
 def effective_cwd(cwd: str) -> str:
-    """A deleted worktree under <repo>/.worktrees/ stands for its parent repo."""
-    if WORKTREES_DIR in cwd and not os.path.isdir(cwd):
-        return cwd.split(WORKTREES_DIR, 1)[0]
-    return cwd
+    """A deleted worktree stands for its repo: one under <repo>/.worktrees/
+    or <repo>/.claude/worktrees/, or one in a sibling <repo>-worktrees/."""
+    if os.path.isdir(cwd):
+        return cwd
+    for marker in (WORKTREES_DIR, CLAUDE_WORKTREES_DIR):
+        if marker in cwd:
+            return cwd.split(marker, 1)[0]
+    sibling = SIBLING_WORKTREE_RE.match(cwd)
+    return sibling["repo"] if sibling else cwd
 
 
 def repo_root(cwd: str) -> str:

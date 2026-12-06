@@ -281,6 +281,27 @@ def test_a_deleted_worktree_stands_for_its_parent_repo(work: Path) -> None:
     assert detect(main / ".worktrees" / "feat", Config()).scopes == ("repo:example-org/widget",)
 
 
+@pytest.mark.parametrize(
+    ("checkout", "cwd"),
+    [
+        ("widget-worktrees/feat", "widget-worktrees/feat"),
+        ("widget-worktrees/feat", "widget-worktrees/feat/src"),
+        ("widget/.claude/worktrees/feat", "widget/.claude/worktrees/feat"),
+        ("widget/.claude/worktrees/feat", "widget/.claude/worktrees/feat/src"),
+    ],
+)
+def test_a_deleted_sibling_or_claude_worktree_stands_for_its_repo(work: Path, checkout: str, cwd: str) -> None:
+    main = repo(work / "widget", origin="git@git.example:example-org/widget.git")
+    git(main, "worktree", "add", "-q", str(work / checkout))
+    shutil.rmtree(work / checkout)
+    assert detect(work / cwd, Config()).scopes == ("repo:example-org/widget",)
+
+
+def test_a_missing_worktrees_directory_with_no_worktree_name_stays_itself(work: Path) -> None:
+    repo(work / "widget", origin="git@git.example:example-org/widget.git")
+    assert detect(work / "widget-worktrees", Config()).scopes == ()
+
+
 def test_a_missing_directory_gets_only_path_rules(work: Path) -> None:
     config = Config(umbrellas=(Umbrella("client-a", paths=(work / "client-a",)),))
     assert detect(work / "client-a" / "gone", config).scopes == ("umbrella:client-a",)
