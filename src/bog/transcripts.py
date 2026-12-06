@@ -6,6 +6,7 @@ Transcripts are only ever read.
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -96,6 +97,13 @@ def read_entries(path: StrPath) -> list[Entry]:
     return list(iter_entries(path))
 
 
+def kept(entries: Iterable[Entry], into: list[Entry]) -> Iterator[Entry]:
+    """Yield entries, appending each to `into`, so one pass both scans and keeps."""
+    for e in entries:
+        into.append(e)
+        yield e
+
+
 def parse_time(value: str) -> datetime:
     """An ISO timestamp; one without an offset is UTC."""
     parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
@@ -107,7 +115,7 @@ def one_line(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _blocks(entry: Entry) -> list[Entry]:
+def blocks(entry: Entry) -> list[Entry]:
     content = _mapping(entry.get("message")).get("content")
     if isinstance(content, str):
         return [{"type": "text", "text": content}]
@@ -126,7 +134,7 @@ def prompt_text(entry: Entry) -> str | None:
     interrupt markers, settings and session commands, and a bare /compact."""
     if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isCompactSummary"):
         return None
-    text = "\n".join(_block_text(b) for b in _blocks(entry) if b.get("type") == "text").strip()
+    text = "\n".join(_block_text(b) for b in blocks(entry) if b.get("type") == "text").strip()
     if not text or text.startswith(NON_PROMPT_PREFIXES):
         return None
     name = COMMAND_NAME_RE.search(text)
@@ -159,7 +167,7 @@ def assistant_lines(entry: Entry) -> list[str]:
     if entry.get("type") != "assistant":
         return []
     lines: list[str] = []
-    for b in _blocks(entry):
+    for b in blocks(entry):
         if b.get("type") == "text" and _block_text(b).strip():
             lines.append(_block_text(b).strip())
         elif b.get("type") == "tool_use":
@@ -170,7 +178,7 @@ def assistant_lines(entry: Entry) -> list[str]:
 def assistant_text(entry: Entry) -> str:
     if entry.get("type") != "assistant":
         return ""
-    return "\n".join(_block_text(b) for b in _blocks(entry) if b.get("type") == "text")
+    return "\n".join(_block_text(b) for b in blocks(entry) if b.get("type") == "text")
 
 
 # --- condensing and chunking --------------------------------------------------
@@ -433,3 +441,17 @@ def write_private(path: Path, text: str) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
         f.write(text)
+
+
+# --- command lines ------------------------------------------------------------
+
+
+def positive_int(value: str) -> int:
+    """An argparse type: a whole number of at least 1."""
+    try:
+        number = int(value)
+    except ValueError:
+        number = 0
+    if number < 1:
+        raise argparse.ArgumentTypeError("must be a positive integer")
+    return number

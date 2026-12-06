@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import stat
@@ -455,3 +456,32 @@ def test_a_directory_others_can_read_is_refused(work: Path) -> None:
     os.chmod(plain, 0o600)
     with pytest.raises(PermissionError, match="not a private directory"):
         t.private_dir(plain)
+
+
+# --- helpers for the harness --------------------------------------------------
+
+
+def test_kept_scans_and_keeps_in_one_pass(work: Path) -> None:
+    path = write_session(work, "p", "s", quiet_session())
+    entries: list[t.Entry] = []
+    info = t.scan(path, t.kept(t.iter_entries(path), entries))
+    assert entries == t.read_entries(path)
+    assert info.entrypoint == "cli"
+
+
+def test_kept_keeps_only_what_the_scan_read(work: Path) -> None:
+    path = write_session(work, "p", "s", quiet_session(entrypoint="sdk-cli"))
+    entries: list[t.Entry] = []
+    t.scan(path, t.kept(t.iter_entries(path), entries))
+    assert len(entries) == 1, "the scan stops at a non-interactive entrypoint, and so does the keeping"
+
+
+@pytest.mark.parametrize(("text", "number"), [("1", 1), ("42", 42), (" 7 ", 7)])
+def test_positive_int_takes_a_positive_number(text: str, number: int) -> None:
+    assert t.positive_int(text) == number
+
+
+@pytest.mark.parametrize("text", ["0", "-3", "", "1.5", "ten"])
+def test_positive_int_refuses_anything_else(text: str) -> None:
+    with pytest.raises(argparse.ArgumentTypeError, match="must be a positive integer"):
+        t.positive_int(text)
