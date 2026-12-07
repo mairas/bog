@@ -11,6 +11,8 @@ import pytest
 
 from bog.cli import main
 from bog.store.store import Store
+from tests.conftest import StubClaude
+from tests.test_extract import QUOTA_REPLY, SESSION, drafted, lesson, session, transcript, uuid_of
 from tests.test_mask import GITHUB_TOKEN, tok
 from tests.test_transcripts import MAIN_AFTER_E9, MAIN_CONDENSED, T, build_search_root, main_fixture, write_session
 
@@ -388,3 +390,48 @@ def test_a_key_on_the_line_after_its_keyword_is_masked_before_the_cut(
     assert aws_secret[:8] not in found
     tool = next(line for line in condensed.splitlines() if "Bash:" in line)
     assert aws_secret[:8] not in tool and "[REDACTED]" in tool
+
+
+def extract_fixture(work: Path) -> tuple[Path, str]:
+    s = session()
+    return transcript(work, s), uuid_of(s, "bilge relay")
+
+
+def test_extract_writes_a_sessions_lessons_and_names_them(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
+) -> None:
+    path, cause = extract_fixture(work)
+    claude_stub.queue(drafted(lesson([cause])))
+    code, out, err = bog(root, capsys, "extract", str(path))
+    assert (code, err) == (0, "")
+    assert out == "extracted: 1 written, 0 duplicates, 0 dropped, 1 model call\nbog:1\n"
+    claude_stub.queue()
+    code, out, _ = bog(root, capsys, "extract", str(path))
+    assert (code, out) == (0, "no-span: 0 written, 0 duplicates, 0 dropped, 0 model calls\n")
+
+
+def test_extract_finds_a_session_by_its_id(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
+) -> None:
+    extract_fixture(work)
+    claude_stub.queue(drafted())
+    code, out, _ = bog(root, capsys, "extract", SESSION, "--projects", str(work / "projects"))
+    assert (code, out) == (0, "nothing: 0 written, 0 duplicates, 0 dropped, 1 model call\n")
+
+
+def test_extract_refuses_an_unknown_session(work: Path, root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, err = bog(root, capsys, "extract", "no-such-session", "--projects", str(work / "projects"))
+    assert (code, out) == (1, "")
+    assert err == "bog: no transcript for no-such-session\n"
+
+
+def test_extract_reports_an_abort_and_records_nothing(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
+) -> None:
+    path, _ = extract_fixture(work)
+    claude_stub.queue(QUOTA_REPLY)
+    code, out, err = bog(root, capsys, "extract", str(path))
+    assert (code, out) == (1, "")
+    assert err.startswith("bog: stopped: quota: ")
+    code, out, _ = bog(root, capsys, "failures")
+    assert out == "no failures outstanding\n"
