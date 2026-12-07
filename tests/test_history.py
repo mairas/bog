@@ -1158,3 +1158,98 @@ def test_bog_extract_refuses_while_a_rebuild_is_in_progress(
     assert cli.main(argv) == 1
     assert "rebuild of generation 2 is in progress" in capsys.readouterr().err
     assert claude_stub.calls() == [] and snapshot(root) == before
+
+
+# --- live extraction meeting a rebuild ------------------------------------------
+
+
+def test_an_extraction_settling_while_a_rebuild_lists_its_layer_writes_nothing(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from bog import extract
+    from bog.transcripts import read_entries
+
+    first_generation(fixture, store, projects, now, claude_stub)
+    started_at = state.generation(store.root)
+    [span, *_] = extract.spans(read_entries(projects / "-home-w-boat-ops" / f"{SID_B}.jsonl"), None, now, SETTINGS)
+    cite = span.items[0].uuid
+    stray = extract.Lesson("learning", "Zzqx windlass fuse", "Zzqx", "", (), (), (cite,))
+    real = history.rebuild_units
+    settled: list[extract.Outcome] = []
+
+    def listing_while_a_span_settles(
+        store_: Store,
+        settings: config.Config,
+        at: datetime,
+        projects_: Path,
+        sessions: list[older.Session],
+        generation: int,
+        plan: history.RebuildPlan | None,
+    ) -> history.RebuildListing:
+        # A live span that started before the rebuild settles while the rebuild lists the layer.
+        settled.append(
+            extract.settle(
+                store,
+                SID_B,
+                span,
+                fixture.b_end,
+                state.SpanState(),
+                (),
+                SETTINGS,
+                lambda: now,
+                lambda: extract.Drafts(lessons=[stray]),
+                started_at,
+            )
+        )
+        return real(store_, settings, at, projects_, sessions, generation, plan)
+
+    monkeypatch.setattr(history, "rebuild_units", listing_while_a_span_settles)
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, older_file=fixture.older, rebuild=True) == 0
+    assert [o.status for o in settled] == [extract.REBUILDING]
+    assert all(m.title != "Zzqx windlass fuse" for m in store.memories())
+
+
+def test_a_rebuild_whose_listing_failed_after_its_mark_resumes_from_the_mark(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+    real = history.rebuild_units
+
+    def unreadable(*args: object, **kwargs: object) -> history.RebuildListing:
+        raise OSError("the projects directory went away")
+
+    monkeypatch.setattr(history, "rebuild_units", unreadable)
+    with pytest.raises(OSError):
+        run(store, projects, now, older_file=fixture.older, rebuild=True)
+    marked = state.rebuilding(store.root)
+    assert marked is not None and marked.generation == 2
+    assert not (store.root / "state" / history.REBUILD_PLAN_FILE).exists()
+
+    monkeypatch.setattr(history, "rebuild_units", real)
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    assert state.rebuilding(store.root) is None and state.generation(store.root) == 2
+    assert all(store.get(m.id) is None for m in layers.retired)
+    assert {m.source.get("generation") for m in extracted(store) if m.id != layers.kept.id} == {"2"}
+
+
+def test_a_rebuild_with_an_unreadable_plan_stops(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    first_generation(fixture, store, projects, now, claude_stub)
+    state.start_rebuild(store.root, now)
+    (store.root / "state" / history.REBUILD_PLAN_FILE).write_text("not json")
+    claude_stub.queue()
+    assert run(store, projects, now, older_file=fixture.older) == 1
+    assert claude_stub.calls() == []

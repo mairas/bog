@@ -28,9 +28,12 @@ that fails is reported and its session's later units wait for the next run.
 by source and makes no call and writes nothing.
 
 `--rebuild` re-extracts the extracted layer as a new generation: it raises
-the generation, writes the rebuild's plan to `state/extract-rebuild-plan.json`
-and marks the rebuild in progress (bog.state); while the mark stays every
-run continues the rebuild at that generation. The plan fixes what the
+the generation and marks the rebuild in progress (bog.state) before it
+lists the layer, so live extraction settling meanwhile writes nothing, then
+writes the rebuild's plan to `state/extract-rebuild-plan.json`; while the
+mark stays every run continues the rebuild at that generation. A mark with
+no plan file, a listing that did not finish, is listed afresh at the
+marked generation; an unreadable plan file stops the run. The plan fixes what the
 rebuild re-extracts: every transcript through its last entry at the start,
 read from the session's start whatever its watermark, and every older
 session, each cut into spans in the same order. Every later run cuts the
@@ -540,12 +543,14 @@ def run(
             return 0
         return _Run(store, settings, clock, workers).run(listing.units, max_units)
     plan = None if marked is None else load_plan(root)
-    if marked is not None and plan is None:
-        print(
-            f"bog: the rebuild's plan is missing or unreadable: {root / STATE_DIR / REBUILD_PLAN_FILE}", file=sys.stderr
-        )
+    if marked is not None and plan is None and (root / STATE_DIR / REBUILD_PLAN_FILE).exists():
+        print(f"bog: the rebuild's plan is unreadable: {root / STATE_DIR / REBUILD_PLAN_FILE}", file=sys.stderr)
         return 1
-    generation = state.generation(root) + (1 if marked is None else 0)
+    if marked is None and not dry_run:
+        # Marked before the layer is listed, so a live span settling meanwhile is refused
+        # rather than written under a generation the rebuild would not retire.
+        state.start_rebuild(root, now)
+    generation = state.generation(root) + (1 if marked is None and dry_run else 0)
     try:
         listed = rebuild_units(store, settings, now, projects, sessions, generation, plan)
     except MissingOlder as e:
@@ -560,9 +565,9 @@ def run(
     elif dry_run:
         print(f"rebuild: generation {generation} would start")
     else:
-        save_plan(root, listed.plan)
-        state.start_rebuild(root, now)
         print(f"rebuild: generation {generation} started")
+    if plan is None and not dry_run:
+        save_plan(root, listed.plan)
     for sid, reason in listed.dropped.items():
         why = DROP_REASONS.get(reason, f"its transcript is excluded: {reason}")
         print(f"rebuild: {'would drop' if dry_run else 'dropped'} {sid}: {why}")
