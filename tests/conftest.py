@@ -57,6 +57,14 @@ from pathlib import Path
 d = Path(os.environ["FAKE_CLAUDE_DIR"])
 tmp = Path(os.environ["TMPDIR"])
 mode = lambda st: oct(st.st_mode & 0o777)
+def tree():  # calls made at once remove their own temp files mid-walk
+    found = {}
+    for p in sorted(tmp.rglob("*")):
+        try:
+            found[str(p.relative_to(tmp))] = mode(p.stat())
+        except FileNotFoundError:
+            pass
+    return found
 system = None
 if "--system-prompt-file" in sys.argv:
     system = Path(sys.argv[sys.argv.index("--system-prompt-file") + 1])
@@ -64,7 +72,7 @@ record = {"argv": sys.argv[1:], "cwd": os.getcwd(), "cwd_entries": os.listdir(".
           "marker": os.environ.get("BOG_WORKER"), "api_key": "ANTHROPIC_API_KEY" in os.environ,
           "stdin_mode": mode(os.fstat(0)), "stdin": sys.stdin.read(),
           "system": system.read_text() if system else None, "system_mode": mode(system.stat()) if system else None,
-          "tmp_tree": {str(p.relative_to(tmp)): mode(p.stat()) for p in sorted(tmp.rglob("*"))}, "pid": os.getpid()}
+          "tmp_tree": tree(), "pid": os.getpid()}
 n = len(list(d.glob("call-*.json")))
 while True:  # calls made at once each take a number of their own
     n += 1
