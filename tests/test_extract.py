@@ -149,7 +149,7 @@ def test_a_span_with_one_lesson_writes_one_memory_dated_to_its_last_entry(
         "generation": "1",
         "provenance": "user",
         "cites": (cause,),
-        "prompt": "extract-draft-1",
+        "prompt": "extract-draft-2",
     }
     assert store.get(memory.id) == memory
     assert watermark(store) == last["uuid"]
