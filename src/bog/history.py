@@ -29,10 +29,18 @@ that fails is reported and its session's later units wait for the next run.
 by source and makes no call and writes nothing.
 
 `--rebuild` re-extracts the extracted layer as a new generation: it raises
-the generation and marks the rebuild in progress (bog.state), and while the
-mark stays every run continues the rebuild at that generation. Its units are
-every span of every transcript, read from the session's start whatever its
-watermark, and every span of the older sessions, in the same order. A unit
+the generation, writes the rebuild's plan to `state/extract-rebuild-plan.json`
+and marks the rebuild in progress (bog.state); while the mark stays every
+run continues the rebuild at that generation. The plan fixes what the
+rebuild re-extracts: every transcript through its last entry at the start,
+read from the session's start whatever its watermark, and every older
+session, each cut into spans in the same order. Every later run cuts the
+same spans from the plan, so turns added since are left to the plain run
+and live extraction. A run continuing a plan with older sessions refuses
+without an older-sessions file holding them. A planned transcript that is
+gone, excluded or no longer holds its planned last entry is dropped from
+the rebuild: the lessons this generation wrote from it are retired, and its
+earlier generations stay current and count as kept. A unit
 is done when `state/extract-rebuild-done.jsonl` holds it under the
 generation, or when the store holds a memory of the generation from that
 span. A rebuild unit of either source fails as an older unit does, and a
@@ -45,7 +53,8 @@ starts retires every session already done, so a crash before a retire
 costs nothing. Extracted memories of a session the rebuild does not
 re-extract, its transcript deleted or its older session not in the file,
 keep their generation and stay current. A run reports how many memories it
-retired and how many it keeps; once no unit is left the mark is removed.
+retired and how many it keeps, and names each dropped transcript; once no
+unit is left the mark and the plan are removed.
 """
 
 from __future__ import annotations
@@ -83,6 +92,13 @@ from bog.transcripts import (
 TRANSCRIPTS, OLDER = "transcripts", "older sessions"
 DONE_FILE = "extract-history-older.jsonl"
 REBUILD_DONE_FILE = "extract-rebuild-done.jsonl"
+REBUILD_PLAN_FILE = "extract-rebuild-plan.json"
+# Why a planned transcript is dropped from a rebuild, beside the exclusion reasons.
+GONE, REWRITTEN = "gone", "rewritten"
+DROP_REASONS = {
+    GONE: "its transcript is gone",
+    REWRITTEN: "its transcript no longer holds the entry the rebuild planned to end at",
+}
 DEFAULT_WORKERS = 4
 # The failure unit of what stops a whole run.
 RUN_UNIT = "history"
@@ -154,23 +170,21 @@ def _dropped_prompts(entries: list[Entry]) -> int:
     return sum(1 for e in entries if id(e) not in kept and prompt_text(e) is not None)
 
 
-def _source(path: Path, settings: Config, listing: Listing) -> tuple[str, list[Entry], tuple[str, ...]] | None:
-    """The transcript's session, entries and scope; None for one excluded, counted by its reason."""
+Source = tuple[str, list[Entry], tuple[str, ...]]
+
+
+def _source(path: Path, settings: Config) -> Source | str:
+    """The transcript's session, entries and scope, or the reason it is excluded."""
     try:
         entries = read_entries(path)
     except OSError:
-        listing.exclude(TRANSCRIPTS, UNREADABLE)
-        return None
+        return UNREADABLE
     info = scan(path, entries)
     reason = static_exclusion(info) or (None if state.safe_name(info.session_id) else NOT_A_SESSION)
     if reason is not None:
-        listing.exclude(TRANSCRIPTS, reason)
-        return None
+        return reason
     scope = session_scope(info.cwd, settings)
-    if scope is None:
-        listing.exclude(TRANSCRIPTS, NO_GIT)
-        return None
-    return info.session_id, entries, scope
+    return NO_GIT if scope is None else (info.session_id, entries, scope)
 
 
 def _count_dropped(entries: list[Entry], listing: Listing) -> None:
@@ -182,8 +196,9 @@ def _count_dropped(entries: list[Entry], listing: Listing) -> None:
 def _transcript_units(
     path: Path, store: Store, settings: Config, now: datetime, ends: set[str], listing: Listing
 ) -> None:
-    found = _source(path, settings, listing)
-    if found is None:
+    found = _source(path, settings)
+    if isinstance(found, str):
+        listing.exclude(TRANSCRIPTS, found)
         return
     sid, entries, scope = found
     span_state = state.load_span(store.root, sid)
@@ -272,6 +287,7 @@ class Layer:
     generation: int
     held: set[tuple[str | None, str]]  # the spans the generation holds memories from
     earlier: dict[str | None, list[int]]  # earlier generations' memories, by session
+    current: dict[str | None, list[int]]  # the generation's memories, by session
 
 
 def _generation_of(value: object) -> int:
@@ -279,7 +295,7 @@ def _generation_of(value: object) -> int:
 
 
 def layer(store: Store, generation: int) -> Layer:
-    found = Layer(generation, set(), {})
+    found = Layer(generation, set(), {}, {})
     for kind in KINDS:
         for memory in store.history(kind):
             if memory.layer != extract.EXTRACTED_LAYER:
@@ -288,31 +304,114 @@ def layer(store: Store, generation: int) -> Layer:
             sid = session if isinstance(session, str) else None
             if _generation_of(memory.source.get("generation")) < generation:
                 found.earlier.setdefault(sid, []).append(memory.id)
-            elif isinstance(end, str):
+                continue
+            found.current.setdefault(sid, []).append(memory.id)
+            if isinstance(end, str):
                 found.held.add((sid, end))
     return found
 
 
+@dataclass
+class RebuildPlan:
+    """What a rebuild re-extracts, fixed when it starts: each transcript
+    through its last entry then, and the older sessions."""
+
+    transcripts: dict[str, str]
+    older: list[str]
+
+
+def load_plan(root: Path) -> RebuildPlan | None:
+    data = state.read_json(root / STATE_DIR / REBUILD_PLAN_FILE) or {}
+    transcripts, sessions = data.get("transcripts"), data.get("older")
+    if not isinstance(transcripts, dict) or not isinstance(sessions, list):
+        return None
+    pairs = cast(dict[object, object], transcripts).items()
+    named = [s for s in cast(list[object], sessions) if isinstance(s, str)]
+    return RebuildPlan({k: v for k, v in pairs if isinstance(k, str) and isinstance(v, str)}, named)
+
+
+def save_plan(root: Path, plan: RebuildPlan) -> None:
+    state.write_json(root / STATE_DIR / REBUILD_PLAN_FILE, {"transcripts": plan.transcripts, "older": plan.older})
+
+
+def _through(entries: list[Entry], last: str) -> list[Entry] | None:
+    """The entries up to the last copy of `last`; None when the transcript no longer holds it."""
+    at = max((i for i, e in enumerate(entries) if e.get("uuid") == last), default=None)
+    return None if at is None else entries[: at + 1]
+
+
+@dataclass
+class RebuildListing:
+    listing: Listing
+    layer: Layer
+    plan: RebuildPlan
+    dropped: dict[str, str]  # planned transcripts left out of the rebuild, and why
+
+
 def rebuild_units(
-    store: Store, settings: Config, now: datetime, projects: Path, sessions: list[older.Session], generation: int
-) -> tuple[Listing, Layer]:
-    """Every unit a rebuild at `generation` re-extracts, done or not, in the order they run."""
+    store: Store,
+    settings: Config,
+    now: datetime,
+    projects: Path,
+    sessions: list[older.Session],
+    generation: int,
+    plan: RebuildPlan | None,
+) -> RebuildListing:
+    """Every unit a rebuild at `generation` re-extracts, done or not, in the
+    order they run. Without a plan, every transcript through its last entry
+    and every older session, and the plan that fixes them; with one, only
+    what it names, each transcript cut through its recorded last entry, so a
+    turn added since is left to the plain run. A planned transcript that is
+    gone, excluded or rewritten is dropped. A planned older session missing
+    from `sessions` raises MissingOlder."""
     listing = Listing()
     found = layer(store, generation)
     done = _done(store.root / STATE_DIR / REBUILD_DONE_FILE, generation) | found.held
-    paths = top_level_transcripts(projects)
-    for path in paths:
-        source = _source(path, settings, listing)
-        if source is None:
+    paths = {p.stem: p for p in top_level_transcripts(projects)}
+    planned = RebuildPlan({}, []) if plan is None else plan
+    dropped: dict[str, str] = {}
+    for stem, path in paths.items() if plan is None else ((s, paths.get(s)) for s in plan.transcripts):
+        source = GONE if path is None else _source(path, settings)
+        if isinstance(source, str):
+            if plan is None:
+                listing.exclude(TRANSCRIPTS, source)
+            else:
+                dropped[stem] = source
             continue
         sid, entries, scope = source
-        _count_dropped(entries, listing)
-        positions = {cast(str, e["uuid"]): i for i, e in enumerate(entries) if isinstance(e.get("uuid"), str)}
-        for span in extract.spans(entries, None, now, settings):
+        last = next((cast(str, e["uuid"]) for e in reversed(entries) if isinstance(e.get("uuid"), str)), None)
+        kept = None if last is None else _through(entries, planned.transcripts.get(sid, last))
+        if kept is None:
+            if plan is not None:
+                dropped[stem] = REWRITTEN
+            continue
+        _count_dropped(kept, listing)
+        positions = {cast(str, e["uuid"]): i for i, e in enumerate(kept) if isinstance(e.get("uuid"), str)}
+        spans = extract.spans(kept, None, now, settings)
+        for span in spans:
             listing.units.append(Unit(TRANSCRIPTS, sid, span, scope, (sid, span.end) in done, positions=positions))
-    _older_units(listing, sessions, {p.stem for p in paths}, done, settings)
+        if plan is None and spans and last is not None:
+            planned.transcripts[sid] = last
+    if plan is None:
+        _older_units(listing, sessions, set(paths), done, settings)
+        planned.older = list(dict.fromkeys(u.session for u in listing.units if u.source == OLDER))
+    else:
+        missing = set(plan.older) - {s.id for s in sessions}
+        if missing:
+            raise MissingOlder(sorted(missing))
+        _older_units(listing, [s for s in sessions if s.id in plan.older], set(), done, settings)
     listing.units.sort(key=lambda u: u.key)
-    return listing, found
+    for sid in dropped:
+        del planned.transcripts[sid]
+    return RebuildListing(listing, found, planned, dropped)
+
+
+class MissingOlder(Exception):
+    """A rebuild planned with older sessions, continued without a file that holds them."""
+
+    def __init__(self, sessions: list[str]) -> None:
+        super().__init__(", ".join(sessions))
+        self.sessions = sessions
 
 
 @dataclass
@@ -323,15 +422,18 @@ class Rebuilding:
     pending: Counter[str]  # units not yet done, by session
     earlier: dict[str, list[int]]  # the memories each re-extracted session's done units retire
     kept: int  # earlier generations' memories of sessions not re-extracted
+    dropping: list[int]  # this generation's memories of the transcripts dropped from it
     retired: int = 0
 
     @classmethod
-    def of(cls, listing: Listing, found: Layer) -> Rebuilding:
-        rebuilt = {u.session for u in listing.units}
-        earlier = {sid: ids for sid, ids in found.earlier.items() if sid in rebuilt}
+    def of(cls, rebuild: RebuildListing) -> Rebuilding:
+        planned = {*rebuild.plan.transcripts, *rebuild.plan.older}
+        found = rebuild.layer
+        earlier = {sid: ids for sid, ids in found.earlier.items() if sid in planned}
         kept = sum(len(ids) for sid, ids in found.earlier.items() if sid not in earlier)
-        pending = Counter(u.session for u in listing.units if not u.done)
-        return cls(found.generation, pending, earlier, kept)
+        dropping = [i for sid in rebuild.dropped for i in found.current.get(sid, [])]
+        pending = Counter(u.session for u in rebuild.listing.units if not u.done)
+        return cls(found.generation, pending, earlier, kept, dropping)
 
     @property
     def hidden(self) -> frozenset[int]:
@@ -339,9 +441,12 @@ class Rebuilding:
 
     @property
     def to_retire(self) -> int:
-        return len(self.hidden)
+        return len(self.hidden) + len(self.dropping)
 
     def retire_done(self, store: Store) -> None:
+        if self.dropping:
+            self.retired += store.retire(self.dropping)
+            self.dropping = []
         for sid in [sid for sid in self.earlier if not self.pending[sid]]:
             self.retired += store.retire(self.earlier.pop(sid))
 
@@ -404,22 +509,41 @@ def run(
             report(listing)
             return 0
         return _Run(store, settings, clock, workers).run(listing.units, max_units)
+    plan = None if marked is None else load_plan(root)
+    if marked is not None and plan is None:
+        print(
+            f"bog: the rebuild's plan is missing or unreadable: {root / STATE_DIR / REBUILD_PLAN_FILE}", file=sys.stderr
+        )
+        return 1
+    generation = state.generation(root) + (1 if marked is None else 0)
+    try:
+        listed = rebuild_units(store, settings, now, projects, sessions, generation, plan)
+    except MissingOlder as e:
+        print(
+            f"bog: the rebuild of generation {generation} re-extracts older sessions:"
+            f" run it with an --older file holding {', '.join(e.sessions)}",
+            file=sys.stderr,
+        )
+        return 1
     if marked is not None:
-        generation = marked.generation
         print(f"rebuild: generation {generation} {'in progress' if dry_run else 'continuing'}")
     elif dry_run:
-        generation = state.generation(root) + 1
         print(f"rebuild: generation {generation} would start")
     else:
-        generation = state.start_rebuild(root, now).generation
+        save_plan(root, listed.plan)
+        state.start_rebuild(root, now)
         print(f"rebuild: generation {generation} started")
-    listing, found = rebuild_units(store, settings, now, projects, sessions, generation)
-    rebuilding = Rebuilding.of(listing, found)
+    for sid, reason in listed.dropped.items():
+        why = DROP_REASONS.get(reason, f"its transcript is excluded: {reason}")
+        print(f"rebuild: {'would drop' if dry_run else 'dropped'} {sid}: {why}")
+    rebuilding = Rebuilding.of(listed)
     if dry_run:
-        report(listing)
+        report(listed.listing)
         print(f"rebuild: would retire {rebuilding.to_retire}, keep {rebuilding.kept} whose source is gone")
         return 0
-    return _Run(store, settings, clock, workers, rebuilding).run(listing.units, max_units)
+    if listed.dropped:
+        save_plan(root, listed.plan)
+    return _Run(store, settings, clock, workers, rebuilding).run(listed.listing.units, max_units)
 
 
 class _Run:
@@ -476,6 +600,7 @@ class _Run:
         print(f"rebuild: retired {rebuilding.retired}, kept {rebuilding.kept} whose source is gone")
         if not any(rebuilding.pending.values()):
             state.finish_rebuild(self.store.root)
+            (self.store.root / STATE_DIR / REBUILD_PLAN_FILE).unlink(missing_ok=True)
             print(f"rebuild: generation {rebuilding.generation} finished")
 
     def _submit(self, pool: ThreadPoolExecutor, drafts: dict[int, Future[Drafts]], stream: list[Unit], i: int) -> None:

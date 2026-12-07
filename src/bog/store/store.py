@@ -8,7 +8,7 @@ without a target supersedes nothing: it starts a new chain.
 
 A rebuild of the extracted layer retires the memories it replaces: their
 files move unchanged from `memories/<kind>/` to `retired/<kind>/`, which
-no read and no reindex looks at, and their ids are never given again. A
+no search, listing or reindex reads, and their ids are never given again. A
 chain whose next memory was retired ends at the memory before it, which
 stays as it is, not current.
 
