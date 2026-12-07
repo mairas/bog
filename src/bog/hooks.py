@@ -1,10 +1,11 @@
 """`bog hook <event>`: Claude Code's SessionStart, UserPromptSubmit,
 PostToolBatch and Stop hooks.
 
-- SessionStart injects what the session starts with, sets the ledger up
-  (new at startup, rebuilt from the transcript on resume and fork, reset on
-  compact and clear), checks the plugin's version against bog's, and shows
-  outstanding failures once per session.
+- SessionStart injects what the session starts with, except in a fork
+  whose transcript is not written yet, sets the ledger up (new at startup,
+  rebuilt from the transcript on resume and fork, reset on compact and
+  clear), checks the plugin's version against bog's, and shows outstanding
+  failures once per session.
 - UserPromptSubmit delivers what earlier turns' recall left undelivered, and
   in sync mode recalls for the prompt itself, model-free; in worker mode it
   cancels the session's older workers and starts one for this prompt.
@@ -349,8 +350,13 @@ def session_start(root: Path, payload: Payload, plugin_root: Path | None) -> dic
     settings = _load_settings(root)
     cwd = _text(payload, "cwd") or os.getcwd()
     context = context_for(directory, cwd, settings, DETECT_DEADLINE_S)
-    with Store(root, settings.never_store) as store:
-        text = starting(store, context, now, held=book.held())
+    # A fork's context holds its parent's block. Its transcript, which the
+    # ledger rebuilds from, is written only at its first message.
+    unwritten_fork = source == "fork" and (transcript is None or not transcript.exists())
+    text = ""
+    if not unwritten_fork:
+        with Store(root, settings.never_store) as store:
+            text = starting(store, context, now, held=book.held())
     if text:
         ids = [int(m) for m in ledger.ID_RE.findall(text.encode())]
         book.deliver(ids, ledger.size(transcript))
