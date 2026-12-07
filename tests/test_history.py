@@ -280,6 +280,18 @@ def test_an_older_unit_done_is_recorded_and_not_extracted_again(
     assert claude_stub.calls() == [] and len(extracted(store)) == 1
 
 
+def test_an_older_unit_the_store_holds_is_done_without_the_done_file(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    claude_stub.queue_keyed(*fixture.replies())
+    run(store, projects / "none", now, older_file=fixture.older)
+    # A crash between the writes and the done file leaves the unit unrecorded.
+    (store.root / "state" / history.DONE_FILE).unlink()
+    claude_stub.queue_keyed(("<draft>", verdict("new")), *fixture.replies())
+    assert run(store, projects / "none", now, older_file=fixture.older) == 0
+    assert claude_stub.calls() == [] and len(extracted(store)) == 1
+
+
 def test_a_transcript_span_the_store_already_holds_moves_the_watermark_without_a_call(
     fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
 ) -> None:

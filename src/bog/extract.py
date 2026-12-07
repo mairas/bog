@@ -604,15 +604,20 @@ def _draft(
     )
 
 
-def extracted_ends(store: Store) -> set[str]:
-    """The last entry of every span the store holds extracted memories from, under any session."""
-    ends: set[str] = set()
+def extracted_spans(store: Store) -> set[tuple[str | None, str]]:
+    """The session and last entry of every span the store holds extracted memories from."""
+    spans: set[tuple[str | None, str]] = set()
     for kind in KINDS:
         for memory in store.history(kind):
-            end = memory.source.get("span_end")
+            session, end = memory.source.get("session"), memory.source.get("span_end")
             if memory.layer == EXTRACTED_LAYER and isinstance(end, str):
-                ends.add(end)
-    return ends
+                spans.add((session if isinstance(session, str) else None, end))
+    return spans
+
+
+def extracted_ends(store: Store) -> set[str]:
+    """The last entry of every span the store holds extracted memories from, under any session."""
+    return {end for _, end in extracted_spans(store)}
 
 
 def done_through(span: Span, ends: set[str]) -> str | None:

@@ -19,6 +19,8 @@ with no lessons included; an older unit is recorded as done in
 `state/extract-history-older.jsonl`. A unit is done when its session's
 watermark is at or past it, when the store holds a span ending at it, or
 when the done file holds it, so a rerun skips it and writes nothing twice.
+A span counts as done once any of its lessons is stored, so an interrupt
+between two of a unit's writes loses the rest of that unit's lessons.
 
 An abort stops the run, pauses background work, and names the last unit
 completed; a run refuses to start while background work is paused. A unit
@@ -194,12 +196,14 @@ def _done_older(root: Path) -> set[tuple[str, str]]:
 def units(store: Store, settings: Config, now: datetime, projects: Path, sessions: list[older.Session]) -> Listing:
     """Every unit of both sources, done or not, in the order they run."""
     listing = Listing()
-    ends = extract.extracted_ends(store)
+    held = extract.extracted_spans(store)
+    ends = {end for _, end in held}
     paths = top_level_transcripts(projects)
     for path in paths:
         _transcript_units(path, store, settings, now, ends, listing)
     with_transcript = {p.stem for p in paths}
-    done = _done_older(store.root)
+    # An older entry id is unique only within its session, so a held span counts by the pair.
+    done = _done_older(store.root) | held
     rules = settings.extract
     for session in sessions:
         if session.id in with_transcript:
