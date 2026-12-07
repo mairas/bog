@@ -1073,6 +1073,32 @@ def test_a_transcript_dropped_part_way_keeps_what_the_rebuild_did_not_redo(
     assert run(store, projects, now, older_file=fixture.older) == 0 and claude_stub.calls() == []
 
 
+def test_a_transcript_dropped_after_a_unit_with_no_lessons_retires_what_it_redid(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    layers = first_generation(
+        fixture, store, projects, now, claude_stub, {**FIRST, "alpha-two": "Mooring thanks noted"}
+    )
+    thanks = next(m for m in layers.first if m.title == "Mooring thanks noted")
+    replies = [(k, NO_LESSONS if k == "alpha-one" else r) for k, r in generation_replies(fixture, SECOND)]
+    claude_stub.queue_keyed(*replies)
+    run(store, projects, now, older_file=fixture.older, rebuild=True, max_units=1)
+    # Only the done file knows the unit was redone: it wrote no memory.
+    assert [m for m in extracted(store) if m.source["generation"] == "2"] == []
+    drop("gone", fixture, projects)
+    capsys.readouterr()
+    claude_stub.queue_keyed(*replies)
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    assert all(store.get(m.id) is None for m in layers.retired if m.source["span_end"] == fixture.a1_end)
+    assert store.head(thanks.id) == thanks
+    assert "rebuild: retired 4, kept 2 whose source is gone" in capsys.readouterr().out
+
+
 def test_a_transcript_deleted_after_its_rebuild_finished_keeps_its_new_lessons(
     fixture: Fixture,
     store: Store,
