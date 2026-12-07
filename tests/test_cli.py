@@ -12,7 +12,7 @@ import pytest
 from bog.cli import main
 from bog.store.store import Store
 from tests.conftest import StubClaude
-from tests.test_extract import QUOTA_REPLY, SESSION, drafted, lesson, session, transcript, uuid_of
+from tests.test_extract import QUOTA_REPLY, SESSION, drafted, lesson, session, transcript, twice_written, uuid_of
 from tests.test_mask import GITHUB_TOKEN, tok
 from tests.test_transcripts import MAIN_AFTER_E9, MAIN_CONDENSED, T, build_search_root, main_fixture, write_session
 
@@ -423,6 +423,16 @@ def test_extract_runs_span_after_span_until_none_is_left(
         "extracted: 1 written, 0 duplicates, 0 dropped, 1 model call\nbog:1\n"
         "nothing: 0 written, 0 duplicates, 0 dropped, 1 model call\n",
     )
+
+
+def test_extract_ends_on_a_session_whose_last_prompt_is_written_twice(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
+) -> None:
+    path = transcript(work, twice_written(reply=False))
+    claude_stub.queue(drafted())
+    code, out, _ = bog(root, capsys, "extract", str(path))
+    assert (code, out) == (0, "nothing: 0 written, 0 duplicates, 0 dropped, 1 model call\n")
+    assert len(claude_stub.calls()) == 1
 
 
 def test_extract_stops_at_a_span_that_fails(

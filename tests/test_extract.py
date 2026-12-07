@@ -697,6 +697,38 @@ def test_a_span_under_span_chars_runs_to_its_last_complete_turn(
     assert "bilge relay" in stdin(claude_stub.calls()[0]) and watermark(store) == s.entries[-1]["uuid"]
 
 
+def twice_written(reply: bool = True) -> T:
+    s = session()
+    s.prompt_twice("Log the bilge cycles too", "HOOKNOTE injected")
+    if reply:
+        s.text("Logging every pump start.")
+    return s
+
+
+def read(s: T, after: str | None, now: datetime) -> extract.Span:
+    rules = SETTINGS.extract
+    return extract.read_span(s.entries, after, now, timedelta(minutes=5), rules.skip_tools, True, rules.span_chars)
+
+
+def test_a_span_after_an_entry_written_twice_starts_past_its_copies(now: datetime) -> None:
+    s = twice_written()
+    span = read(s, uuid_of(s, "Log the bilge cycles"), now)
+    assert [item.text for item in span.items] == ["Logging every pump start."]
+
+
+def test_an_entry_written_twice_is_read_once(now: datetime) -> None:
+    s = twice_written()
+    texts = [item.text for item in read(s, None, now).items]
+    assert texts.count("Log the bilge cycles too") == 1
+
+
+def test_a_session_ending_in_an_entry_written_twice_has_no_span_after_it(now: datetime) -> None:
+    s = twice_written(reply=False)
+    span = read(s, None, now)
+    assert span.end == uuid_of(s, "Log the bilge cycles")
+    assert read(s, span.end, now).entries == []
+
+
 def test_a_second_worker_on_a_session_exits_on_the_claim(
     work: Path, store: Store, now: datetime, claude_stub: StubClaude
 ) -> None:

@@ -157,6 +157,15 @@ class T:
             {"type": "hook_additional_context", "content": [text], "hookName": event, "hookEvent": event}
         )
 
+    def prompt_twice(self, text: str, context: str) -> Entry:
+        """A prompt and its hook context, each written twice in a row, the
+        copies with the original's uuid, parent and time, as Claude Code has
+        been seen to write them."""
+        prompt = self.prompt(text)
+        self.entries.append(dict(prompt))
+        self.entries.append(dict(self.context(context)))
+        return prompt
+
     def interrupt(self, for_tool_use: bool = False) -> Entry:
         text = "[Request interrupted by user for tool use]" if for_tool_use else "[Request interrupted by user]"
         return self.user([{"type": "text", "text": text}])

@@ -234,7 +234,7 @@ def transcript_of(session: str, projects: Path) -> Path | None:
 
 
 def extract_command(args: argparse.Namespace, settings: config.Config, store: Store) -> int:
-    from bog import claude, extract, sweep
+    from bog import claude, extract, state, sweep
 
     path = transcript_of(args.session, args.projects)
     if path is None:
@@ -245,7 +245,9 @@ def extract_command(args: argparse.Namespace, settings: config.Config, store: St
         print(f"bog: {sweep.NO_GIT}, so the session's scope is unknown", file=sys.stderr)
         return 1
     handled = False
-    # Each span that succeeds moves the watermark, so the next call reads a later span.
+    through = state.load_span(store.root, path.stem).through
+    # Each span that succeeds moves the watermark, so the next call reads a
+    # later span; one that does not would be read again, so the loop ends.
     while True:
         try:
             out = extract.extract(
@@ -265,7 +267,10 @@ def extract_command(args: argparse.Namespace, settings: config.Config, store: St
             print(written(memory))
         if out.status not in (extract.EXTRACTED, extract.NOTHING):
             return 1 if out.status == extract.FAILED else 0
-        handled = True
+        moved = state.load_span(store.root, path.stem).through
+        if moved == through:
+            return 0
+        handled, through = True, moved
 
 
 def sweep_status(root: Path) -> None:
