@@ -60,22 +60,12 @@ from pathlib import Path
 from typing import Literal, cast
 
 from bog.mask import scrub
-from bog.scopes import (
-    DIR_RE,
-    DIR_SHAPE,
-    NAME_RE,
-    REPO_IDENTITY_RE,
-    REPO_PREFIX,
-    fold,
-    normalize,
-)
+from bog.scopes import NAME_RE, ScopeError, fold, normalize, project_scope
 from bog.transcripts import DEFAULT_QUIET_MINUTES
 
 CONFIG_FILE = "config.toml"
 RecallMode = Literal["worker", "sync"]
 RECALL_MODES: tuple[RecallMode, ...] = ("worker", "sync")
-ALIAS_RE = re.compile(rf"repo:{REPO_IDENTITY_RE.pattern}|{DIR_RE.pattern}")
-ALIAS_SHAPES = "repo:[<owner>/]<name> or dir:~/<path>"
 # Starting values for recall, kept conservative: few memories, no pick call
 # and no floor until the harness measures what the store's bm25 scores mean.
 # The harness's figures replace them.
@@ -303,13 +293,10 @@ def _aliases(value: object) -> dict[str, str]:
 
 
 def _alias_scope(text: str, key: str) -> str:
-    """A scope as a memory may hold it: one that masking would change is refused."""
-    scope = normalize(text)
-    if REPO_IDENTITY_RE.fullmatch(scope):
-        raise ConfigError(f"{key} must be a full scope: write it as {scrub(REPO_PREFIX + scope, ())}")
-    if not ALIAS_RE.fullmatch(scope) or scrub(scope, ()) != scope:
-        raise ConfigError(f"{key} must be {DIR_SHAPE if scope.startswith('dir:') else ALIAS_SHAPES}")
-    return scope
+    try:
+        return project_scope(text)
+    except ScopeError as e:
+        raise ConfigError(f"{key} {e}") from None
 
 
 def _alias_target(aliases: Mapping[str, str], old: str) -> str:
