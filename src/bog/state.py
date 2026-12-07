@@ -7,7 +7,8 @@ reaches a size, when its first entry reaches an age, or when the session
 has been quiet for a while. One worker at a time extracts a session: it
 holds the session's claim, a non-blocking flock that a killed worker does
 not leave behind. The span state, under the session's directory, holds the
-watermark (the last entry extracted) and the attempts that failed since.
+watermark (the last entry extracted), the attempts that failed since, and
+the timeouts on the span's current end.
 
 This module stays light, standard library only and nothing that imports
 PyYAML or SQLite, because hooks run it on every tool batch.
@@ -129,6 +130,7 @@ class SpanState:
     failed_through: str | None = None  # the span's last entry when it last failed
     parked: bool = False
     error: str | None = None
+    timeouts: int = 0  # model calls that timed out on the span ending at failed_through
 
 
 def load_span(root: Path, session_id: str) -> SpanState:
@@ -139,12 +141,21 @@ def load_span(root: Path, session_id: str) -> SpanState:
     if data is None:
         return SpanState()
     through, failed, error = data.get("through"), data.get("failed_through"), data.get("error")
-    attempts, parked = data.get("attempts", 0), data.get("parked", False)
+    attempts, parked, timeouts = data.get("attempts", 0), data.get("parked", False), data.get("timeouts", 0)
     if not all(isinstance(v, str | None) for v in (through, failed, error)):
         return SpanState()
-    if not isinstance(attempts, int) or isinstance(attempts, bool) or not isinstance(parked, bool):
+    if not all(isinstance(v, int) and not isinstance(v, bool) for v in (attempts, timeouts)):
         return SpanState()
-    return SpanState(cast(str | None, through), attempts, cast(str | None, failed), parked, cast(str | None, error))
+    if not isinstance(parked, bool):
+        return SpanState()
+    return SpanState(
+        cast(str | None, through),
+        cast(int, attempts),
+        cast(str | None, failed),
+        parked,
+        cast(str | None, error),
+        cast(int, timeouts),
+    )
 
 
 def save_span(root: Path, session_id: str, span: SpanState) -> None:

@@ -658,6 +658,44 @@ def test_an_abort_records_nothing_and_leaves_the_watermark(
     assert failures.outstanding(store.root) == [] and memory_files(store) == {}
 
 
+def timing_out(*_: object, **__: object) -> claude.Answer[object]:
+    raise claude.Abort(claude.TIMEOUT, "model call timed out after 600 s")
+
+
+def test_a_spans_second_timeout_is_a_failed_attempt_instead_of_another_abort(
+    work: Path, store: Store, now: datetime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    monkeypatch.setattr(claude, "ask", timing_out)
+    with pytest.raises(claude.Abort):
+        run(store, path, now)
+    span = state.load_span(store.root, SESSION)
+    assert (span.timeouts, span.attempts, span.through) == (1, 0, None)
+    out = run(store, path, now)
+    assert out.status == extract.FAILED and "timeout" in out.detail
+    span = state.load_span(store.root, SESSION)
+    assert (span.timeouts, span.attempts, span.through) == (2, 1, None)
+    assert memory_files(store) == {}
+
+
+def test_a_timeout_after_the_span_grows_aborts_again(
+    work: Path, store: Store, now: datetime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    monkeypatch.setattr(claude, "ask", timing_out)
+    with pytest.raises(claude.Abort):
+        run(store, path, now)
+    s.prompt("One more thing")
+    s.text("Done.")
+    transcript(work, s)
+    with pytest.raises(claude.Abort):
+        run(store, path, now)
+    span = state.load_span(store.root, SESSION)
+    assert (span.timeouts, span.attempts) == (1, 0)
+
+
 def test_an_abort_in_a_reconcile_writes_none_of_the_spans_lessons(
     work: Path, store: Store, now: datetime, claude_stub: StubClaude
 ) -> None:

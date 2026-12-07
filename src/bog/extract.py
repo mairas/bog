@@ -35,7 +35,9 @@ records `contradicts` and leaves that memory current. A tool lesson
 supersedes nothing.
 
 Every model call is made before anything is written, so a failure that
-stops the run (claude.Abort) writes nothing and leaves the watermark. A
+stops the run (claude.Abort) writes nothing and leaves the watermark; a
+timeout does the same once, and every later timeout of a span with the
+same end counts as a failed attempt instead, as the sweep's does. A
 reply that cannot be parsed counts a failed attempt (an off-shape lesson
 in a draft reply is dropped, not the reply); the fifth parks the session
 until its transcript grows, with a failure the user sees. Each memory
@@ -104,6 +106,9 @@ CANDIDATES = 8
 # Memories the span names that the draft call is shown.
 KNOWN_LIMIT = 50
 MAX_ATTEMPTS = 5
+# As the sweep's: a span that times out again on the same end counts a failed
+# attempt rather than stopping background work at every run.
+TIMEOUTS_BEFORE_FAILED = 2
 # A span chunk is up to 100k tokens; drafting over one can take minutes.
 MODEL_TIMEOUT_S = 600
 TITLE_CHARS = 120
@@ -593,6 +598,18 @@ def _extract(
         planned = _reconciled(store, span, session, scope, settings, out) if span.items else []
     except _Failed as e:
         out.status, out.detail = FAILED, _fail(store, session, span_state, span, e.detail, clock())
+        return out
+    except claude.Abort as e:
+        if e.status != claude.TIMEOUT:
+            raise
+        if span_state.failed_through != span.end:
+            span_state.timeouts = 0
+        span_state.timeouts += 1
+        span_state.failed_through = span.end
+        if span_state.timeouts < TIMEOUTS_BEFORE_FAILED:
+            state.save_span(root, session, span_state)
+            raise
+        out.status, out.detail = FAILED, _fail(store, session, span_state, span, f"{e.status}: {e.detail}", clock())
         return out
     for draft, plan in planned:
         try:
