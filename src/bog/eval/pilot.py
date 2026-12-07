@@ -127,6 +127,7 @@ class Manifest:
     models: list[str]
     eligible: int  # transcripts
     excluded: int  # report-half sessions among them
+    report_half: list[str]  # full-1's report-half sessions, never sampled
     span_chars: int
     history: dict[str, History]
     sample: list[SampledSpan] = field(default_factory=list[SampledSpan])
@@ -150,6 +151,9 @@ def _manifest(raw: Json) -> Manifest:
     history = raw.get("history")
     if not isinstance(history, dict):
         raise Malformed("history is not an object")
+    report = strings(raw, "report_half")
+    if report is None:
+        raise Malformed("report_half is missing")
     by_source: dict[str, History] = {}
     for source, value in cast(Json, history).items():
         item = r.obj(value)
@@ -166,6 +170,7 @@ def _manifest(raw: Json) -> Manifest:
         strings(raw, "models") or [],
         integer(raw, "eligible"),
         integer(raw, "excluded"),
+        report,
         integer(raw, "span_chars"),
         by_source,
         [_span(s) for s in objects(raw, "sample") or []],
@@ -396,6 +401,7 @@ def create(
         models,
         len(listing),
         sum(1 for info in listing if info.session_id in excluded),
+        sorted(excluded),
         settings.extract.span_chars,
         {TRANSCRIPTS: History(len(listing), counted, chars)},
         sample,

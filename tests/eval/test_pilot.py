@@ -98,6 +98,8 @@ def new(s: Setup, run: str = "p1", *more: str) -> int:
             str(s.live),
             "--config",
             str(s.config),
+            "--split-seed",
+            "1",
             *more,
         )
     )
@@ -159,6 +161,20 @@ def test_the_split_seed_names_the_report_half(setup: Setup) -> None:
     seed = next(n for n in range(2, 50) if report_half(setup, n) != report_half(setup))
     assert new(setup, "p1", "--split-seed", str(seed), "--spans", str(SESSIONS)) == EXIT_OK
     assert not {span.session for span in opened(setup).manifest.sample} & report_half(setup, seed)
+
+
+def test_the_manifest_records_the_split_seed_and_the_sessions_left_out(setup: Setup) -> None:
+    seed = next(n for n in range(2, 50) if report_half(setup, n) != report_half(setup))
+    assert new(setup, "p1", "--split-seed", str(seed)) == EXIT_OK
+    manifest = opened(setup).manifest
+    assert (manifest.split_seed, manifest.report_half) == (seed, sorted(report_half(setup, seed)))
+
+
+def test_pilot_new_needs_the_split_seed(setup: Setup, capsys: pytest.CaptureFixture[str]) -> None:
+    with pytest.raises(SystemExit) as refused:
+        main(setup.args("pilot-new", "p1", "--turns", str(setup.turns), "--config", str(setup.config)))
+    assert refused.value.code == EXIT_USAGE and "--split-seed" in capsys.readouterr().err
+    assert not setup.runs.exists()
 
 
 def test_sampling_is_deterministic_per_seed(setup: Setup) -> None:

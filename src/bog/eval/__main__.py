@@ -9,7 +9,7 @@
         [--requery-max N] [--no-session-start] [--half H] [--retry-failed]
         [--judge-model M] [--judge-effort E]
     report RUN [--half H] [--judge-model M] [--judge-effort E]
-    pilot-new RUN --turns FILE [--split-seed N] [--seed N] [--spans N] [--buckets N]
+    pilot-new RUN --turns FILE --split-seed N [--seed N] [--spans N] [--buckets N]
         [--projects DIR] [--store DIR] [--config PATH] [--models M...]
     pilot RUN [--judge-model M] [--judge-effort E]
 
@@ -392,7 +392,7 @@ def parser() -> argparse.ArgumentParser:
     pilot_new = sub.add_parser("pilot-new", help="sample transcript spans for the extraction pilot")
     pilot_new.add_argument("run")
     pilot_new.add_argument("--turns", required=True, help="full-1's turns file, whose report half is left out")
-    pilot_new.add_argument("--split-seed", type=int, default=DEFAULT_SEED, help="the seed full-1 is split with")
+    pilot_new.add_argument("--split-seed", type=int, required=True, help="the seed full-1 is split with")
     pilot_new.add_argument("--seed", type=int, default=DEFAULT_SEED, help="seed of the sample")
     pilot_new.add_argument("--spans", type=positive_int, default=pl.DEFAULT_SPANS, help="spans to sample")
     pilot_new.add_argument("--buckets", type=positive_int, default=pl.DEFAULT_BUCKETS, help="time buckets")
