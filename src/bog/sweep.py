@@ -30,7 +30,8 @@ sessions' unextracted spans, oldest last message first, at most
 `sweep.cap` sessions per run: interactive sessions only, as the history run
 decides, whose last message is no earlier than the watermark start, quiet
 for `extract.quiet_minutes`, and not already extracted through their last
-message. Each session's spans go through the extractor one after another.
+message, nor parked until their transcript grows. Each session's spans go
+through the extractor one after another.
 A failed span is recorded for the user until the session's next success;
 an abort is recorded against the session and stops the run and pauses
 background work. Nothing is extracted while a rebuild of the extracted
@@ -382,7 +383,10 @@ def _extract_quiet(
         if static_exclusion(info) is not None or safe_name(sid) is None:
             continue
         last = parse_time(cast(str, info.last_message_at))
-        if last < since or now - last < quiet or load_span(root, sid).through == info.last_message_uuid:
+        span = load_span(root, sid)
+        if last < since or now - last < quiet or span.through == info.last_message_uuid:
+            continue
+        if span.parked and span.parked_at == info.last_uuid:
             continue
         scope = session_scope(info.cwd, settings)
         if scope is None:

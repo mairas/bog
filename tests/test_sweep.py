@@ -789,3 +789,18 @@ def test_the_sweep_extracts_at_most_its_cap_of_sessions_and_leaves_the_rest_for_
     claude_stub.queue(LESSONS_NONE)
     env.run(NOW + timedelta(minutes=20))
     assert extracted(env) == ["s-older", "s-newer"]
+
+
+def test_a_session_parked_at_its_last_entry_takes_no_cap_slot(env: Env, claude_stub: StubClaude) -> None:
+    from bog import state
+
+    env.config(f"[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\ncap = 1\n\n[extract]\nlive = true\n")
+    older = conversation(env.project, last=120, prompts=2)
+    env.session("s-parked", older)
+    env.session("s-newer", conversation(env.project, last=40, prompts=2))
+    last = str(older.entries[-1]["uuid"])
+    state.save_span(env.root, "s-parked", state.SpanState(attempts=5, parked=True, parked_at=last, error="bad"))
+    claude_stub.queue(LESSONS_NONE)
+    report = env.run()
+    assert report is not None and report.extracted == 1
+    assert extracted(env) == ["s-newer"]
