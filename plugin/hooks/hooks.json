@@ -8,6 +8,8 @@
     ],
     "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": "bog hook UserPromptSubmit" }] }],
     "PostToolBatch": [{ "hooks": [{ "type": "command", "command": "bog hook PostToolBatch" }] }],
-    "Stop": [{ "hooks": [{ "type": "command", "command": "bog hook Stop" }] }]
+    "Stop": [{ "hooks": [{ "type": "command", "command": "bog hook Stop" }] }],
+    "PreCompact": [{ "hooks": [{ "type": "command", "command": "bog hook PreCompact" }] }],
+    "SessionEnd": [{ "hooks": [{ "type": "command", "command": "bog hook SessionEnd" }] }]
   }
 }

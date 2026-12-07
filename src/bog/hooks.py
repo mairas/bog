@@ -1,5 +1,5 @@
 """`bog hook <event>`: Claude Code's SessionStart, UserPromptSubmit,
-PostToolBatch and Stop hooks.
+PostToolBatch, Stop, PreCompact and SessionEnd hooks.
 
 - SessionStart injects what the session starts with, except in a fork
   whose transcript is not written yet, sets the ledger up (new at startup,
@@ -13,14 +13,23 @@ PostToolBatch and Stop hooks.
   has found, and starts a mid-turn re-query every N batches when N is set.
 - SessionStart and Stop start the summary sweep, detached, when the one
   stamp they share says it is due: at most once per `sweep.every_minutes`.
+- Live capture, when `extract.live` is on: Stop and the main agent's
+  PostToolBatch start a detached `bog extract --live --due` for the session
+  once its transcript has grown by `extract.span_chars` since the last one
+  started, or the growth first seen since then is `extract.span_minutes`
+  old; PreCompact and SessionEnd start one whatever the growth, for every
+  span left. None starts while the session's claim is held, during a
+  rebuild of the extracted layer, while background work is paused, or under
+  an entrypoint no person runs. The prompt hook keeps the switch and the
+  span rules in the turn, so neither Stop nor a batch reads the config.
 
 Every delivery skips what the ledger holds and keeps to the cap per
 injection and the turn's budget. A hook never fails a session: an error
 becomes a recorded failure and the hook exits 0 with no output. Every hook
 exits at once in a worker (BOG_WORKER=1) or under an SDK entrypoint
 (sdk-*). Imports are deferred to the paths that need them, so a tool
-batch with nothing to deliver, or a Stop with no sweep due, costs little
-more than starting Python.
+batch with nothing to deliver or extract, or a Stop with no sweep or
+extraction due, costs little more than starting Python.
 """
 
 from __future__ import annotations
@@ -37,13 +46,15 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar, cast
 
 from bog import inbox, injection_log, ledger
-from bog.entrypoints import inert_hook
+from bog.entrypoints import ENTRYPOINT_ENV, INTERACTIVE_ENTRYPOINTS, inert_hook
 from bog.state import (
     FAILURES_FILE,
     LOG_DIR,
     STATE_DIR,
+    claim,
     private_dir,
     read_json,
+    rebuilding,
     safe_name,
     session_dir,
     write_json,
@@ -52,12 +63,12 @@ from bog.state import (
 if TYPE_CHECKING:
     import re
 
-    from bog.config import Config, Recall
+    from bog.config import Config, Extract, Recall
     from bog.context import Context
 
 SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_BATCH = "SessionStart", "UserPromptSubmit", "PostToolBatch"
-STOP = "Stop"
-EVENTS = (SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_BATCH, STOP)
+STOP, PRE_COMPACT, SESSION_END = "Stop", "PreCompact", "SessionEnd"
+EVENTS = (SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_BATCH, STOP, PRE_COMPACT, SESSION_END)
 PRIVATE_UMASK = 0o077
 TURN_FILE = "turn.json"
 REQUEST_FILE = "request.json"
@@ -65,6 +76,12 @@ SCOPES_FILE = "scopes.json"
 NOTICE_FILE = "notice"
 WORKER_LOG = "worker.log"
 SWEEP_WORKER_LOG = "sweep.log"
+EXTRACT_WORKER_LOG = "extract.log"
+# Under a session's directory: the transcript's size when the last extractor
+# started, and when growth past it was first seen.
+CAPTURE_FILE = "capture.json"
+# The hook failure unit of live capture that Stop or a batch could not run; a later run ends it.
+CAPTURE = "capture"
 # Under state/: the earliest time, in epoch seconds, the next sweep may start.
 SWEEP_STAMP = "sweep-next.json"
 # The hook failure unit of a sweep that SessionStart could not start; a later start ends it.
@@ -86,8 +103,9 @@ Payload = dict[str, object]
 
 @dataclass
 class Turn:
-    """The current turn, as UserPromptSubmit set it up: the recall settings
-    are kept here so that PostToolBatch need not read the config."""
+    """The current turn, as UserPromptSubmit set it up: the recall and
+    capture settings are kept here so that PostToolBatch and Stop need not
+    read the config."""
 
     prompt_id: str
     submitted: float  # epoch seconds
@@ -98,6 +116,9 @@ class Turn:
     batches: int = 0
     requeries: int = 0
     used_chars: int = 0
+    live: bool = False
+    span_chars: int = 0
+    span_minutes: int = 0
 
 
 def _turn(directory: Path) -> Turn | None:
@@ -110,7 +131,12 @@ def _turn(directory: Path) -> Turn | None:
     if every is not None and not isinstance(every, int):
         return None
     cap, budget, most, batches, requeries, used = ints
-    return Turn(prompt_id, float(submitted), cap, budget, every, most, batches, requeries, used)
+    turn = Turn(prompt_id, float(submitted), cap, budget, every, most, batches, requeries, used)
+    live, chars, minutes = data.get("live"), data.get("span_chars"), data.get("span_minutes")
+    # A turn file without them, or with them unusable, captures nothing.
+    if live is True and isinstance(chars, int) and isinstance(minutes, int) and chars > 0 and minutes > 0:
+        turn.live, turn.span_chars, turn.span_minutes = True, chars, minutes
+    return turn
 
 
 def _save_turn(directory: Path, turn: Turn) -> None:
@@ -242,7 +268,7 @@ def never_store(root: Path) -> tuple[re.Pattern[str], ...]:
         return ()
 
 
-def _new_turn(prompt_id: str, recall: Recall) -> Turn:
+def _new_turn(prompt_id: str, recall: Recall, rules: Extract) -> Turn:
     from bog.transcripts import CHARS_PER_TOKEN
 
     return Turn(
@@ -252,6 +278,9 @@ def _new_turn(prompt_id: str, recall: Recall) -> Turn:
         budget_chars=int(recall.budget_tokens * CHARS_PER_TOKEN),
         requery_every=recall.requery_every,
         requery_max=recall.requery_max,
+        live=rules.live,
+        span_chars=rules.span_chars,
+        span_minutes=rules.span_minutes,
     )
 
 
@@ -300,6 +329,85 @@ def sweep_if_due(root: Path, payload: Payload, settings: Config | None) -> None:
         from bog import failures
 
         failures.succeed(root, "hook", SWEEP_START)
+
+
+# --- live capture -------------------------------------------------------------
+
+
+def _claimed(root: Path, session: str) -> bool:
+    with claim(root, session) as held:
+        return not held
+
+
+def start_extractor(root: Path, session: str, transcript: Path, size: int, *, complete: bool, due: bool) -> None:
+    """Start a detached extractor for the session unless one holds its claim,
+    a rebuild is in progress, background work is paused or no person runs
+    the session. The transcript's size is recorded first,
+    so one that fails to start is tried again after the next span's growth."""
+    entrypoint = os.environ.get(ENTRYPOINT_ENV)
+    if entrypoint and entrypoint not in INTERACTIVE_ENTRYPOINTS:
+        return
+    if rebuilding(root) is not None or _paused(root) or _claimed(root, session):
+        return
+    from bog import spawn
+
+    write_json(session_dir(root, session) / CAPTURE_FILE, {"size": size, "since": None})
+    argv = [sys.executable, "-m", "bog.cli", "--root", str(root), "extract", str(transcript), "--live"]
+    argv += [*(["--complete"] if complete else []), *(["--due"] if due else [])]
+    spawn.detach(argv, private_dir(root / STATE_DIR), root / LOG_DIR / EXTRACT_WORKER_LOG)
+
+
+def _size(transcript: Path | None) -> int | None:
+    try:
+        return transcript.stat().st_size if transcript is not None else None
+    except OSError:
+        return None
+
+
+def capture_if_due(root: Path, payload: Payload, turn: Turn, *, complete: bool) -> None:
+    """Start an extractor when the transcript has grown by a span's characters
+    since the last one started, or the growth first seen since is a span's age."""
+    session = cast(str, payload["session_id"])
+    transcript = _transcript(payload)
+    size = _size(transcript)
+    if not turn.live or transcript is None or size is None:
+        return
+    path = session_dir(root, session) / CAPTURE_FILE
+    record = read_json(path) or {}
+    base, since = record.get("size"), record.get("since")
+    base = base if isinstance(base, int) else 0
+    if size <= base:
+        return
+    now = time.time()
+    if not isinstance(since, (int, float)):
+        since = now
+        write_json(path, {"size": base, "since": since})
+    if size - base < turn.span_chars and now - since < turn.span_minutes * S_PER_MINUTE:
+        return
+    start_extractor(root, session, transcript, size, complete=complete, due=True)
+
+
+def _capture(root: Path, payload: Payload, turn: Turn, *, complete: bool) -> None:
+    """Live capture for Stop and a batch: an error is recorded, never lost
+    with the hook's other work, and the next capture that runs ends it."""
+    try:
+        capture_if_due(root, payload, turn, complete=complete)
+    except Exception as e:
+        _record_error(root, CAPTURE, e)
+        return
+    if (root / STATE_DIR / FAILURES_FILE).exists():
+        from bog import failures
+
+        failures.succeed(root, "hook", CAPTURE)
+
+
+def capture_span_end(root: Path, payload: Payload, *, complete: bool) -> None:
+    """PreCompact and SessionEnd: an extractor for every span left, whatever the growth."""
+    transcript = _transcript(payload)
+    size = _size(transcript)
+    if transcript is None or size is None or not _load_settings(root).extract.live:
+        return
+    start_extractor(root, cast(str, payload["session_id"]), transcript, size, complete=complete, due=False)
 
 
 # --- SessionStart -------------------------------------------------------------
@@ -425,7 +533,7 @@ def user_prompt_submit(root: Path, payload: Payload) -> dict[str, object] | None
         return None
     directory = session_dir(root, session)
     settings = _load_settings(root)
-    turn = _new_turn(prompt_id, settings.recall)
+    turn = _new_turn(prompt_id, settings.recall, settings.extract)
     _save_turn(directory, turn)
     spawn.cancel(directory, keep=prompt_id)
 
@@ -462,6 +570,8 @@ def post_tool_batch(root: Path, payload: Payload) -> dict[str, object] | None:
     session = cast(str, payload["session_id"])
     directory = session_dir(root, session)
     turn = _turn(directory)
+    if turn is not None:
+        _capture(root, payload, turn, complete=False)
     if turn is None or turn.prompt_id != prompt_id:
         return None
     if turn.requery_every is not None:
@@ -498,6 +608,16 @@ def run(event: str, payload: Payload, root: Path, plugin_root: Path | None = Non
         return user_prompt_submit(root, payload)
     if event == STOP:
         sweep_if_due(root, payload, None)
+        turn = _turn(session_dir(root, cast(str, payload["session_id"])))
+        if turn is not None:
+            _capture(root, payload, turn, complete=True)
+        return None
+    if event == PRE_COMPACT:
+        # A manual compaction runs between turns; an automatic one can come in the middle of one.
+        capture_span_end(root, payload, complete=payload.get("trigger") == "manual")
+        return None
+    if event == SESSION_END:
+        capture_span_end(root, payload, complete=True)
         return None
     return post_tool_batch(root, payload)
 
