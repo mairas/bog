@@ -159,13 +159,13 @@ def context_for(directory: Path, cwd: str, settings: Config, deadline: float | N
     cached = read_json(directory / SCOPES_FILE) or {}
     scopes = cached.get("scopes")
     if cached.get("cwd") == cwd and isinstance(scopes, list):
-        return Context(tuple(s for s in cast(list[object], scopes) if isinstance(s, str)), settings.aliases)
+        return Context(tuple(s for s in cast(list[object], scopes) if isinstance(s, str)))
     if deadline is None:
         found: Context | None = detect(cwd, settings)
     else:
         _, found = _within(lambda: detect(cwd, settings), deadline)
     if found is None:
-        return Context((), settings.aliases)
+        return Context(())
     write_json(directory / SCOPES_FILE, {"cwd": cwd, "scopes": list(found.scopes)})
     return found
 

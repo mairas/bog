@@ -15,13 +15,6 @@ of the wrong shape, is refused with the file and the key named.
     paths = ["~/work/acme"]           # repos under these directories
     owners = ["acme-corp"]            # repos whose remote these owners hold
 
-    [aliases]                         # an old scope and the current one, each
-                                      # repo:[<owner>/]<name> or dir:~/<path>,
-                                      # in any letter case; chains are followed,
-                                      # a cycle is refused
-    "repo:old-name" = "repo:owner/new-name"
-    "dir:~/w/widget" = "repo:owner/widget"
-
     [recall]
     mode = "worker"                   # worker or sync
     queries = true                    # the queries call
@@ -53,14 +46,13 @@ from __future__ import annotations
 import math
 import re
 import tomllib
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, field, fields
+from collections.abc import Iterable
+from dataclasses import dataclass, fields
 from datetime import datetime
 from pathlib import Path
 from typing import Literal, cast
 
-from bog.mask import scrub
-from bog.scopes import NAME_RE, ScopeError, fold, normalize, project_scope
+from bog.scopes import NAME_RE, normalize
 from bog.transcripts import DEFAULT_QUIET_MINUTES
 
 CONFIG_FILE = "config.toml"
@@ -134,7 +126,6 @@ class Config:
     models: Models = Models()
     never_store: tuple[re.Pattern[str], ...] = ()
     umbrellas: tuple[Umbrella, ...] = ()
-    aliases: Mapping[str, str] = field(default_factory=dict[str, str])
     remote: str = "origin"
     recall: Recall = Recall()
     sweep: Sweep = Sweep()
@@ -172,13 +163,12 @@ def load(path: Path) -> Config:
 
 
 def _config(data: dict[str, object]) -> Config:
-    _known(data, ("never_store", "models", "umbrellas", "aliases", "remote", "recall", "sweep", "extract"), "")
+    _known(data, ("never_store", "models", "umbrellas", "remote", "recall", "sweep", "extract"), "")
     never_store = _patterns(data.get("never_store", []))
     return Config(
         models=_models(data.get("models", {})),
         never_store=never_store,
         umbrellas=_umbrellas(data.get("umbrellas", {})),
-        aliases=_aliases(data.get("aliases", {})),
         remote=_string(data.get("remote", "origin"), "remote"),
         recall=_recall(data.get("recall", {})),
         sweep=_sweep(data.get("sweep", {})),
@@ -275,40 +265,6 @@ def _umbrellas(value: object) -> tuple[Umbrella, ...]:
             raise ConfigError(f"{key} needs paths or owners")
         umbrellas.append(Umbrella(normalize(name), paths, owners))
     return tuple(umbrellas)
-
-
-def _aliases(value: object) -> dict[str, str]:
-    """Folded old scopes, each mapped to the end of its chain, so that one
-    lookup reaches the current scope of a project renamed or moved several
-    times."""
-    aliases: dict[str, str] = {}
-    for old, new in _table(value, "aliases").items():
-        shown = scrub(old, ())
-        old = _alias_scope(old, f"alias {shown!r}")
-        new = _alias_scope(_string(new, f"aliases.{shown}"), f"aliases.{shown}")
-        if fold(old) in aliases:
-            raise ConfigError(f"alias {fold(old)!r} is given twice")
-        aliases[fold(old)] = new
-    return {old: _alias_target(aliases, old) for old in aliases}
-
-
-def _alias_scope(text: str, key: str) -> str:
-    try:
-        return project_scope(text)
-    except ScopeError as e:
-        raise ConfigError(f"{key} {e}") from None
-
-
-def _alias_target(aliases: Mapping[str, str], old: str) -> str:
-    chain = [old]
-    target = aliases[old]
-    while (key := fold(target)) in aliases:
-        if key in chain:
-            cycle = [*chain[chain.index(key) :], key]
-            raise ConfigError(f"aliases form a cycle: {' -> '.join(cycle)}")
-        chain.append(key)
-        target = aliases[key]
-    return target
 
 
 def _recall(value: object) -> Recall:

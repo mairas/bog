@@ -6,11 +6,10 @@ scope. Every worktree of a repo shares its remotes and main worktree, so all
 of them name the same repo. A directory outside git is named by its own path
 under home; one that does not exist is named by nothing. Paths are resolved
 through symlinks before they are made relative to the resolved home, so one
-folder reached two ways has one scope; a path outside home has none. Config
-aliases leave these scopes as found; they map old scopes to current ones in
-ranking, and in finding a repo's umbrella by owner. Umbrellas come from config
-rules, languages and tools from build files. Git is read through its CLI,
-never over the network; when git cannot run, there is no repo or dir scope.
+folder reached two ways has one scope; a path outside home has none.
+Umbrellas come from config rules, languages and tools from build files. Git
+is read through its CLI, never over the network; when git cannot run, there
+is no repo or dir scope.
 """
 
 from __future__ import annotations
@@ -21,8 +20,8 @@ import os
 import re
 import subprocess
 import tomllib
-from collections.abc import Callable, Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from collections.abc import Callable, Iterable, Iterator
+from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 from typing import cast
@@ -87,24 +86,20 @@ CANDIDATES_PER_HIT = 5
 @dataclass(frozen=True)
 class Context:
     scopes: tuple[str, ...]
-    # Folded old repo: and dir: scopes and the current ones, applied to
-    # memories' scopes.
-    aliases: Mapping[str, str] = field(default_factory=dict[str, str])
     git_unavailable: bool = False  # so whether the directory is in a repo is unknown
 
     def boost(self, scope: Iterable[str]) -> float:
         """The multiplier for a memory's scope: its best match with the session."""
         own = {fold(s) for s in self.scopes}
-        current = {fold(self.aliases.get(s, s)) for s in own}
         best = NO_MATCH_BOOST
         for s in scope:
             if s == EVERYWHERE:
                 best = max(best, EVERYWHERE_BOOST)
-            elif s.startswith((REPO_PREFIX, DIR_PREFIX)):
-                if fold(self.aliases.get(fold(s), s)) in current:
-                    best = max(best, REPO_BOOST)
             elif fold(s) in own:
-                best = max(best, UMBRELLA_BOOST if s.startswith("umbrella:") else LANG_TOOL_BOOST)
+                if s.startswith((REPO_PREFIX, DIR_PREFIX)):
+                    best = max(best, REPO_BOOST)
+                else:
+                    best = max(best, UMBRELLA_BOOST if s.startswith("umbrella:") else LANG_TOOL_BOOST)
         return best
 
 
@@ -151,15 +146,14 @@ def detect(cwd: str | os.PathLike[str], config: Config) -> Context:
     except _GitUnavailable:
         git_unavailable = True
     projects = [s for s in found if s is not None]
-    current = [config.aliases.get(fold(s), s) for s in projects]
     top = Path(toplevel.strip()) if toplevel else None
 
     scopes = list(projects)
-    scopes.extend(f"umbrella:{name}" for name in _umbrellas(config, current, [directory, *([main] if main else [])]))
+    scopes.extend(f"umbrella:{name}" for name in _umbrellas(config, projects, [directory, *([main] if main else [])]))
     built = _build_scopes(_scan_dirs(directory, top))
     scopes.extend(sorted(s for s in built if s.startswith("lang:")))
     scopes.extend(sorted(s for s in built if s.startswith("tool:")))
-    return Context(tuple(scopes), config.aliases, git_unavailable)
+    return Context(tuple(scopes), git_unavailable)
 
 
 def remote_identity(url: str) -> str | None:
