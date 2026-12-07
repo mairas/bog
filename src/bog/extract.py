@@ -196,7 +196,11 @@ class Outcome:
     written: list[Memory] = field(default_factory=list[Memory])
     duplicates: int = 0  # lessons the store or a fuller lesson of the span already holds
     dropped: int = 0  # lessons off-shape, citing nothing, or citing what the span does not hold
-    calls: int = 0
+    made: list[claude.Call] = field(default_factory=list[claude.Call])  # the span's model calls
+
+    @property
+    def calls(self) -> int:
+        return len(self.made)
 
 
 # --- reading the span ---------------------------------------------------------
@@ -709,7 +713,7 @@ class _Failed(Exception):
 
 def _ask(system: str, message: str, parse: Callable[[str], T], settings: Config, out: Outcome) -> T:
     answer = claude.ask(system, message, parse, settings.models.extract, MODEL_TIMEOUT_S)
-    out.calls += len(answer.calls)
+    out.made += answer.calls
     if answer.status != claude.OK or answer.value is None:
         raise _Failed(answer.detail)
     return answer.value
