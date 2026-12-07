@@ -419,6 +419,29 @@ def test_a_reconcile_naming_a_planned_lesson_it_was_not_given_writes_the_draft_a
     assert (len(out.written), out.duplicates) == (2, 0)
 
 
+def test_a_target_whose_chain_a_newer_extraction_moved_on_is_not_superseded(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    old = existing(store, now)
+    s = session()
+    # Extracted from a later session, run first: the search as of this span's end still finds the old memory.
+    later = parse_time(cast(str, s.entries[-1]["timestamp"])) + timedelta(hours=1)
+    source: dict[str, str | tuple[str, ...]] = {
+        "type": "extracted",
+        "session": OTHER_SESSION,
+        "span_end": "x10",
+        "generation": "1",
+        "provenance": "user",
+        "cites": ("x2",),
+    }
+    draft = Draft("learning", "Relay coil diode, 1N4007", "A 1N4007 across the coil", created=later, source=source)
+    newer = store.supersede(old.id, draft, now)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])), verdict("supersedes", old.id))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert (memory.supersedes, memory.contradicts) == ((), ())
+    assert sorted(m.id for m in store.memories()) == [newer.id, memory.id]
+
+
 def test_the_search_sees_the_store_as_of_the_spans_end(
     work: Path, store: Store, now: datetime, claude_stub: StubClaude
 ) -> None:
@@ -561,6 +584,29 @@ def test_a_turn_over_the_chunk_budget_is_chunked_between_entries(
     assert joined.count("HUGE ") == 1 and "HUGETAIL" not in joined and "Surveyed." in joined
 
 
+def test_a_span_over_one_chunk_is_drafted_part_by_part_and_cites_across_them(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A budget each turn of the fixture fits alone, but not both together.
+    monkeypatch.setattr(extract, "CHUNK_TOKEN_BUDGET", 200)
+    s = session()
+    cause, fix = uuid_of(s, "bilge relay"), uuid_of(s, "1N4007")
+    claude_stub.queue(
+        drafted(lesson([cause])),
+        drafted(lesson([fix, cause], title="Fit a 1N4007 across the relay coil")),
+        verdict("new"),
+    )
+    out = run(store, transcript(work, s), now)
+    calls = claude_stub.calls()
+    assert 'part="1 of 2"' in stdin(calls[0]) and 'part="2 of 2"' in stdin(calls[1])
+    assert "bilge relay" not in span_text(calls[1]) and "1N4007" in span_text(calls[1])
+    assert "planned:1" in stdin(calls[2])
+    assert [(m.title, m.source["cites"]) for m in out.written] == [
+        ("Relay coils need a flyback diode", (cause,)),
+        ("Fit a 1N4007 across the relay coil", (fix, cause)),
+    ]
+
+
 # --- spans, claims and reruns -------------------------------------------------
 
 
@@ -644,6 +690,27 @@ def test_a_rerun_after_a_crash_between_write_and_watermark_writes_nothing_new(
     claude_stub.queue()
     out = run(store, path, now)
     assert (out.status, out.calls) == (extract.NO_SPAN, 0)
+    assert memory_files(store) == written
+    assert watermark(store) == s.entries[-1]["uuid"]
+
+
+def test_a_rerun_after_a_crash_on_a_session_that_grew_extracts_only_the_new_turns(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])))
+    run(store, path, now)
+    written = memory_files(store)
+    (state.session_dir(store.root, SESSION) / state.SPAN_FILE).unlink()
+    s.prompt("Also log the pump cycles")
+    s.text("Logging them.")
+    transcript(work, s)
+    claude_stub.queue(drafted())
+    out = run(store, path, now)
+    message = stdin(claude_stub.calls()[0])
+    assert (out.status, out.calls) == (extract.NOTHING, 1)
+    assert "log the pump cycles" in message and "bilge relay" not in message
     assert memory_files(store) == written
     assert watermark(store) == s.entries[-1]["uuid"]
 
