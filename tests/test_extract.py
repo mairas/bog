@@ -314,6 +314,66 @@ def test_a_target_whose_chain_a_person_revised_since_is_contradicted_not_superse
     assert [m.id for m in store.memories() if m.id == revision.id] == [revision.id]
 
 
+def planned(name: str, *keys: int) -> str:
+    return json.dumps({"verdict": name, "ids": [f"planned:{k}" for k in keys]})
+
+
+def test_a_lesson_duplicating_one_planned_for_the_span_is_dropped(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    cause = uuid_of(s, "bilge relay")
+    claude_stub.queue(
+        drafted(lesson([cause]), lesson([cause], title="Relay coils want a diode")), planned("duplicate", 1)
+    )
+    out = run(store, transcript(work, s), now)
+    assert (out.status, out.duplicates, out.calls) == (extract.EXTRACTED, 1, 2)
+    assert [m.title for m in out.written] == ["Relay coils need a flyback diode"]
+    # The store had nothing, so the only candidate was the planned lesson.
+    candidates = stdin(claude_stub.calls()[1]).split("<candidates>")[1]
+    assert "planned:1 learning: Relay coils need a flyback diode" in candidates and "bog:" not in candidates
+
+
+def test_a_lesson_superseding_a_planned_one_replaces_it_and_takes_its_target(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    old = existing(store, now)
+    s = session()
+    cause = uuid_of(s, "bilge relay")
+    claude_stub.queue(
+        drafted(lesson([cause]), lesson([cause], title="Relay coils need a 1N4007 flyback diode")),
+        verdict("supersedes", old.id),
+        planned("supersedes", 1),
+    )
+    out = run(store, transcript(work, s), now)
+    assert [(m.title, m.supersedes) for m in out.written] == [("Relay coils need a 1N4007 flyback diode", (old.id,))]
+    assert out.duplicates == 1
+    assert [m.id for m in store.memories()] == [out.written[0].id]
+
+
+def test_a_tool_lesson_cannot_replace_a_planned_one(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    claude_stub.queue(
+        drafted(lesson([uuid_of(s, "bilge relay")]), lesson([uuid_of(s, "relay=gpio17")], title="Relay on gpio17")),
+        planned("supersedes", 1),
+    )
+    out = run(store, transcript(work, s), now)
+    assert [m.source["provenance"] for m in out.written] == ["user", "tool"]
+    assert all(m.supersedes == () for m in out.written)
+
+
+def test_a_reconcile_naming_a_planned_lesson_it_was_not_given_writes_the_draft_as_new(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    cause = uuid_of(s, "bilge relay")
+    claude_stub.queue(drafted(lesson([cause]), lesson([cause], title="Second")), planned("duplicate", 2))
+    out = run(store, transcript(work, s), now)
+    assert (len(out.written), out.duplicates) == (2, 0)
+
+
 def test_the_search_sees_the_store_as_of_the_spans_end(
     work: Path, store: Store, now: datetime, claude_stub: StubClaude
 ) -> None:
@@ -510,7 +570,8 @@ def test_extracting_a_session_twice_yields_the_same_store_as_once(
     s = session()
     path = transcript(work, s)
     claude_stub.queue(
-        drafted(lesson([uuid_of(s, "bilge relay")]), lesson([uuid_of(s, "1N4007")], title="Use a 1N4007"))
+        drafted(lesson([uuid_of(s, "bilge relay")]), lesson([uuid_of(s, "1N4007")], title="Use a 1N4007")),
+        verdict("new"),
     )
     first = run(store, path, now)
     assert len(first.written) == 2

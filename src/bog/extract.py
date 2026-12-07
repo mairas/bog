@@ -25,9 +25,11 @@ results are kept, cut short; subagent transcripts are not read.
 The draft call returns lessons, each citing the entries it rests on; a
 lesson citing none, or an entry outside the span, is dropped. Provenance
 comes from the cited entries (bog.provenance). For each lesson the store is
-searched as of the span's end, and a reconcile call, given the hits, says
-whether it is new, a duplicate, supersedes or contradicts them. The reply
-may name only those hits. Extraction supersedes only an extracted memory
+searched as of the span's end, and a reconcile call, given the hits and the
+lessons already planned for the span, says whether it is new, a duplicate,
+supersedes or contradicts them. The reply may name only those candidates. A
+duplicate of a planned lesson is dropped; a lesson superseding one replaces
+it in the plan and takes over its target. Extraction supersedes only an extracted memory
 created before the lesson; against any other memory it would replace, it
 records `contradicts` and leaves that memory current. A tool lesson
 supersedes nothing.
@@ -107,6 +109,8 @@ MODEL_TIMEOUT_S = 600
 TITLE_CHARS = 120
 SUMMARY_CHARS = 300
 ID_RE = re.compile(r"bog:(\d{1,18})(?!\d)")
+# How the reconcile call names a lesson planned for the span: no store id looks like it.
+PLANNED_PREFIX = "planned:"
 # The message's own tags, as they could appear inside transcript text.
 WRAPPER_TAG_RE = re.compile(r"<(/?(?:entry|span|session|already-in-bog|draft|candidates)\b)", re.I)
 MESSAGE_TYPES = ("user", "assistant")
@@ -161,14 +165,17 @@ class Lesson:
 class Verdict:
     name: str
     ids: tuple[int, ...]
+    planned: tuple[int, ...] = ()  # lessons planned for the span, by their number
 
 
 @dataclass(frozen=True)
 class Plan:
-    """How a lesson is written: the memory it supersedes, and those it contradicts."""
+    """How a lesson is written: the memory it supersedes, those it
+    contradicts, and the lessons planned for the span that it replaces."""
 
     target: int | None = None
     contradicts: tuple[int, ...] = ()
+    replaces: tuple[int, ...] = ()
 
 
 @dataclass
@@ -176,7 +183,7 @@ class Outcome:
     status: str
     detail: str = ""
     written: list[Memory] = field(default_factory=list[Memory])
-    duplicates: int = 0
+    duplicates: int = 0  # lessons the store or a fuller lesson of the span already holds
     dropped: int = 0  # lessons citing nothing, or what the span does not hold
     calls: int = 0
 
@@ -385,39 +392,55 @@ def parse_verdict(reply: str) -> Verdict:
     if not isinstance(ids, list):
         raise claude.Invalid("no ids list")
     found: list[int] = []
+    planned: list[int] = []
     for item in cast(list[object], ids):
-        digits = str(item).removeprefix("bog:") if isinstance(item, int | str) and not isinstance(item, bool) else ""
+        text = str(item) if isinstance(item, int | str) and not isinstance(item, bool) else ""
+        digits = text.removeprefix(PLANNED_PREFIX) if text.startswith(PLANNED_PREFIX) else text.removeprefix("bog:")
         if not digits.isascii() or not digits.isdigit() or len(digits) > len("9" * 18):
             raise claude.Invalid(f"not a memory id: {item!r}")
-        found.append(int(digits))
-    return Verdict(cast(str, name), tuple(found))
+        (planned if text.startswith(PLANNED_PREFIX) else found).append(int(digits))
+    return Verdict(cast(str, name), tuple(found), tuple(planned))
 
 
-def reconcile_message(lesson: Lesson, candidates: list[Memory]) -> str:
+def _line(name: str, kind: str, title: str, summary: str) -> str:
+    return f"{name} {kind}: {one_line(title, TITLE_CHARS)} - {one_line(summary, SUMMARY_CHARS)}"
+
+
+def reconcile_message(lesson: Lesson, candidates: list[Memory], planned: dict[int, Draft]) -> str:
     draft = "\n".join(
         [f"kind: {lesson.kind}", f"title: {lesson.title}", f"summary: {lesson.summary}", "body:", lesson.body]
     )
     lines = "\n".join(
-        f"bog:{m.id} {m.kind}: {one_line(m.title, TITLE_CHARS)} - {one_line(m.summary, SUMMARY_CHARS)}"
-        for m in candidates
+        [_line(f"bog:{m.id}", m.kind, m.title, m.summary) for m in candidates]
+        + [_line(f"{PLANNED_PREFIX}{n}", d.kind, d.title, d.summary) for n, d in planned.items()]
     )
     return f"<draft>\n{neutralize(draft)}\n</draft>\n\n<candidates>\n{neutralize(lines)}\n</candidates>\n"
 
 
-def _plan(verdict: Verdict, candidates: list[Memory], provenance: Provenance, created: datetime) -> Plan | None:
-    """What the reconcile rules make of the verdict; None for a duplicate."""
+def _plan(
+    verdict: Verdict, candidates: list[Memory], planned: dict[int, Plan], provenance: Provenance, created: datetime
+) -> Plan | None:
+    """What the reconcile rules make of the verdict; None for a duplicate.
+    A lesson replacing planned ones takes over their targets and contradictions."""
     by_id = {m.id: m for m in candidates}
-    if verdict.name == NEW or not verdict.ids or any(i not in by_id for i in verdict.ids):
+    named = verdict.ids or verdict.planned
+    if verdict.name == NEW or not named or any(i not in by_id for i in verdict.ids):
+        return Plan()
+    if any(n not in planned for n in verdict.planned):
         return Plan()
     if verdict.name == DUPLICATE:
         return None
     if verdict.name == CONTRADICTS:
+        # A planned lesson has no id yet to record against.
         return Plan(contradicts=verdict.ids)
     if not provenance.may_supersede:
         return Plan()
-    others = tuple(i for i in verdict.ids if by_id[i].layer != EXTRACTED_LAYER)
+    replaced = [planned[n] for n in verdict.planned]
+    others = [i for i in verdict.ids if by_id[i].layer != EXTRACTED_LAYER]
     older = [i for i in verdict.ids if by_id[i].layer == EXTRACTED_LAYER and by_id[i].created < created]
-    return Plan(older[0] if older else None, others + tuple(older[1:]))
+    targets = list(dict.fromkeys(older + [p.target for p in replaced if p.target is not None]))
+    contradicts = others + targets[1:] + [i for p in replaced for i in p.contradicts]
+    return Plan(targets[0] if targets else None, tuple(dict.fromkeys(contradicts)), verdict.planned)
 
 
 # --- the run ------------------------------------------------------------------
@@ -605,8 +628,9 @@ def _reconciled(
         lessons += _ask(prompt.text, draft_message(scope, known, text, part, len(chunks)), parse_lessons, settings, out)
     cited = {item.uuid: item.cited for item in span.items}
     generation = state.generation(store.root)
-    planned: list[tuple[Draft, Plan]] = []
-    for lesson in lessons:
+    # Numbered by the lesson's place in the draft, so a number names one lesson for good.
+    planned: dict[int, tuple[Draft, Plan]] = {}
+    for number, lesson in enumerate(lessons, 1):
         provenance = derive([cited[u] for u in lesson.cites]) if all(u in cited for u in lesson.cites) else None
         if provenance is None:
             out.dropped += 1
@@ -616,14 +640,18 @@ def _reconciled(
         query = " ".join([lesson.title, lesson.summary, *lesson.tags])
         candidates = [hit.memory for hit in store.search(query, at=span.end_at, limit=CANDIDATES)]
         plan: Plan | None = Plan()
-        if candidates:
-            verdict = _ask(reconciler.text, reconcile_message(lesson, candidates), parse_verdict, settings, out)
-            plan = _plan(verdict, candidates, provenance, span.end_at)
+        if candidates or planned:
+            message = reconcile_message(lesson, candidates, {n: d for n, (d, _) in planned.items()})
+            verdict = _ask(reconciler.text, message, parse_verdict, settings, out)
+            plan = _plan(verdict, candidates, {n: p for n, (_, p) in planned.items()}, provenance, span.end_at)
         if plan is None:
             out.duplicates += 1
-        else:
-            planned.append((draft, plan))
-    return planned
+            continue
+        for n in plan.replaces:
+            del planned[n]
+            out.duplicates += 1
+        planned[number] = (draft, plan)
+    return list(planned.values())
 
 
 def _write(store: Store, draft: Draft, plan: Plan, now: datetime) -> Memory:
