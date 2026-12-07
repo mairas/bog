@@ -1028,11 +1028,18 @@ def test_a_turn_added_during_a_rebuild_is_left_to_the_plain_run(
 def drop(how: str, fixture: Fixture, projects: Path) -> str:
     """Take session A out of the rebuild; the reason the run gives."""
     path = next(projects.glob(f"*/{SID_A}.jsonl"))
+    if how == "excluded":
+        path.write_text(path.read_text().replace('"entrypoint": "cli"', '"entrypoint": "sdk-cli"'))
+        return "its transcript is excluded: non-interactive-entrypoint"
+    if how == "rewritten":
+        lines = path.read_text().splitlines(keepends=True)
+        path.write_text("".join(lines[: next(i for i, line in enumerate(lines) if fixture.a1_end in line) + 1]))
+        return "its transcript no longer holds the entry the rebuild planned to end at"
     path.unlink()
     return "its transcript is gone"
 
 
-@pytest.mark.parametrize("how", ["gone"])
+@pytest.mark.parametrize("how", ["gone", "excluded", "rewritten"])
 def test_a_transcript_dropped_part_way_keeps_what_the_rebuild_did_not_redo(
     fixture: Fixture,
     store: Store,
