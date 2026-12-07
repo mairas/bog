@@ -53,7 +53,7 @@ from __future__ import annotations
 import fnmatch
 import re
 import shlex
-from collections.abc import Callable
+from collections.abc import Callable, Collection
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -806,14 +806,16 @@ def reconciled(
     settings: Config,
     drafts: Callable[[], Drafts],
     out: Outcome,
+    hide: Collection[int] = (),
 ) -> list[tuple[Draft, Plan]]:
-    """The span's lessons, drafted by `drafts` unless the span has no items, then reconciled."""
+    """The span's lessons, drafted by `drafts` unless the span has no items,
+    then reconciled against the store but the memories in `hide`."""
     if not span.items:
         return []
     found = drafts()
     out.made += found.made
     out.dropped += found.dropped
-    return reconcile(store, span, session, scope, settings, found.lessons, out)
+    return reconcile(store, span, session, scope, settings, found.lessons, out, hide)
 
 
 def _ask(system: str, message: str, parse: Callable[[str], T], settings: Config, made: list[claude.Call]) -> T:
@@ -853,10 +855,11 @@ def reconcile(
     settings: Config,
     lessons: list[Lesson],
     out: Outcome,
+    hide: Collection[int] = (),
 ) -> list[tuple[Draft, Plan]]:
     """One reconcile call per lesson, each against the store as of the span's
-    end and the lessons already planned for the span, before anything is
-    written."""
+    end, but the memories in `hide`, and the lessons already planned for the
+    span, before anything is written."""
     registry = store.root / STATE_DIR / REGISTRY_FILE
     prompt, reconciler = bundled(DRAFT_PROMPT, registry), bundled(RECONCILE_PROMPT, registry)
     cited = {item.uuid: item.cited for item in span.items}
@@ -871,7 +874,7 @@ def reconcile(
         lesson_scope = _scope(lesson, provenance, scope, store.never_store)
         drafted = _draft(lesson, provenance, lesson_scope, span, session, generation, prompt, store.never_store)
         query = " ".join([lesson.title, lesson.summary, *lesson.tags])
-        candidates = [hit.memory for hit in store.search(query, at=span.end_at, limit=CANDIDATES)]
+        candidates = [hit.memory for hit in store.search(query, at=span.end_at, limit=CANDIDATES, hide=hide)]
         plan: Plan | None = Plan()
         if candidates or planned:
             message = reconcile_message(lesson, candidates, {n: d for n, (d, _) in planned.items()})

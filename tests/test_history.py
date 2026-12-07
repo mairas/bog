@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import re
 from collections.abc import Iterator
+from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -149,6 +150,7 @@ def run(
     workers: int = history.DEFAULT_WORKERS,
     max_units: int | None = None,
     dry_run: bool = False,
+    rebuild: bool = False,
 ) -> int:
     return history.run(
         store,
@@ -159,6 +161,7 @@ def run(
         workers=workers,
         max_units=max_units,
         dry_run=dry_run,
+        rebuild=rebuild,
     )
 
 
@@ -616,3 +619,551 @@ def test_the_command_names_a_malformed_older_line(
     assert cli.main(argv) == 1
     assert "line 1" in capsys.readouterr().err
     assert claude_stub.calls() == []
+
+
+# --- the rebuild --------------------------------------------------------------
+
+GONE_SID = "dddddddd-1111-2222-3333-444444444444"
+EARLY = parse_time("2026-03-01T09:00:00Z")
+# Every lesson and memory shares the word, so every reconcile sees every memory it may.
+FIRST = {"alpha-one": "Mooring anchors drag", "older-one": "Mooring bilge clogs", "bravo-one": "Mooring halyards chafe"}
+SECOND = {"alpha-one": "Mooring anchor holds", "older-one": "Mooring pump clogs", "bravo-one": "Mooring sheave wears"}
+
+
+def generation_replies(fixture: Fixture, titles: dict[str, str]) -> list[tuple[str, str | dict[str, object]]]:
+    cites = {
+        "alpha-one": fixture.a1,
+        "alpha-two": uuid_of(fixture.a, "alpha-two"),
+        "older-one": "o1",
+        "bravo-one": uuid_of(fixture.b, "bravo-one"),
+    }
+    over = {k: drafted(lesson(title, [cites[k]])) for k, title in titles.items()}
+    return [("<draft>", verdict("new")), *fixture.replies(**over)]
+
+
+@dataclass
+class Layers:
+    """The store before a rebuild: the first generation, a superseded lesson
+    among it, a lesson of a session whose transcript is gone, and an
+    explicit, an imported and a summary memory."""
+
+    first: list[Memory]
+    superseded: Memory
+    kept: Memory
+    others: list[Memory]
+
+    @property
+    def retired(self) -> list[Memory]:
+        return [*self.first, self.superseded]
+
+
+def first_generation(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    titles: dict[str, str] = FIRST,
+) -> Layers:
+    others = [
+        store.save(Draft("learning", "Mooring explicit note", "lines", created=EARLY), now),
+        store.save(
+            Draft("learning", "Mooring imported note", "lines", created=EARLY, source={"type": "imported"}), now
+        ),
+        store.save(
+            Draft(
+                "summary",
+                "Mooring session summary",
+                "lines",
+                created=EARLY,
+                source={"type": "summary", "session": SID_A, "through": fixture.a_end},
+            ),
+            now,
+        ),
+    ]
+    kept = store.save(
+        Draft(
+            "learning",
+            "Mooring lines stretch",
+            "lines",
+            created=EARLY,
+            source={"type": "extracted", "session": GONE_SID, "span_end": "gone-1", "generation": "1"},
+        ),
+        now,
+    )
+    claude_stub.queue_keyed(*generation_replies(fixture, titles))
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    first = [m for m in extracted(store) if m.id != kept.id]
+    anchors = next(m for m in first if m.title == FIRST["alpha-one"])
+    source = dict(anchors.source)
+    head = store.supersede(
+        anchors.id,
+        Draft("learning", "Mooring anchors drag in mud", "mud", created=anchors.created, source=source),
+        now,
+    )
+    first = [head if m.id == anchors.id else m for m in first]
+    superseded = store.get(anchors.id)
+    assert superseded is not None
+    return Layers(first, superseded, kept, others)
+
+
+def files(root: Path, memories: list[Memory]) -> dict[int, bytes]:
+    found = {m.id: next(root.glob(f"*/*/{m.id}-*.md")) for m in memories}
+    return {i: p.read_bytes() for i, p in found.items()}
+
+
+def reconciles(claude_stub: StubClaude) -> list[str]:
+    return [stdin for c in claude_stub.calls() if (stdin := cast(str, c["stdin"])).startswith("<draft>")]
+
+
+def test_a_rebuild_writes_a_new_generation_and_retires_the_one_before(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+    before = files(store.root, [*layers.others, *layers.retired])
+    capsys.readouterr()
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, older_file=fixture.older, rebuild=True) == 0
+    new = [m for m in extracted(store) if m.id != layers.kept.id]
+    assert [m.title for m in new] == [SECOND[k] for k in ("alpha-one", "older-one", "bravo-one")]
+    assert {m.source["generation"] for m in new} == {"2"}
+    assert min(m.id for m in new) > max(m.id for m in [*layers.retired, *layers.others, layers.kept])
+    for memory in layers.retired:
+        assert store.get(memory.id) is None
+        assert [p.parent for p in store.root.glob(f"*/*/{memory.id}-*.md")] == [store.root / "retired" / memory.kind]
+    assert files(store.root, layers.retired) == {m.id: before[m.id] for m in layers.retired}
+    assert files(store.root, layers.others) == {m.id: before[m.id] for m in layers.others}
+    assert store.head(layers.kept.id) == layers.kept
+    assert state.generation(store.root) == 2 and state.rebuilding(store.root) is None
+    out = capsys.readouterr().out
+    assert "rebuild: generation 2 started" in out
+    assert "rebuild: retired 4, kept 1 whose source is gone" in out
+    assert "rebuild: generation 2 finished" in out
+
+
+def test_retired_memories_leave_every_read_and_the_id_counter_stays_above_them(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    run(store, projects, now, older_file=fixture.older, rebuild=True)
+    retired = {m.id for m in layers.retired}
+    assert retired.isdisjoint(h.memory.id for h in store.search("mooring", limit=50))
+    assert retired.isdisjoint(m.id for m in store.memories())
+    assert retired.isdisjoint(m.id for m in store.history("learning"))
+    held = len(store.memories())
+    assert (store.status().memories, store.reindex()) == (held, held)
+    assert retired.isdisjoint(h.memory.id for h in store.search("mooring", limit=50))
+    on_disk = [int(p.name.split("-")[0]) for p in store.root.glob("*/*/*.md")]
+    assert int((store.root / "state" / "counter").read_text()) > max(on_disk)
+
+
+def test_reconcile_in_a_rebuild_sees_every_memory_but_the_generation_it_replaces(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    run(store, projects, now, older_file=fixture.older, rebuild=True)
+    seen = "\n".join(reconciles(claude_stub))
+    assert reconciles(claude_stub)
+    for memory in layers.retired:
+        assert f"bog:{memory.id} " not in seen
+    for memory in [*layers.others, layers.kept]:
+        assert f"bog:{memory.id} " in seen
+
+
+def test_a_rebuild_without_the_older_file_keeps_the_older_lessons(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+    bilge = next(m for m in layers.first if m.title == FIRST["older-one"])
+    capsys.readouterr()
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, rebuild=True) == 0
+    assert store.head(bilge.id) == bilge and bilge.source["generation"] == "1"
+    assert "rebuild: retired 3, kept 2 whose source is gone" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("again", [False, True])
+def test_a_capped_rebuild_continues_at_its_generation(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+    again: bool,
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, older_file=fixture.older, rebuild=True, max_units=2) == 0
+    assert state.rebuilding(store.root) is not None
+    capsys.readouterr()
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, older_file=fixture.older, rebuild=again) == 0
+    assert sorted(drafts_made(claude_stub)) == ["alpha-two", "bravo-one"]
+    out = capsys.readouterr().out
+    assert "rebuild: generation 2 continuing" in out and "rebuild: generation 2 finished" in out
+    assert state.generation(store.root) == 2 and state.rebuilding(store.root) is None
+    new = [m for m in extracted(store) if m.id != layers.kept.id]
+    assert sorted(m.title for m in new) == sorted(SECOND.values())
+    assert all(store.get(m.id) is None for m in layers.retired)
+
+
+def test_a_crash_before_a_session_is_retired_is_finished_by_the_next_run(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+
+    def crash(self: Store, memory_ids: object) -> int:
+        raise RuntimeError("killed")
+
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    # A context of its own: undoing the whole monkeypatch would take the stub off PATH too.
+    with monkeypatch.context() as patched, pytest.raises(RuntimeError, match="killed"):
+        patched.setattr(Store, "retire", crash)
+        run(store, projects, now, older_file=fixture.older, rebuild=True)
+    # The first unit and the older session's only one were written before its retire.
+    assert len([m for m in extracted(store) if m.source.get("generation") == "2"]) == 2
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    assert len([m for m in extracted(store) if m.source.get("generation") == "2"]) == 3
+    assert all(store.get(m.id) is None for m in layers.retired)
+    assert state.rebuilding(store.root) is None
+
+
+def test_a_quota_abort_in_a_rebuild_pauses_and_the_resumed_run_keeps_the_generation(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+    replies = generation_replies(fixture, SECOND)
+    claude_stub.queue_keyed(*[(k, QUOTA_REPLY if k == "bravo-one" else r) for k, r in replies])
+    assert run(store, projects, now, older_file=fixture.older, rebuild=True) == 1
+    until = failures.paused_until(store.root, now)
+    assert until is not None
+    assert state.rebuilding(store.root) == state.Rebuild(2, now)
+    halyards = next(m for m in layers.first if m.title == FIRST["bravo-one"])
+    assert store.head(halyards.id) == halyards
+    claude_stub.queue_keyed(*replies)
+    assert run(store, projects, until + timedelta(seconds=1), older_file=fixture.older) == 0
+    assert state.generation(store.root) == 2 and state.rebuilding(store.root) is None
+    assert store.get(halyards.id) is None
+
+
+def test_a_rebuild_refuses_to_start_while_paused(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    failures.pause(store.root, now, "usage limit reached")
+    assert run(store, projects, now, rebuild=True) == 1
+    assert state.generation(store.root) == 1 and state.rebuilding(store.root) is None
+    assert claude_stub.calls() == []
+
+
+def test_a_failed_unit_holds_its_session_and_the_rebuild_open(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+    replies = generation_replies(fixture, SECOND)
+    claude_stub.queue_keyed(*[(k, "not json" if k == "alpha-one" else r) for k, r in replies])
+    assert run(store, projects, now, older_file=fixture.older, rebuild=True) == 1
+    assert SID_A in [f.unit for f in failures.outstanding(store.root)]
+    anchors = next(m for m in layers.first if m.source["session"] == SID_A)
+    assert store.head(anchors.id) == anchors
+    assert state.rebuilding(store.root) is not None
+    claude_stub.queue_keyed(*replies)
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    assert sorted(drafts_made(claude_stub)) == ["alpha-one", "alpha-two"]
+    assert store.get(anchors.id) is None and state.rebuilding(store.root) is None
+    assert SID_A not in [f.unit for f in failures.outstanding(store.root)]
+
+
+def test_a_rebuild_moves_a_watermark_behind_it_and_never_one_ahead(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    state.save_span(store.root, SID_A, state.SpanState(through=fixture.a_end))
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, rebuild=True, max_units=1) == 0
+    assert state.load_span(store.root, SID_A).through == fixture.a_end
+    assert state.load_span(store.root, SID_B).through is None
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now) == 0
+    assert state.load_span(store.root, SID_B).through == fixture.b_end
+    assert state.load_span(store.root, SID_A).through == fixture.a_end
+    # A live run after the rebuild finds nothing left.
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now) == 0 and claude_stub.calls() == []
+
+
+def test_a_rebuild_dry_run_changes_nothing_and_counts_what_it_would_do(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    first_generation(fixture, store, projects, now, claude_stub)
+    capsys.readouterr()
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    before = snapshot(store.root)
+    assert run(store, projects, now, older_file=fixture.older, rebuild=True, dry_run=True) == 0
+    assert claude_stub.calls() == [] and snapshot(store.root) == before
+    out = capsys.readouterr().out
+    assert "rebuild: generation 2 would start" in out
+    assert "transcripts: 3 pending, 0 done, 2 sessions" in out
+    assert "older sessions: 1 pending, 0 done, 1 session" in out
+    assert "rebuild: would retire 4, keep 1 whose source is gone" in out
+
+
+def test_a_dry_run_during_a_rebuild_counts_what_is_left(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    first_generation(fixture, store, projects, now, claude_stub)
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    run(store, projects, now, older_file=fixture.older, rebuild=True, max_units=2)
+    capsys.readouterr()
+    before = snapshot(store.root)
+    assert run(store, projects, now, older_file=fixture.older, dry_run=True) == 0
+    assert snapshot(store.root) == before
+    out = capsys.readouterr().out
+    assert "rebuild: generation 2 in progress" in out
+    assert "transcripts: 2 pending, 1 done, 2 sessions" in out
+    assert "older sessions: 0 pending, 1 done, 0 sessions" in out
+    # The older session is retired; the transcripts' three lessons wait for their sessions.
+    assert "rebuild: would retire 3, keep 1 whose source is gone" in out
+
+
+def test_a_rebuild_of_an_empty_history_finishes_at_once(
+    store: Store, projects: Path, now: datetime, claude_stub: StubClaude, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert run(store, projects, now, rebuild=True) == 0
+    out = capsys.readouterr().out
+    assert "rebuild: generation 2 started" in out and "rebuild: generation 2 finished" in out
+    assert state.rebuilding(store.root) is None and claude_stub.calls() == []
+
+
+def test_the_command_runs_a_rebuild_dry_run(
+    fixture: Fixture, work: Path, projects: Path, claude_stub: StubClaude, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["--root", str(work / "store"), "extract-history", "--projects", str(projects), "--rebuild", "--dry-run"]
+    assert cli.main(argv) == 0
+    assert "rebuild: generation 2 would start" in capsys.readouterr().out
+    assert claude_stub.calls() == [] and not (work / "store" / "state" / state.REBUILD_FILE).exists()
+
+
+# --- the rebuild's plan -------------------------------------------------------
+
+
+def test_a_rebuild_planned_with_older_sessions_refuses_to_go_on_without_them(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    run(store, projects, now, older_file=fixture.older, rebuild=True, max_units=1)
+    capsys.readouterr()
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now) == 1
+    assert claude_stub.calls() == []
+    assert f"--older file holding {OLDER_SID}" in capsys.readouterr().err
+    assert state.rebuilding(store.root) is not None
+    bilge = next(m for m in layers.first if m.title == FIRST["older-one"])
+    assert store.head(bilge.id) == bilge
+
+
+def test_a_turn_added_during_a_rebuild_is_left_to_the_plain_run(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    # One span per session: a later turn would move the span's end.
+    settings = config.Config()
+    claude_stub.queue_keyed(*fixture.replies())
+    run(store, projects, now, older_file=fixture.older, settings=settings)
+    claude_stub.queue_keyed(("<draft>", verdict("new")), *fixture.replies())
+    run(store, projects, now, older_file=fixture.older, settings=settings, rebuild=True, max_units=2)
+    second = [m.title for m in extracted(store) if m.source["generation"] == "2"]
+    assert second == ["Bilge clogs", "Halyards chafe"]
+    b_end = fixture.b_end
+    fixture.b.clock += timedelta(hours=3)
+    fixture.b.prompt("bravo-two: the winch grinds")
+    fixture.b.text("Grease the winch.")
+    save(projects, fixture.b)
+    replies = [("<draft>", verdict("new")), *fixture.replies()]
+    replies.insert(1, ("bravo-two", drafted(lesson("Winches grind", [uuid_of(fixture.b, "bravo-two")]))))
+    claude_stub.queue_keyed(*replies)
+    assert run(store, projects, now, older_file=fixture.older, settings=settings) == 0
+    assert state.rebuilding(store.root) is None
+    stdins = [cast(str, c["stdin"]) for c in claude_stub.calls() if "<span" in cast(str, c["stdin"])]
+    assert len(stdins) == 1 and "alpha-one" in stdins[0]
+    assert [m.title for m in extracted(store) if m.title == "Halyards chafe"] == ["Halyards chafe"]
+    assert state.load_span(store.root, SID_B).through == b_end
+    claude_stub.queue_keyed(*replies)
+    assert run(store, projects, now, older_file=fixture.older, settings=settings) == 0
+    assert "Winches grind" in [m.title for m in extracted(store)]
+
+
+def drop(how: str, fixture: Fixture, projects: Path) -> str:
+    """Take session A out of the rebuild; the reason the run gives."""
+    path = next(projects.glob(f"*/{SID_A}.jsonl"))
+    if how == "excluded":
+        path.write_text(path.read_text().replace('"entrypoint": "cli"', '"entrypoint": "sdk-cli"'))
+        return "its transcript is excluded: non-interactive-entrypoint"
+    if how == "rewritten":
+        lines = path.read_text().splitlines(keepends=True)
+        path.write_text("".join(lines[: next(i for i, line in enumerate(lines) if fixture.a1_end in line) + 1]))
+        return "its transcript no longer holds the entry the rebuild planned to end at"
+    path.unlink()
+    return "its transcript is gone"
+
+
+@pytest.mark.parametrize("how", ["gone", "excluded", "rewritten"])
+def test_a_transcript_dropped_part_way_keeps_what_the_rebuild_did_not_redo(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+    how: str,
+) -> None:
+    layers = first_generation(
+        fixture, store, projects, now, claude_stub, {**FIRST, "alpha-two": "Mooring thanks noted"}
+    )
+    thanks = next(m for m in layers.first if m.title == "Mooring thanks noted")
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    run(store, projects, now, older_file=fixture.older, rebuild=True, max_units=1)
+    written = [m for m in extracted(store) if m.source["generation"] == "2"]
+    assert [m.source["session"] for m in written] == [SID_A]
+    reason = drop(how, fixture, projects)
+    capsys.readouterr()
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    # The redone span's lessons replace the earlier ones; the span not redone keeps its own.
+    assert store.head(written[0].id) == written[0]
+    assert all(store.get(m.id) is None for m in layers.retired if m.source["span_end"] == fixture.a1_end)
+    assert store.head(thanks.id) == thanks
+    out = capsys.readouterr().out
+    assert f"rebuild: dropped {SID_A}: {reason}" in out
+    assert "rebuild: retired 4, kept 2 whose source is gone" in out
+    assert "rebuild: generation 2 finished" in out
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, older_file=fixture.older) == 0 and claude_stub.calls() == []
+
+
+def test_a_transcript_dropped_after_a_unit_with_no_lessons_retires_what_it_redid(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    layers = first_generation(
+        fixture, store, projects, now, claude_stub, {**FIRST, "alpha-two": "Mooring thanks noted"}
+    )
+    thanks = next(m for m in layers.first if m.title == "Mooring thanks noted")
+    replies = [(k, NO_LESSONS if k == "alpha-one" else r) for k, r in generation_replies(fixture, SECOND)]
+    claude_stub.queue_keyed(*replies)
+    run(store, projects, now, older_file=fixture.older, rebuild=True, max_units=1)
+    # Only the done file knows the unit was redone: it wrote no memory.
+    assert [m for m in extracted(store) if m.source["generation"] == "2"] == []
+    drop("gone", fixture, projects)
+    capsys.readouterr()
+    claude_stub.queue_keyed(*replies)
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    assert all(store.get(m.id) is None for m in layers.retired if m.source["span_end"] == fixture.a1_end)
+    assert store.head(thanks.id) == thanks
+    assert "rebuild: retired 4, kept 2 whose source is gone" in capsys.readouterr().out
+
+
+def test_a_transcript_deleted_after_its_rebuild_finished_keeps_its_new_lessons(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    run(store, projects, now, older_file=fixture.older, rebuild=True, max_units=3)
+    halyards = next(m for m in layers.first if m.source["session"] == SID_B)
+    assert store.get(halyards.id) is None
+    next(projects.glob(f"*/{SID_B}.jsonl")).unlink()
+    capsys.readouterr()
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    assert [m.title for m in extracted(store) if m.source["session"] == SID_B] == [SECOND["bravo-one"]]
+    out = capsys.readouterr().out
+    assert f"rebuild: dropped {SID_B}: its transcript is gone" in out
+    assert "rebuild: retired 2, kept 1 whose source is gone" in out
+
+
+def test_a_kept_memory_superseded_by_a_dropped_sessions_lesson_stays_reachable(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+    replies = generation_replies(fixture, SECOND)
+    claude_stub.queue_keyed((f"title: {SECOND['alpha-one']}", verdict("supersedes", layers.kept.id)), *replies)
+    run(store, projects, now, older_file=fixture.older, rebuild=True, max_units=1)
+    successor = store.head(layers.kept.id)
+    assert successor.title == SECOND["alpha-one"]
+    drop("gone", fixture, projects)
+    claude_stub.queue_keyed(*replies)
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    assert store.head(layers.kept.id) == successor
+    assert successor.id in [m.id for m in store.memories()]
+
+
+def test_a_rebuild_unit_the_store_holds_is_done_without_the_done_file(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    first_generation(fixture, store, projects, now, claude_stub)
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    run(store, projects, now, older_file=fixture.older, rebuild=True, max_units=2)
+    # A stop between a unit's writes and its done line leaves the unit unrecorded.
+    (store.root / "state" / history.REBUILD_DONE_FILE).unlink()
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    assert sorted(drafts_made(claude_stub)) == ["alpha-two", "bravo-one"]
+    assert sorted(m.title for m in extracted(store) if m.source["generation"] == "2") == sorted(SECOND.values())
+
+
+def test_bog_extract_refuses_while_a_rebuild_is_in_progress(
+    fixture: Fixture,
+    work: Path,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = work / "store"
+    state.start_rebuild(root, now)
+    before = snapshot(root)
+    argv = ["--root", str(root), "extract", SID_B, "--projects", str(projects), "--complete"]
+    assert cli.main(argv) == 1
+    assert "rebuild of generation 2 is in progress" in capsys.readouterr().err
+    assert claude_stub.calls() == [] and snapshot(root) == before

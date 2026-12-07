@@ -6,8 +6,14 @@ memory that supersedes the head of the old one's chain; `restore` writes a
 copy of an older memory the same way, so as-of answers never change. A save
 without a target supersedes nothing: it starts a new chain.
 
-Writers hold one flock while they allocate an id, write files and index
-them. Readers never take it: they reconcile the index from the files.
+A rebuild of the extracted layer retires the memories it replaces: their
+files move unchanged from `memories/<kind>/` to `retired/<kind>/`, which
+no search, listing or reindex reads, and their ids are never given again. A
+chain whose next memory was retired ends at the memory before it, which
+stays as it is, not current.
+
+Writers hold one flock while they allocate an id, write, move or index
+files. Readers never take it: they reconcile the index from the files.
 """
 
 from __future__ import annotations
@@ -17,7 +23,7 @@ import os
 import re
 import tempfile
 import warnings
-from collections.abc import Generator, Iterable, Mapping
+from collections.abc import Collection, Generator, Iterable, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
@@ -43,6 +49,9 @@ from bog.store.index import MEMORIES_DIR, SEARCH_LIMIT, FileError, Hit, Index, L
 
 PRIVATE_DIR, PRIVATE_FILE = 0o700, 0o600
 STATE_DIR = "state"
+RETIRED_DIR = "retired"
+# The one layer a rebuild replaces, and so the one that can be retired.
+REBUILT_LAYER = "extracted"
 LOCK_FILE = "store.lock"
 COUNTER_FILE = "counter"
 # A hand edit landing between reading a file and replacing it; past this
@@ -154,9 +163,11 @@ class Store:
         self.index.reconcile()
         return self.index.get(memory_id)
 
-    def search(self, query: str, at: datetime | None = None, limit: int = SEARCH_LIMIT) -> list[Hit]:
+    def search(
+        self, query: str, at: datetime | None = None, limit: int = SEARCH_LIMIT, hide: Collection[int] = ()
+    ) -> list[Hit]:
         self.index.reconcile()
-        return self.index.search(query, at, limit)
+        return self.index.search(query, at, limit, hide)
 
     def ranks(self, query: str, at: datetime | None = None, limit: int = SEARCH_LIMIT) -> dict[int, float]:
         self.index.reconcile()
@@ -246,6 +257,26 @@ class Store:
                 raise StoreError(f"the invalidation time is earlier than its created: {format_time(at)}")
             self._mark_superseded(memory_id, None, at)
             return self.index.get(memory_id)
+
+    def retire(self, memory_ids: Iterable[int]) -> int:
+        """Move extracted memories to `retired/<kind>/`, their files unchanged;
+        the number moved. A memory already gone is skipped, so retiring again
+        moves nothing; any other layer is refused before anything moves."""
+        with self._lock():
+            self.index.reconcile()
+            found = [m for m in (self.index.get(i) for i in dict.fromkeys(memory_ids)) if m is not None]
+            for memory in found:
+                if memory.layer != REBUILT_LAYER:
+                    raise StoreError(f"bog:{memory.id} is not extracted: only the extracted layer is retired")
+            for memory in found:
+                path = self.index.path(memory.id)
+                assert path is not None  # indexed, under the lock
+                directory = self.root / RETIRED_DIR / memory.kind
+                for d in (directory.parent, directory):
+                    d.mkdir(mode=PRIVATE_DIR, exist_ok=True)
+                os.replace(path, directory / path.name)
+                self.index.remove(path)
+            return len(found)
 
     def reserve(self, below: int) -> None:
         """Never allocate an id below this one."""
@@ -369,12 +400,21 @@ class Store:
             if successor_id is None:
                 return memory
             successor = self.index.get(successor_id)
+            if successor is None and self._retired(successor_id):
+                # Its successor was replaced by a rebuild: the chain ends here, not current.
+                return memory
             if successor is None:
                 raise StoreError(f"bog:{memory.id} is superseded by bog:{successor_id}, which does not exist")
             if successor.id in seen:
                 raise StoreError(f"the supersession chain of bog:{memory_id} loops")
             seen.add(successor.id)
             memory = successor
+
+    def _retired(self, memory_id: int) -> bool:
+        return any(
+            p.name == f"{memory_id}.md" or p.name.startswith(f"{memory_id}-")
+            for p in (self.root / RETIRED_DIR).glob(f"*/{memory_id}*.md")
+        )
 
     def _mark_superseded(self, memory_id: int, by: int | None, at: datetime) -> None:
         """Set the supersession fields on the file as it is now, so a hand

@@ -14,7 +14,7 @@ from datetime import UTC, date, datetime
 from functools import partial
 from pathlib import Path
 
-from bog import config, failures, transcripts
+from bog import config, failures, state, transcripts
 from bog.importer import ImportFileError, Result, import_file
 from bog.mask import mask
 from bog.render import written
@@ -127,6 +127,11 @@ def parser() -> argparse.ArgumentParser:
         "--workers", type=transcripts.positive_int, default=4, help="draft calls run at once (default: 4)"
     )
     historic.add_argument("--max-units", type=transcripts.positive_int, metavar="N", help="stop after N spans")
+    historic.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="re-extract every span as a new generation and retire the one before; a rebuild in progress continues",
+    )
     historic.add_argument(
         "--dry-run", action="store_true", help="count the spans by source; make no model call and write nothing"
     )
@@ -299,6 +304,7 @@ def history_command(args: argparse.Namespace, settings: config.Config, store: St
             workers=args.workers,
             max_units=args.max_units,
             dry_run=args.dry_run,
+            rebuild=args.rebuild,
         )
     except older.OlderFileError as e:
         print(f"bog: {e}", file=sys.stderr)
@@ -389,6 +395,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except (ValueError, OSError) as e:
                     print(f"bog: {e}", file=sys.stderr)
                     return 1
+            if args.command == "extract" and (rebuilding := state.rebuilding(root)) is not None:
+                # Only the rebuild writes its generation.
+                print(
+                    f"bog: a rebuild of generation {rebuilding.generation} is in progress;"
+                    " `bog extract-history` continues it",
+                    file=sys.stderr,
+                )
+                return 1
             settings = config.load(root / config.CONFIG_FILE)
             with Store(root, settings.never_store) as store:
                 if args.command == "extract":
