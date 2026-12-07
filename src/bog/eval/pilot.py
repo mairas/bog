@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import random
 import shutil
+import tempfile
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime, timedelta
@@ -400,15 +401,22 @@ def create(
         sample,
     )
     private_dir(runs)
-    private_dir(directory)
-    if config_path.is_file():
-        write_private(directory / CONFIG_FILE, config_path.read_text(encoding="utf-8"))
-    private_dir(directory / STORES)
-    for model in models:
-        scratch = private_dir(directory / STORES / model)
-        if (store / MEMORIES_DIR).is_dir():
-            shutil.copytree(store / MEMORIES_DIR, scratch / MEMORIES_DIR)
-    write_private(directory / MANIFEST, json.dumps(asdict(manifest), indent=1))
+    # Built beside its place and renamed into it whole, so a failed or killed
+    # run leaves no directory that holds no manifest under the run's name.
+    building = Path(tempfile.mkdtemp(prefix=f".{run_id}.", dir=runs))
+    try:
+        if config_path.is_file():
+            write_private(building / CONFIG_FILE, config_path.read_text(encoding="utf-8"))
+        private_dir(building / STORES)
+        for model in models:
+            scratch = private_dir(building / STORES / model)
+            if (store / MEMORIES_DIR).is_dir():
+                shutil.copytree(store / MEMORIES_DIR, scratch / MEMORIES_DIR)
+        write_private(building / MANIFEST, json.dumps(asdict(manifest), indent=1))
+        building.rename(directory)
+    except BaseException:
+        shutil.rmtree(building, ignore_errors=True)
+        raise
     return Pilot(directory, manifest)
 
 

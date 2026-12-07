@@ -478,6 +478,29 @@ def test_pilot_new_names_figures_only(setup: Setup, capsys: pytest.CaptureFixtur
         assert stat.S_IMODE(directory.stat().st_mode) == 0o700
 
 
+def test_a_pilot_new_killed_mid_copy_leaves_no_run_and_blocks_no_later_one(
+    setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    building: list[tuple[Path, int]] = []
+
+    def killed(source: Path, target: Path) -> None:
+        directory = target.parents[2]
+        building.append((directory, stat.S_IMODE(directory.stat().st_mode)))
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(p.shutil, "copytree", killed)
+    with pytest.raises(KeyboardInterrupt):
+        new(setup)
+    monkeypatch.undo()
+    ((temporary, mode),) = building
+    assert temporary.parent == setup.runs and temporary.name != "p1" and mode == 0o700
+    assert not (setup.runs / "p1").exists()
+    # A kill the cleanup did not see leaves the directory behind.
+    temporary.mkdir(mode=0o700)
+    assert new(setup) == EXIT_OK
+    assert opened(setup).manifest.sample and temporary.is_dir()
+
+
 def test_usage_errors(setup: Setup, capsys: pytest.CaptureFixture[str]) -> None:
     assert go(setup, "nope") == EXIT_USAGE
     assert new(setup, "p1") == EXIT_OK
