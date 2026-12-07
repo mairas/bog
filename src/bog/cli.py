@@ -128,6 +128,11 @@ def parser() -> argparse.ArgumentParser:
     )
     historic.add_argument("--max-units", type=transcripts.positive_int, metavar="N", help="stop after N spans")
     historic.add_argument(
+        "--rebuild",
+        action="store_true",
+        help="re-extract every span as a new generation and retire the one before; a rebuild in progress continues",
+    )
+    historic.add_argument(
         "--dry-run", action="store_true", help="count the spans by source; make no model call and write nothing"
     )
     failing = commands.add_parser("failures", help="list the outstanding failures, or clear them")
@@ -299,6 +304,7 @@ def history_command(args: argparse.Namespace, settings: config.Config, store: St
             workers=args.workers,
             max_units=args.max_units,
             dry_run=args.dry_run,
+            rebuild=args.rebuild,
         )
     except older.OlderFileError as e:
         print(f"bog: {e}", file=sys.stderr)
