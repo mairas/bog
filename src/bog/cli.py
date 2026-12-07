@@ -276,7 +276,7 @@ def transcript_of(session: str, projects: Path) -> Path | None:
 
 
 def extract_command(args: argparse.Namespace, settings: config.Config, store: Store) -> int:
-    from bog import claude, extract, failures, sweep
+    from bog import claude, extract, sweep
 
     path = transcript_of(args.session, args.projects)
     if path is None:

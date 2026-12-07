@@ -46,6 +46,11 @@ until its transcript gains an entry, with a failure the user sees. Each memory
 records its span (`source.session` and `source.span_end`), so a rerun
 after a crash between the writes and the watermark finds the span done and
 writes nothing new; an entry extracted under any session counts as done.
+
+`bog extract`, live capture and the sweep run a session's spans one after
+another (`extract_all`); live capture and the sweep record a failed span
+for the user until the session's next success, and an abort against the
+session, pausing background work.
 """
 
 from __future__ import annotations
