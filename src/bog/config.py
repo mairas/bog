@@ -39,6 +39,8 @@ of the wrong shape, is refused with the file and the key named.
     span_chars = 200000               # or its text is this long, at which turn
                                       # boundary it also ends,
     span_minutes = 240                # or its first entry is this old
+    live = false                      # live capture: hooks and the sweep extract
+                                      # as sessions go on; off, nothing does
 """
 
 from __future__ import annotations
@@ -119,6 +121,7 @@ class Extract:
     quiet_minutes: int = DEFAULT_QUIET_MINUTES
     span_chars: int = DEFAULT_SPAN_CHARS
     span_minutes: int = DEFAULT_SPAN_MINUTES
+    live: bool = False
 
 
 @dataclass(frozen=True)
@@ -320,4 +323,7 @@ def _extract(value: object) -> Extract:
         key: _positive_int(table.get(key, getattr(default, key)), f"extract.{key}")
         for key in ("quiet_minutes", "span_chars", "span_minutes")
     }
-    return Extract(skip_tools=_strings(table.get("skip_tools", []), "extract.skip_tools"), **counts)
+    live = table.get("live", default.live)
+    if not isinstance(live, bool):
+        raise ConfigError("extract.live must be true or false")
+    return Extract(skip_tools=_strings(table.get("skip_tools", []), "extract.skip_tools"), live=live, **counts)
