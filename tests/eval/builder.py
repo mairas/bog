@@ -1,5 +1,8 @@
-"""Synthetic transcripts for the harness's tests, shaped like Claude Code's
-jsonl entries, with a clock that advances ten seconds per entry."""
+"""Synthetic transcripts for the harness's and the extractor's tests, shaped
+like Claude Code's jsonl entries, with a clock that advances ten seconds per
+entry. Each entry's parent is the entry before it, as in a session without
+parallel tool calls; `rewind` makes the next entry a sibling of an earlier
+one, as Claude Code's rewind does."""
 
 from __future__ import annotations
 
@@ -27,6 +30,7 @@ class T:
         self.n = 0
         self.tools = 0
         self.messages = 0
+        self.last: str | None = None
 
     def tick(self, by: timedelta = STEP) -> str:
         self.clock += by
@@ -37,6 +41,7 @@ class T:
         e: Entry = {
             "type": kind,
             "uuid": f"e{self.n}",
+            "parentUuid": self.last,
             "timestamp": self.tick(),
             "cwd": self.cwd,
             "gitBranch": "main",
@@ -51,7 +56,14 @@ class T:
 
     def add(self, entry: Entry) -> Entry:
         self.entries.append(entry)
+        uuid = entry.get("uuid")
+        if isinstance(uuid, str):
+            self.last = uuid
         return entry
+
+    def rewind(self, to: str | None) -> None:
+        """The next entry continues from `to`, abandoning what followed it."""
+        self.last = to
 
     def user(self, content: object, **extra: object) -> Entry:
         e = self.base("user")
@@ -126,10 +138,24 @@ class T:
                 "anchorUuid": preserved[0],
                 "tailUuid": preserved[1],
             }
-        b.update({"subtype": "compact_boundary", "content": "Conversation compacted", "compactMetadata": metadata})
+        b.update(
+            {
+                "subtype": "compact_boundary",
+                "content": "Conversation compacted",
+                "compactMetadata": metadata,
+                "parentUuid": None,
+                "logicalParentUuid": b["parentUuid"],
+            }
+        )
         self.add(b)
         self.user(summary, isCompactSummary=True, isVisibleInTranscriptOnly=True)
         return b
+
+    def context(self, text: str, event: str = "UserPromptSubmit") -> Entry:
+        """A hook's additionalContext, as Claude Code records it."""
+        return self.attachment(
+            {"type": "hook_additional_context", "content": [text], "hookName": event, "hookEvent": event}
+        )
 
     def interrupt(self, for_tool_use: bool = False) -> Entry:
         text = "[Request interrupted by user for tool use]" if for_tool_use else "[Request interrupted by user]"

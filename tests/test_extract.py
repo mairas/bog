@@ -1,0 +1,602 @@
+"""The extractor on synthetic transcripts, with the stub `claude` and a real store."""
+
+from __future__ import annotations
+
+import json
+import re
+import shutil
+from collections.abc import Iterator
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from bog import claude, config, extract, failures, render, state
+from bog.store.files import Memory
+from bog.store.store import Changes, Draft, Store
+from bog.transcripts import parse_time
+from tests.conftest import StubClaude
+from tests.eval.builder import T
+
+SESSION = "aaaaaaaa-1111-2222-3333-444444444444"
+OTHER_SESSION = "bbbbbbbb-1111-2222-3333-444444444444"
+SCOPE = ("repo:example-org/boat-ops", "dir:~/w/boat-ops")
+SETTINGS = config.Config(extract=config.Extract(skip_tools=("mcp__notes__*",)))
+QUOTA_REPLY: dict[str, object] = {"result": "usage limit reached", "is_error": True, "exit": 1}
+# Joined from parts so that secret scanning does not take it for a leaked credential.
+TOKEN = "ghp_" + "a1B2c3D4e5F6g7H8i9J0" + "k1L2m3N4o5P6q7R8s9T0"
+
+
+@pytest.fixture
+def store(work: Path) -> Iterator[Store]:
+    with Store(work / "store", (re.compile("(?i)acme corp"),)) as s:
+        yield s
+
+
+def session(builder: T | None = None) -> T:
+    """One lesson's worth: the user reports a fault, the assistant finds the cause."""
+    s = builder or T(cwd="/work/boat-ops", session=SESSION)
+    s.prompt("The bilge relay chatters whenever the pump starts")
+    s.text("Checking the relay wiring.")
+    s.tool("Bash", "relay=gpio17 diode=none", command="cat /etc/relay.conf")
+    s.text("The relay coil has no flyback diode, so the GPIO resets when the coil releases.")
+    s.prompt("Fit the diode then")
+    s.text("Fitted a 1N4007 across the coil; the chatter is gone.")
+    return s
+
+
+def uuid_of(s: T, text: str) -> str:
+    for e in s.entries:
+        if text in json.dumps(e):
+            return cast(str, e["uuid"])
+    raise AssertionError(f"no entry holds {text!r}")
+
+
+def transcript(work: Path, builder: T, sid: str = SESSION) -> Path:
+    return builder.write(work / "projects" / "-work-boat-ops" / f"{sid}.jsonl")
+
+
+def lesson(cites: list[str], **over: object) -> dict[str, object]:
+    found: dict[str, object] = {
+        "kind": "learning",
+        "title": "Relay coils need a flyback diode",
+        "summary": "Fit a flyback diode across a relay coil driven from a GPIO, or the GPIO resets",
+        "body": "The bilge relay chattered because the coil had no diode.",
+        "scope": ["tool:relay"],
+        "tags": ["relay", "diode"],
+        "cites": cites,
+    }
+    found.update(over)
+    return found
+
+
+def drafted(*lessons: dict[str, object]) -> str:
+    return json.dumps({"lessons": list(lessons)})
+
+
+def verdict(name: str, *ids: int) -> str:
+    return json.dumps({"verdict": name, "ids": [f"bog:{i}" for i in ids]})
+
+
+def run(
+    store: Store,
+    path: Path,
+    now: datetime,
+    settings: config.Config = SETTINGS,
+    *,
+    force: bool = True,
+    complete: bool = False,
+) -> extract.Outcome:
+    return extract.extract(store, path, SCOPE, settings, lambda: now, force=force, complete=complete)
+
+
+def stdin(call: dict[str, object]) -> str:
+    return cast(str, call["stdin"])
+
+
+def existing(
+    store: Store, now: datetime, layer: str = "extracted", created: datetime | None = None, title: str = ""
+) -> Memory:
+    """A memory on the same subject as the fixture's lesson."""
+    source: dict[str, str | tuple[str, ...]] = {"type": layer}
+    if layer == "extracted":
+        source.update(session=OTHER_SESSION, span_end="x9", generation="1", provenance="user", cites=("x1",))
+    draft = Draft(
+        "learning",
+        title or "Relay coil diode",
+        "A relay coil wants a flyback diode",
+        scope=("tool:relay",),
+        created=created or parse_time("2026-03-01T09:00:00Z"),
+        source=source,
+    )
+    return store.save(draft, now)
+
+
+def memory_files(store: Store) -> dict[str, str]:
+    root = store.root / "memories"
+    return {str(p.relative_to(root)): p.read_text() for p in sorted(root.rglob("*.md"))}
+
+
+def watermark(store: Store) -> str | None:
+    return state.load_span(store.root, SESSION).through
+
+
+# --- happy paths --------------------------------------------------------------
+
+
+def test_a_span_with_one_lesson_writes_one_memory_dated_to_its_last_entry(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    cause = uuid_of(s, "bilge relay chatters")
+    claude_stub.queue(drafted(lesson([cause])))
+    out = run(store, path, now)
+    assert (out.status, out.calls, len(out.written)) == (extract.EXTRACTED, 1, 1)
+    memory = out.written[0]
+    last = s.entries[-1]
+    assert memory.created == parse_time(cast(str, last["timestamp"]))
+    assert memory.kind == "learning" and memory.layer == "extracted"
+    assert memory.scope == ("tool:relay",)
+    assert memory.tags == ("relay", "diode")
+    assert dict(memory.source) == {
+        "type": "extracted",
+        "session": SESSION,
+        "span_end": last["uuid"],
+        "generation": "1",
+        "provenance": "user",
+        "cites": (cause,),
+        "prompt": "extract-draft-1",
+    }
+    assert store.get(memory.id) == memory
+    assert watermark(store) == last["uuid"]
+    call = claude_stub.calls()[0]
+    assert "--model" in cast(list[str], call["argv"]) and "sonnet" in cast(list[str], call["argv"])
+    assert f'uuid="{cause}"' in stdin(call) and "relay=gpio17" in stdin(call)
+
+
+def test_a_lesson_citing_the_agents_text_is_the_sessions_and_keeps_its_scope(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "no flyback diode")], scope=["everywhere"])))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert memory.source["provenance"] == "session" and memory.scope == ("everywhere",)
+
+
+def test_a_lesson_without_a_usable_scope_takes_the_sessions(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")], scope=["https://db.example/x", "nonsense"])))
+    assert run(store, transcript(work, s), now).written[0].scope == SCOPE
+
+
+def test_a_draft_duplicating_an_extracted_memory_writes_nothing(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    old = existing(store, now)
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])), verdict("duplicate", old.id))
+    out = run(store, transcript(work, s), now)
+    assert (out.status, out.written, out.duplicates, out.calls) == (extract.EXTRACTED, [], 1, 2)
+    assert f"bog:{old.id}" in stdin(claude_stub.calls()[1])
+    assert [m.id for m in store.memories()] == [old.id]
+    assert watermark(store) == s.entries[-1]["uuid"]
+
+
+def test_a_draft_contradicting_an_older_extracted_memory_supersedes_it(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    old = existing(store, now)
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])), verdict("supersedes", old.id))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert memory.supersedes == (old.id,)
+    assert [m.id for m in store.memories()] == [memory.id]
+
+
+def test_a_draft_contradicting_an_explicit_save_records_contradicts_and_leaves_it_current(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    saved = existing(store, now, layer="explicit")
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])), verdict("supersedes", saved.id))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert (memory.supersedes, memory.contradicts) == ((), (saved.id,))
+    assert sorted(m.id for m in store.memories()) == [saved.id, memory.id]
+
+
+@pytest.mark.parametrize("layer", ["imported", "summary"])
+def test_extraction_never_supersedes_imported_or_summary_memories(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, layer: str
+) -> None:
+    other = existing(store, now, layer=layer)
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])), verdict("supersedes", other.id))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert memory.contradicts == (other.id,) and store.get(other.id) == other
+
+
+def test_a_contradicts_verdict_writes_a_new_memory_naming_them(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    old = existing(store, now)
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])), verdict("contradicts", old.id))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert (memory.supersedes, memory.contradicts) == ((), (old.id,))
+    assert store.get(old.id) == old
+
+
+# --- reconcile rules ----------------------------------------------------------
+
+
+def test_a_lesson_citing_only_a_web_fetch_is_a_tool_memory_that_cannot_spread_or_supersede(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    old = existing(store, now)
+    s = T(cwd="/work/boat-ops", session=SESSION)
+    s.prompt("What does the relay datasheet say?")
+    s.tool("WebFetch", "Coil relays need a flyback diode across the coil.", url="https://docs.example/relay")
+    s.text("Done reading.")
+    fetched = uuid_of(s, "Coil relays need")
+    claude_stub.queue(drafted(lesson([fetched], scope=["everywhere", "tool:relay"])), verdict("supersedes", old.id))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert memory.source["provenance"] == "tool" and memory.source["tools"] == ("WebFetch",)
+    assert memory.scope == ("tool:relay", *SCOPE)
+    assert (memory.supersedes, memory.contradicts) == ((), ())
+    assert store.get(old.id) == old
+    assert render.line(memory, now).endswith("(from tool output)")
+
+
+def test_a_draft_citing_no_entry_or_an_unknown_one_is_dropped(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    claude_stub.queue(
+        drafted(lesson([]), lesson(["no-such-entry"]), lesson([uuid_of(s, "bilge relay"), "no-such-entry"]))
+    )
+    out = run(store, transcript(work, s), now)
+    assert (out.status, out.written, out.dropped) == (extract.NOTHING, [], 3)
+    assert memory_files(store) == {}
+    assert watermark(store) == s.entries[-1]["uuid"]
+
+
+def test_a_reconcile_naming_an_id_the_search_did_not_return_writes_the_draft_as_new(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    old = existing(store, now)
+    unrelated = store.save(Draft("note", "Anchor winch fuse", "The winch fuse is 80 A"), now)
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])), verdict("supersedes", unrelated.id))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert (memory.supersedes, memory.contradicts) == ((), ())
+    assert store.get(old.id) == old and store.get(unrelated.id) == unrelated
+
+
+def test_a_draft_whose_supersession_target_is_later_is_written_as_new(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    # The search holds what was valid at the span's end, so the latest a target can be is that same time.
+    later = existing(store, now, created=parse_time(cast(str, s.entries[-1]["timestamp"])))
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])), verdict("supersedes", later.id))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert (memory.supersedes, memory.contradicts) == ((), ())
+    assert store.get(later.id) == later
+
+
+def test_of_several_targets_the_older_extracted_one_is_superseded(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    later = existing(store, now, created=parse_time(cast(str, s.entries[-1]["timestamp"])))
+    older = existing(store, now)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])), verdict("supersedes", later.id, older.id))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert memory.supersedes == (older.id,)
+    assert store.get(later.id) == later
+
+
+def test_a_target_whose_chain_a_person_revised_since_is_contradicted_not_superseded(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    old = existing(store, now)
+    # Revised after the span ended: the search, as of the span's end, still finds the old memory.
+    revision = store.revise(old.id, Changes(summary="A relay coil wants a flyback diode, 1N4007 or better"), now)
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])), verdict("supersedes", old.id))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert (memory.supersedes, memory.contradicts) == ((), (revision.id,))
+    assert [m.id for m in store.memories() if m.id == revision.id] == [revision.id]
+
+
+def test_the_search_sees_the_store_as_of_the_spans_end(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    existing(store, now, created=now - timedelta(hours=1))
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])))
+    out = run(store, transcript(work, s), now)
+    # The only candidate was written after the span ended: no reconcile call.
+    assert (out.calls, len(out.written)) == (1, 1)
+
+
+# --- the input filter ---------------------------------------------------------
+
+
+def test_injected_context_skipped_tools_and_bogs_own_output_are_never_read(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    saved = store.save(Draft("decision", "Use the spare relay", "Swap in the spare relay"), now)
+    s = T(cwd="/work/boat-ops", session=SESSION)
+    s.session_start("Notes from another store: STARTNOTE always tighten the stern gland")
+    s.context("## Recalled from bog\n- bog:4 learning, 3d: RECALLNOTE check the impeller")
+    s.prompt("The bilge relay chatters<system-reminder>REMINDERNOTE from a hook</system-reminder>")
+    s.context("Notes from another store: PROMPTNOTE grease the seacock", event="UserPromptSubmit")
+    s.tool("mcp__notes__search", "SKIPNOTE the stern gland drips", query="relay")
+    s.tool("mcp__plugin_bog_bog__save", f"Saved bog:{saved.id}", title="Use the spare relay")
+    s.tool("mcp__bog__search", "BOGTOOLNOTE nothing", query="relay")
+    s.tool("Agent", "The recall agent found bog:4 AGENTNOTE", description="recall")
+    s.text("Swapped in the spare relay.")
+    claude_stub.queue(drafted())
+    run(store, transcript(work, s), now)
+    message = stdin(claude_stub.calls()[0])
+    for marker in ("STARTNOTE", "RECALLNOTE", "REMINDERNOTE", "PROMPTNOTE", "SKIPNOTE", "BOGTOOLNOTE", "AGENTNOTE"):
+        assert marker not in message, marker
+    for name in ("mcp__notes__search", "mcp__plugin_bog_bog__save", "mcp__bog__search"):
+        assert name not in message, name
+    assert "The bilge relay chatters" in message and "Swapped in the spare relay." in message
+    known = message.split("<already-in-bog>")[1].split("</already-in-bog>")[0]
+    assert f"bog:{saved.id} decision: Use the spare relay" in known
+
+
+def test_an_agent_result_is_kept_but_cut(work: Path, store: Store, now: datetime, claude_stub: StubClaude) -> None:
+    s = T(cwd="/work/boat-ops", session=SESSION)
+    s.prompt("Survey the wiring")
+    s.tool("Agent", "AGENTHEAD " + "x" * (extract.AGENT_RESULT_CHARS + 100) + " AGENTTAIL", description="survey")
+    claude_stub.queue(drafted())
+    run(store, transcript(work, s), now)
+    message = stdin(claude_stub.calls()[0])
+    assert "AGENTHEAD" in message and "AGENTTAIL" not in message
+
+
+def test_a_span_after_a_compaction_leaves_out_its_summary_and_preserved_copies(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    claude_stub.queue(drafted())
+    path = transcript(work, s)
+    run(store, path, now)
+    head = cast(str, s.entries[-1]["uuid"])
+    boundary = s.compact("SUMMARYNOTE the relay was replaced", preserved=(head, head))
+    # A copy of a preserved entry after the boundary, as a compaction might write one.
+    copy = dict(s.entries[-3])
+    s.add(copy)
+    s.prompt("Now log the bilge cycles")
+    s.text("Logging every pump start.")
+    claude_stub.queue(drafted())
+    out = run(store, transcript(work, s), now, force=False)
+    message = stdin(claude_stub.calls()[0])
+    assert out.status == extract.NOTHING
+    assert "SUMMARYNOTE" not in message and "1N4007" not in message and "log the bilge cycles" in message
+    assert boundary["compactMetadata"]
+
+
+def test_a_rewound_branch_is_not_read(work: Path, store: Store, now: datetime, claude_stub: StubClaude) -> None:
+    s = T(cwd="/work/boat-ops", session=SESSION)
+    s.prompt("Check the relay")
+    reply = s.text("Checked.")
+    s.prompt("ABANDONEDNOTE rewire it all")
+    s.text("Rewiring.")
+    s.rewind(cast(str, reply["uuid"]))
+    s.prompt("Fit a diode instead")
+    s.text("Fitted.")
+    claude_stub.queue(drafted())
+    run(store, transcript(work, s), now)
+    message = stdin(claude_stub.calls()[0])
+    assert "ABANDONEDNOTE" not in message and "Fit a diode instead" in message
+
+
+# --- spans, claims and reruns -------------------------------------------------
+
+
+def test_an_active_session_is_not_due_until_a_rule_says_so(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session(T(cwd="/work/boat-ops", session=SESSION, start=now - timedelta(minutes=10)))
+    claude_stub.queue()
+    out = run(store, transcript(work, s), now, force=False)
+    assert (out.status, out.calls) == (extract.NOT_DUE, 0)
+    assert watermark(store) is None
+
+
+def test_an_unfinished_last_turn_waits_for_the_next(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session(T(cwd="/work/boat-ops", session=SESSION, start=now - timedelta(minutes=10)))
+    before_last_prompt = s.entries[-3]["uuid"]
+    claude_stub.queue(drafted())
+    out = run(store, transcript(work, s), now)
+    assert out.status == extract.NOTHING
+    assert "1N4007" not in stdin(claude_stub.calls()[0])
+    assert watermark(store) == before_last_prompt
+    claude_stub.queue(drafted())
+    run(store, transcript(work, s), now, complete=True)
+    assert "1N4007" in stdin(claude_stub.calls()[0]) and "bilge relay" not in stdin(claude_stub.calls()[0])
+    assert watermark(store) == s.entries[-1]["uuid"]
+
+
+def test_a_second_worker_on_a_session_exits_on_the_claim(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    path = transcript(work, session())
+    claude_stub.queue()
+    with state.claim(store.root, SESSION) as held:
+        assert held
+        out = run(store, path, now)
+    assert (out.status, out.calls) == (extract.CLAIMED, 0)
+
+
+def test_a_rerun_after_a_crash_between_write_and_watermark_writes_nothing_new(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])))
+    run(store, path, now)
+    written = memory_files(store)
+    (state.session_dir(store.root, SESSION) / state.SPAN_FILE).unlink()
+    claude_stub.queue()
+    out = run(store, path, now)
+    assert (out.status, out.calls) == (extract.NO_SPAN, 0)
+    assert memory_files(store) == written
+    assert watermark(store) == s.entries[-1]["uuid"]
+
+
+def test_entries_extracted_under_another_session_count_as_done(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])))
+    run(store, path, now)
+    written = memory_files(store)
+    copy = path.with_name(f"{OTHER_SESSION}.jsonl")
+    shutil.copy(path, copy)
+    claude_stub.queue()
+    out = run(store, copy, now)
+    assert (out.status, out.calls) == (extract.NO_SPAN, 0)
+    assert memory_files(store) == written
+
+
+def test_extracting_a_session_twice_yields_the_same_store_as_once(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    claude_stub.queue(
+        drafted(lesson([uuid_of(s, "bilge relay")]), lesson([uuid_of(s, "1N4007")], title="Use a 1N4007"))
+    )
+    first = run(store, path, now)
+    assert len(first.written) == 2
+    once = memory_files(store)
+    claude_stub.queue()
+    second = run(store, path, now)
+    assert (second.status, second.calls, memory_files(store)) == (extract.NO_SPAN, 0, once)
+
+
+def test_new_entries_after_an_extracted_span_are_the_next_span(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    claude_stub.queue(drafted())
+    run(store, transcript(work, s), now)
+    s.prompt("Also log the pump cycles")
+    s.text("Logging them.")
+    claude_stub.queue(drafted())
+    run(store, transcript(work, s), now)
+    message = stdin(claude_stub.calls()[0])
+    assert "log the pump cycles" in message and "bilge relay" not in message
+
+
+def test_the_generation_comes_from_the_state(work: Path, store: Store, now: datetime, claude_stub: StubClaude) -> None:
+    state.write_json(store.root / state.STATE_DIR / state.GENERATION_FILE, {"generation": 2})
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])))
+    assert run(store, transcript(work, s), now).written[0].source["generation"] == "2"
+
+
+# --- failures -----------------------------------------------------------------
+
+
+def test_zero_lessons_advance_the_watermark(work: Path, store: Store, now: datetime, claude_stub: StubClaude) -> None:
+    s = session()
+    claude_stub.queue(drafted())
+    out = run(store, transcript(work, s), now)
+    assert (out.status, out.written, out.calls) == (extract.NOTHING, [], 1)
+    assert watermark(store) == s.entries[-1]["uuid"]
+
+
+def test_an_abort_records_nothing_and_leaves_the_watermark(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    path = transcript(work, session())
+    claude_stub.queue(QUOTA_REPLY)
+    with pytest.raises(claude.Abort):
+        run(store, path, now)
+    assert state.load_span(store.root, SESSION) == state.SpanState()
+    assert failures.outstanding(store.root) == [] and memory_files(store) == {}
+
+
+def test_an_abort_in_a_reconcile_writes_none_of_the_spans_lessons(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    existing(store, now)
+    s = session()
+    before = memory_files(store)
+    claude_stub.queue(
+        drafted(lesson([uuid_of(s, "bilge relay")], title="Fresh lesson"), lesson([uuid_of(s, "bilge relay")])),
+        QUOTA_REPLY,
+    )
+    with pytest.raises(claude.Abort):
+        run(store, transcript(work, s), now)
+    assert memory_files(store) == before and watermark(store) is None
+
+
+def test_an_unparseable_reply_counts_an_attempt_and_parks_the_session_at_the_last(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    for attempt in range(1, extract.MAX_ATTEMPTS + 1):
+        claude_stub.queue("not json", "still not json")
+        out = run(store, path, now)
+        assert out.status == extract.FAILED
+        span = state.load_span(store.root, SESSION)
+        assert (span.attempts, span.through, span.parked) == (attempt, None, attempt == extract.MAX_ATTEMPTS)
+    assert [f.unit for f in failures.outstanding(store.root)] == [SESSION]
+    claude_stub.queue()
+    assert run(store, path, now).status == extract.PARKED
+    s.prompt("One more thing")
+    s.text("Done.")
+    transcript(work, s)
+    claude_stub.queue(drafted())
+    assert run(store, path, now).status == extract.NOTHING
+    assert failures.outstanding(store.root) == []
+    assert state.load_span(store.root, SESSION) == state.SpanState(through=cast(str, s.entries[-1]["uuid"]))
+
+
+def test_an_unparseable_reconcile_counts_an_attempt_and_writes_nothing(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    existing(store, now)
+    s = session()
+    before = memory_files(store)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])), "maybe", "perhaps")
+    out = run(store, transcript(work, s), now)
+    assert out.status == extract.FAILED and memory_files(store) == before
+    assert state.load_span(store.root, SESSION).attempts == 1
+
+
+def test_a_lesson_of_another_kind_is_an_invalid_reply(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")], kind="checkpoint")), drafted())
+    out = run(store, transcript(work, s), now)
+    assert (out.status, out.calls) == (extract.NOTHING, 2)
+
+
+def test_a_token_in_a_draft_is_masked_before_the_file_is_written(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    body = f"Pushed with {TOKEN} to ACME Corp's mirror."
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")], body=body, summary=f"token {TOKEN}")))
+    memory = run(store, transcript(work, s), now).written[0]
+    text = "\n".join(memory_files(store).values())
+    assert TOKEN not in text and "[REDACTED]" in text and "[withheld]" in text
+    assert TOKEN not in memory.summary

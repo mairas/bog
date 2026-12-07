@@ -1,0 +1,626 @@
+"""The extractor: a transcript span turned into lesson memories.
+
+A span is a session's entries after the last one extracted (the watermark)
+up to the last complete turn: the whole tail when the caller knows the
+last turn ended or the session has been quiet, else the entries before
+the latest prompt. Entries a rewind abandoned are not read. The span is
+condensed into entries the model can cite by uuid, leaving out what memory
+systems wrote into the session and nothing a person did not see:
+
+- attachments, which hold every hook's injected context, and the system
+  reminders Claude Code and hooks add to prompts and tool results;
+- meta entries, compaction summaries, and copies of a compaction's
+  preserved entries;
+- the calls and results of bog's own tools and of the tools matching
+  `extract.skip_tools`;
+- any prompt, reply or result carrying a `bog:<id>`.
+
+The memories the span names by `bog:<id>`, explicit saves among them, are
+listed for the model as already held, so they are not drafted again. Agent
+results are kept, cut short; subagent transcripts are not read.
+
+The draft call returns lessons, each citing the entries it rests on; a
+lesson citing none, or an entry outside the span, is dropped. Provenance
+comes from the cited entries (bog.provenance). For each lesson the store is
+searched as of the span's end, and a reconcile call, given the hits, says
+whether it is new, a duplicate, supersedes or contradicts them. The reply
+may name only those hits. Extraction supersedes only an extracted memory
+created before the lesson; against any other memory it would replace, it
+records `contradicts` and leaves that memory current. A tool lesson
+supersedes nothing.
+
+Every model call is made before anything is written, so a failure that
+stops the run (claude.Abort) writes nothing and leaves the watermark. A
+reply that cannot be parsed counts a failed attempt; the fifth parks the
+session until its transcript grows, with a failure the user sees. Each
+memory records its span (`source.session` and `source.span_end`), so a
+rerun after a crash between the writes and the watermark finds the span
+done and writes nothing new; an entry extracted under any session counts
+as done.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import re
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import TypeVar, cast
+
+from bog import claude, failures, state
+from bog.config import Config
+from bog.mask import scrub
+from bog.prompts import REGISTRY_FILE, Prompt, bundled
+from bog.provenance import SESSION, TOOL, USER, Cited, Provenance, derive, narrow
+from bog.scopes import SCOPE_RE, normalize
+from bog.store.files import KINDS, Memory
+from bog.store.store import STATE_DIR, Draft, Store, StoreError
+from bog.transcripts import (
+    CHUNK_TOKEN_BUDGET,
+    Entry,
+    active,
+    blocks,
+    chunk,
+    is_boundary,
+    one_line,
+    parse_time,
+    preserved,
+    prompt_text,
+    read_entries,
+    result_text,
+    strip_reminders,
+    tool_line,
+)
+
+JOB = "extract"
+DRAFT_PROMPT, RECONCILE_PROMPT = "extract-draft", "extract-reconcile"
+EXTRACTED, NOTHING, NO_SPAN, NOT_DUE, CLAIMED, PARKED, FAILED = (
+    "extracted",
+    "nothing",
+    "no-span",
+    "not-due",
+    "claimed",
+    "parked",
+    "failed",
+)
+NEW, DUPLICATE, SUPERSEDES, CONTRADICTS = "new", "duplicate", "supersedes", "contradicts"
+VERDICTS = (NEW, DUPLICATE, SUPERSEDES, CONTRADICTS)
+LESSON_KINDS = ("learning", "decision", "preference")
+# bog's own MCP tools, as a plugin and as a server added by hand.
+BOG_TOOLS = ("mcp__plugin_bog_bog__*", "mcp__bog__*")
+AGENT_TOOLS = ("Agent", "Task")
+# Tool output can be long; a lesson rests on its gist. Starting values for the pilot to tune.
+TOOL_RESULT_CHARS = 2_000
+AGENT_RESULT_CHARS = 4_000
+# Hits the reconcile call sees per lesson.
+CANDIDATES = 8
+# Memories the span names that the draft call is shown.
+KNOWN_LIMIT = 50
+MAX_ATTEMPTS = 5
+# A span chunk is up to 100k tokens; drafting over one can take minutes.
+MODEL_TIMEOUT_S = 600
+TITLE_CHARS = 120
+SUMMARY_CHARS = 300
+ID_RE = re.compile(r"bog:(\d{1,18})(?!\d)")
+# The message's own tags, as they could appear inside transcript text.
+WRAPPER_TAG_RE = re.compile(r"<(/?(?:entry|span|session|already-in-bog|draft|candidates)\b)", re.I)
+MESSAGE_TYPES = ("user", "assistant")
+EXTRACTED_LAYER = "extracted"
+
+Clock = Callable[[], datetime]
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class Item:
+    """One span entry as the model sees it."""
+
+    uuid: str
+    cited: Cited
+    text: str
+
+
+@dataclass
+class Span:
+    entries: list[Entry]  # the span's message entries, in order
+    items: list[Item]
+    known: set[int]  # ids the span names
+    compacted: bool
+
+    @property
+    def end(self) -> str:
+        return cast(str, self.entries[-1]["uuid"])
+
+    @property
+    def end_at(self) -> datetime:
+        return parse_time(cast(str, self.entries[-1]["timestamp"]))
+
+    @property
+    def first_at(self) -> datetime:
+        return parse_time(cast(str, self.entries[0]["timestamp"]))
+
+
+@dataclass(frozen=True)
+class Lesson:
+    kind: str
+    title: str
+    summary: str
+    body: str
+    scope: tuple[str, ...]
+    tags: tuple[str, ...]
+    cites: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Verdict:
+    name: str
+    ids: tuple[int, ...]
+
+
+@dataclass(frozen=True)
+class Plan:
+    """How a lesson is written: the memory it supersedes, and those it contradicts."""
+
+    target: int | None = None
+    contradicts: tuple[int, ...] = ()
+
+
+@dataclass
+class Outcome:
+    status: str
+    detail: str = ""
+    written: list[Memory] = field(default_factory=list[Memory])
+    duplicates: int = 0
+    dropped: int = 0  # lessons citing nothing, or what the span does not hold
+    calls: int = 0
+
+
+# --- reading the span ---------------------------------------------------------
+
+
+def _skipped(name: str, skip: tuple[str, ...]) -> bool:
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in (*BOG_TOOLS, *skip))
+
+
+def _ids(text: str) -> set[int]:
+    return {int(found) for found in ID_RE.findall(text)}
+
+
+def _tool_names(entries: list[Entry]) -> dict[str, str]:
+    names: dict[str, str] = {}
+    for e in entries:
+        for b in blocks(e) if e.get("type") == "assistant" else ():
+            tid, name = b.get("id"), b.get("name")
+            if b.get("type") == "tool_use" and isinstance(tid, str) and isinstance(name, str):
+                names[tid] = name
+    return names
+
+
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _item(entry: Entry, names: dict[str, str], skip: tuple[str, ...]) -> Item | None:
+    """The entry as the model sees it; None for one it does not see."""
+    uuid = entry.get("uuid")
+    if not isinstance(uuid, str):
+        return None
+    if entry.get("type") == "assistant":
+        lines: list[str] = []
+        for b in blocks(entry):
+            text = b.get("text")
+            if b.get("type") == "text" and isinstance(text, str) and text.strip() and not _ids(text):
+                lines.append(text.strip())
+            elif b.get("type") == "tool_use" and not _skipped(str(b.get("name", "")), skip):
+                lines.append(tool_line(b))
+        return Item(uuid, Cited(SESSION), "\n".join(lines)) if lines else None
+    if entry.get("isMeta") or entry.get("isCompactSummary"):
+        return None
+    prompt = prompt_text(entry)
+    if prompt is not None:
+        text = strip_reminders(prompt).strip()
+        return Item(uuid, Cited(USER), text) if text and not _ids(text) else None
+    tools: list[str] = []
+    parts: list[str] = []
+    for b in blocks(entry):
+        if b.get("type") != "tool_result":
+            continue
+        name = names.get(str(b.get("tool_use_id")), "tool")
+        text = strip_reminders(result_text(b)).strip()
+        if _skipped(name, skip) or not text or _ids(text):
+            continue
+        tools.append(name)
+        parts.append(_cut(text, AGENT_RESULT_CHARS if name in AGENT_TOOLS else TOOL_RESULT_CHARS))
+    return Item(uuid, Cited(TOOL, tuple(tools)), "\n".join(parts)) if parts else None
+
+
+def read_span(
+    entries: list[Entry], after: str | None, now: datetime, quiet: timedelta, skip: tuple[str, ...], complete: bool
+) -> Span:
+    """The entries after `after` (by position in the file) up to the last complete turn."""
+    position = {id(e): i for i, e in enumerate(entries)}
+    start = next((i for i, e in enumerate(entries) if after is not None and e.get("uuid") == after), -1)
+    current = [e for e in active(entries) if position[id(e)] > start]
+    messages = [
+        e
+        for e in current
+        if e.get("type") in MESSAGE_TYPES and isinstance(e.get("uuid"), str) and isinstance(e.get("timestamp"), str)
+    ]
+    if messages and not complete and now - parse_time(cast(str, messages[-1]["timestamp"])) < quiet:
+        last_prompt = max((i for i, e in enumerate(messages) if prompt_text(e) is not None), default=0)
+        messages = messages[:last_prompt]
+    if not messages:
+        return Span([], [], set(), False)
+    end = position[id(messages[-1])]
+    inside = [e for e in current if position[id(e)] <= end]
+    names = _tool_names(entries)
+    copies: set[str] = set()
+    items: list[Item] = []
+    known: set[int] = set()
+    for e in inside:
+        if is_boundary(e):
+            copies |= preserved(e)
+            continue
+        if e.get("uuid") in copies:
+            continue
+        known |= _ids(str(e))
+        item = _item(e, names, skip)
+        if item is not None:
+            items.append(item)
+    return Span(messages, items, known, any(is_boundary(e) for e in inside))
+
+
+# --- the draft call -----------------------------------------------------------
+
+
+def neutralize(text: str) -> str:
+    """Keep text from opening or closing the message's sections."""
+    return WRAPPER_TAG_RE.sub(r"&lt;\1", text)
+
+
+def _render(item: Item) -> str:
+    source = item.cited.role if item.cited.role != SESSION else "assistant"
+    tools = f' tool="{", ".join(item.cited.tools)}"' if item.cited.tools else ""
+    return f'<entry uuid="{item.uuid}" from="{source}"{tools}>\n{neutralize(item.text)}\n</entry>'
+
+
+def _turns(items: list[Item]) -> list[str]:
+    """The items grouped into turns, each opening at a prompt, for chunking between them."""
+    turns: list[list[str]] = []
+    for item in items:
+        if item.cited.role == USER or not turns:
+            turns.append([])
+        turns[-1].append(_render(item))
+    return ["\n".join(turn) for turn in turns]
+
+
+def _known_lines(store: Store, known: set[int]) -> str:
+    lines: list[str] = []
+    for memory_id in sorted(known)[-KNOWN_LIMIT:]:
+        memory = store.get(memory_id)
+        if memory is not None:
+            title, summary = one_line(memory.title, TITLE_CHARS), one_line(memory.summary, SUMMARY_CHARS)
+            lines.append(neutralize(f"bog:{memory.id} {memory.kind}: {title} - {summary}"))
+    return "\n".join(lines)
+
+
+def draft_message(scope: tuple[str, ...], known: str, text: str, part: int, parts: int) -> str:
+    return (
+        f"<session>\nThe session's project: {', '.join(scope) or 'none'}\n</session>\n\n"
+        f"<already-in-bog>\n{known}\n</already-in-bog>\n\n"
+        f'<span part="{part} of {parts}">\n{text}</span>\n'
+    )
+
+
+def _strings(value: object, name: str) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in cast(list[object], value)):
+        raise claude.Invalid(f"a lesson's {name} is not a list of strings")
+    return tuple(v.strip() for v in cast(list[str], value) if v.strip())
+
+
+def _text(value: object, name: str) -> str:
+    if not isinstance(value, str):
+        raise claude.Invalid(f"a lesson's {name} is not a string")
+    return value.strip()
+
+
+def parse_lessons(reply: str) -> list[Lesson]:
+    value = claude.reply_object(reply).get("lessons")
+    if not isinstance(value, list):
+        raise claude.Invalid("no lessons list")
+    lessons: list[Lesson] = []
+    for raw in cast(list[object], value):
+        if not isinstance(raw, dict):
+            raise claude.Invalid("a lesson is not an object")
+        data = cast(dict[str, object], raw)
+        kind = data.get("kind")
+        if kind not in LESSON_KINDS:
+            raise claude.Invalid(f"a lesson's kind is not one of {', '.join(LESSON_KINDS)}")
+        title = _text(data.get("title"), "title")
+        if not title:
+            raise claude.Invalid("a lesson has no title")
+        lessons.append(
+            Lesson(
+                kind=cast(str, kind),
+                title=title,
+                summary=_text(data.get("summary", ""), "summary"),
+                body=_text(data.get("body", ""), "body"),
+                scope=_strings(data.get("scope", []), "scope"),
+                tags=_strings(data.get("tags", []), "tags"),
+                cites=_strings(data.get("cites", []), "cites"),
+            )
+        )
+    return lessons
+
+
+# --- the reconcile call -------------------------------------------------------
+
+
+def parse_verdict(reply: str) -> Verdict:
+    data = claude.reply_object(reply)
+    name, ids = data.get("verdict"), data.get("ids", [])
+    if name not in VERDICTS:
+        raise claude.Invalid(f"the verdict is not one of {', '.join(VERDICTS)}")
+    if not isinstance(ids, list):
+        raise claude.Invalid("no ids list")
+    found: list[int] = []
+    for item in cast(list[object], ids):
+        digits = str(item).removeprefix("bog:") if isinstance(item, int | str) and not isinstance(item, bool) else ""
+        if not digits.isascii() or not digits.isdigit() or len(digits) > len("9" * 18):
+            raise claude.Invalid(f"not a memory id: {item!r}")
+        found.append(int(digits))
+    return Verdict(cast(str, name), tuple(found))
+
+
+def reconcile_message(lesson: Lesson, candidates: list[Memory]) -> str:
+    draft = "\n".join(
+        [f"kind: {lesson.kind}", f"title: {lesson.title}", f"summary: {lesson.summary}", "body:", lesson.body]
+    )
+    lines = "\n".join(
+        f"bog:{m.id} {m.kind}: {one_line(m.title, TITLE_CHARS)} - {one_line(m.summary, SUMMARY_CHARS)}"
+        for m in candidates
+    )
+    return f"<draft>\n{neutralize(draft)}\n</draft>\n\n<candidates>\n{neutralize(lines)}\n</candidates>\n"
+
+
+def _plan(verdict: Verdict, candidates: list[Memory], provenance: Provenance, created: datetime) -> Plan | None:
+    """What the reconcile rules make of the verdict; None for a duplicate."""
+    by_id = {m.id: m for m in candidates}
+    if verdict.name == NEW or not verdict.ids or any(i not in by_id for i in verdict.ids):
+        return Plan()
+    if verdict.name == DUPLICATE:
+        return None
+    if verdict.name == CONTRADICTS:
+        return Plan(contradicts=verdict.ids)
+    if not provenance.may_supersede:
+        return Plan()
+    others = tuple(i for i in verdict.ids if by_id[i].layer != EXTRACTED_LAYER)
+    older = [i for i in verdict.ids if by_id[i].layer == EXTRACTED_LAYER and by_id[i].created < created]
+    return Plan(older[0] if older else None, others + tuple(older[1:]))
+
+
+# --- the run ------------------------------------------------------------------
+
+
+def _scope(lesson: Lesson, provenance: Provenance, session_scope: tuple[str, ...]) -> tuple[str, ...]:
+    """The lesson's scopes that fit a shape, the session's when none does."""
+    proposed: list[str] = []
+    for s in (normalize(s) for s in lesson.scope):
+        if SCOPE_RE.fullmatch(s) and scrub(s, ()) == s and s not in proposed:
+            proposed.append(s)
+    return narrow(tuple(proposed), provenance, session_scope) or session_scope
+
+
+def _draft(
+    lesson: Lesson,
+    provenance: Provenance,
+    scope: tuple[str, ...],
+    span: Span,
+    session: str,
+    generation: int,
+    prompt: Prompt,
+    never_store: tuple[re.Pattern[str], ...],
+) -> Draft:
+    # Masked before the lines are cut, so a cut cannot leave half a credential.
+    title, summary = scrub(lesson.title, never_store), scrub(lesson.summary or lesson.title, never_store)
+    source: dict[str, str | tuple[str, ...]] = {
+        "type": EXTRACTED_LAYER,
+        "session": session,
+        "span_end": span.end,
+        "generation": str(generation),
+        "provenance": provenance.kind,
+        "cites": lesson.cites,
+        "prompt": prompt.version,
+    }
+    if provenance.kind == TOOL:
+        source["tools"] = provenance.tools
+    return Draft(
+        kind=lesson.kind,
+        title=one_line(title, TITLE_CHARS),
+        summary=one_line(summary, SUMMARY_CHARS),
+        body=lesson.body,
+        scope=scope,
+        tags=lesson.tags,
+        created=span.end_at,
+        source=source,
+    )
+
+
+def extracted_ends(store: Store) -> set[str]:
+    """The last entry of every span the store holds extracted memories from, under any session."""
+    ends: set[str] = set()
+    for kind in KINDS:
+        for memory in store.history(kind):
+            end = memory.source.get("span_end")
+            if memory.layer == EXTRACTED_LAYER and isinstance(end, str):
+                ends.add(end)
+    return ends
+
+
+def _done_through(span: Span, ends: set[str]) -> str | None:
+    return next((cast(str, e["uuid"]) for e in reversed(span.entries) if e["uuid"] in ends), None)
+
+
+def _fail(store: Store, session: str, span_state: state.SpanState, span: Span, detail: str, now: datetime) -> str:
+    """Count a failed attempt at the span; the last parks the session until its transcript grows."""
+    detail = scrub(detail, store.never_store)
+    span_state.attempts += 1
+    span_state.failed_through, span_state.error = span.end, detail
+    if span_state.attempts >= MAX_ATTEMPTS:
+        span_state.parked = True
+        failures.record(store.root, JOB, session, f"parked after {span_state.attempts} attempts: {detail}", now)
+    state.save_span(store.root, session, span_state)
+    return detail
+
+
+def extract(
+    store: Store,
+    path: Path,
+    scope: tuple[str, ...],
+    settings: Config,
+    clock: Clock,
+    *,
+    complete: bool = False,
+    force: bool = False,
+) -> Outcome:
+    """Extract the session's next span. `scope` is the session's repo and dir
+    scopes; `complete` says its last turn has ended; `force` extracts a span
+    the span rules do not yet call due."""
+    session = path.stem
+    if state.safe_name(session) is None:
+        return Outcome(FAILED, "the transcript's name is not a session id")
+    with state.claim(store.root, session) as held:
+        if not held:
+            return Outcome(CLAIMED)
+        return _extract(store, path, session, scope, settings, clock, complete, force)
+
+
+def _extract(
+    store: Store,
+    path: Path,
+    session: str,
+    scope: tuple[str, ...],
+    settings: Config,
+    clock: Clock,
+    complete: bool,
+    force: bool,
+) -> Outcome:
+    root, rules, now = store.root, settings.extract, clock()
+    try:
+        entries = read_entries(path)
+    except OSError as e:
+        return Outcome(FAILED, f"cannot read the transcript: {e}")
+    span_state = state.load_span(root, session)
+    quiet = timedelta(minutes=rules.quiet_minutes)
+    span = read_span(entries, span_state.through, now, quiet, rules.skip_tools, complete)
+    if span.entries and (done := _done_through(span, extracted_ends(store))) is not None:
+        span_state = state.SpanState(through=done)
+        state.save_span(root, session, span_state)
+        span = read_span(entries, done, now, quiet, rules.skip_tools, complete)
+    if not span.entries:
+        return Outcome(NO_SPAN)
+    if span_state.parked:
+        if span_state.failed_through == span.end:
+            return Outcome(PARKED, span_state.error or "")
+        span_state = state.SpanState(through=span_state.through)
+    chars = sum(len(item.text) for item in span.items)
+    due = state.span_due(
+        compacted=span.compacted,
+        chars=chars,
+        first=span.first_at,
+        last=span.end_at,
+        now=now,
+        quiet=quiet,
+        max_chars=rules.span_chars,
+        max_age=timedelta(minutes=rules.span_minutes),
+    )
+    if due is None and not force:
+        return Outcome(NOT_DUE)
+
+    out = Outcome(NOTHING)
+    try:
+        planned = _reconciled(store, span, session, scope, settings, out) if span.items else []
+    except _Failed as e:
+        out.status, out.detail = FAILED, _fail(store, session, span_state, span, e.detail, clock())
+        return out
+    for draft, plan in planned:
+        try:
+            out.written.append(_write(store, draft, plan, clock()))
+        except StoreError as e:
+            # The span's other lessons still land; this one is reported.
+            out.detail = scrub(f"a lesson was refused: {e}", store.never_store)
+    if out.written or out.duplicates:
+        out.status = EXTRACTED
+    state.save_span(root, session, state.SpanState(through=span.end))
+    failures.succeed(root, JOB, session)
+    return out
+
+
+class _Failed(Exception):
+    """A model call that failed for this span alone: an attempt counts against it."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+def _ask(system: str, message: str, parse: Callable[[str], T], settings: Config, out: Outcome) -> T:
+    answer = claude.ask(system, message, parse, settings.models.extract, MODEL_TIMEOUT_S)
+    out.calls += len(answer.calls)
+    if answer.status != claude.OK or answer.value is None:
+        raise _Failed(answer.detail)
+    return answer.value
+
+
+def _reconciled(
+    store: Store, span: Span, session: str, scope: tuple[str, ...], settings: Config, out: Outcome
+) -> list[tuple[Draft, Plan]]:
+    """Every model call for the span, drafts then one reconcile per lesson, before anything is written."""
+    registry = store.root / STATE_DIR / REGISTRY_FILE
+    prompt, reconciler = bundled(DRAFT_PROMPT, registry), bundled(RECONCILE_PROMPT, registry)
+    known = _known_lines(store, span.known)
+    chunks = chunk(_turns(span.items), CHUNK_TOKEN_BUDGET)
+    lessons: list[Lesson] = []
+    for part, text in enumerate(chunks, 1):
+        lessons += _ask(prompt.text, draft_message(scope, known, text, part, len(chunks)), parse_lessons, settings, out)
+    cited = {item.uuid: item.cited for item in span.items}
+    generation = state.generation(store.root)
+    planned: list[tuple[Draft, Plan]] = []
+    for lesson in lessons:
+        provenance = derive([cited[u] for u in lesson.cites]) if all(u in cited for u in lesson.cites) else None
+        if provenance is None:
+            out.dropped += 1
+            continue
+        lesson_scope = _scope(lesson, provenance, scope)
+        draft = _draft(lesson, provenance, lesson_scope, span, session, generation, prompt, store.never_store)
+        query = " ".join([lesson.title, lesson.summary, *lesson.tags])
+        candidates = [hit.memory for hit in store.search(query, at=span.end_at, limit=CANDIDATES)]
+        plan: Plan | None = Plan()
+        if candidates:
+            verdict = _ask(reconciler.text, reconcile_message(lesson, candidates), parse_verdict, settings, out)
+            plan = _plan(verdict, candidates, provenance, span.end_at)
+        if plan is None:
+            out.duplicates += 1
+        else:
+            planned.append((draft, plan))
+    return planned
+
+
+def _write(store: Store, draft: Draft, plan: Plan, now: datetime) -> Memory:
+    """The target is checked again at its chain's head, under which the
+    store writes: the head may have moved on since the search."""
+    if plan.target is None:
+        return store.save(_with(draft, plan.contradicts), now)
+    head = store.head(plan.target)
+    assert draft.created is not None  # a lesson is dated to its span
+    if head.layer != EXTRACTED_LAYER:
+        return store.save(_with(draft, (*plan.contradicts, head.id)), now)
+    if head.created >= draft.created:
+        return store.save(_with(draft, plan.contradicts), now)
+    return store.supersede(head.id, _with(draft, plan.contradicts), now)
+
+
+def _with(draft: Draft, contradicts: tuple[int, ...]) -> Draft:
+    return replace(draft, contradicts=tuple(dict.fromkeys(contradicts)))
