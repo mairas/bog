@@ -57,6 +57,15 @@ def test_a_valid_reply_returns_the_value_and_usage(claude_stub: StubClaude) -> N
     assert isinstance(call.wall_seconds, float)
 
 
+def test_a_lone_surrogate_in_the_input_is_replaced_and_the_call_runs(claude_stub: StubClaude) -> None:
+    # json.loads keeps a lone "\\ud83d" as is; UTF-8 cannot encode it.
+    claude_stub.queue('{"queries": []}')
+    answer = ask("system \ud83d text", "cut \udc00 here, kept \U0001f600", reply_object, MODEL, 30)
+    assert answer.status == "ok"
+    [call] = claude_stub.calls()
+    assert (call["system"], call["stdin"]) == ("system \ufffd text", "cut \ufffd here, kept \U0001f600")
+
+
 def test_the_call_is_isolated(claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv("ANTHROPIC_API_KEY", "a-key-that-would-override-the-subscription")
     claude_stub.queue("{}")
