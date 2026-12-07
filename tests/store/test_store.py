@@ -178,6 +178,20 @@ def test_a_save_without_a_target_supersedes_nothing(store: Store, now: datetime)
     assert {m.id for m in store.memories(kind="checkpoint")} == {first.id, second.id}
 
 
+def test_a_draft_that_contradicts_a_memory_records_it_and_leaves_it_current(store: Store, now: datetime) -> None:
+    old = store.save(learning("alpha first"), now)
+    new = store.save(replace(learning("alpha second"), contradicts=(old.id,)), now + timedelta(hours=1))
+    assert new.contradicts == (old.id,) and new.supersedes == ()
+    assert reread(store, new).contradicts == (old.id,)
+    assert reread(store, old).superseded_by is None and current_ids(store, "alpha") == [old.id, new.id]
+
+
+def test_a_draft_that_contradicts_an_unknown_memory_is_refused(store: Store, root: Path, now: datetime) -> None:
+    with pytest.raises(StoreError, match="no memory bog:42"):
+        store.save(replace(learning(), contradicts=(42,)), now)
+    assert list((root / "memories").rglob("*.md")) == []
+
+
 def test_a_memory_may_have_several_repo_and_dir_scopes(store: Store, now: datetime) -> None:
     scope = ("repo:a/x", "repo:a/y", "dir:~/w/x", "dir:~/w/y")
     assert store.save(Draft(kind="note", title="t", scope=scope), now).scope == scope
