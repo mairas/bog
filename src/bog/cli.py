@@ -264,6 +264,16 @@ def run(args: argparse.Namespace, store: Store) -> int:
             print(f"{len(status.errors)} file{'s' if len(status.errors) > 1 else ''} with errors:")
             for error in status.errors:
                 print(f"  {error.path}: {error.error}")
+        if status.listed_only:
+            count = len(status.listed_only)
+            print(f"{count} memor{'ies' if count > 1 else 'y'} superseded only by another memory's supersedes list:")
+            for listed in status.listed_only:
+                print(f"  bog:{listed.memory_id}, listed by {', '.join(f'bog:{i}' for i in listed.listed_by)}")
+        if status.cycles:
+            count = len(status.cycles)
+            print(f"{count} supersession cycle{'s' if count > 1 else ''}:")
+            for cycle in status.cycles:
+                print(f"  {', '.join(f'bog:{i}' for i in cycle)}")
         sweep_status(store.root)
     elif command == "import":
         import_report(import_file(store, args.file, now, args.id_floor, args.dry_run), args.dry_run)

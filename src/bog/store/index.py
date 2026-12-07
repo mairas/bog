@@ -19,7 +19,7 @@ import re
 import sqlite3
 import stat
 import time
-from collections.abc import Generator, Iterable
+from collections.abc import Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -97,6 +97,14 @@ class Hit:
 class FileError:
     path: Path
     error: str
+
+
+@dataclass(frozen=True)
+class Listed:
+    """A memory that only other memories' `supersedes` mark as superseded."""
+
+    memory_id: int
+    listed_by: tuple[int, ...]
 
 
 def index_time(t: datetime) -> str:
@@ -379,6 +387,70 @@ class Index:
         """All indexed memories, and the current ones."""
         return self.db.execute(f"SELECT count(*), coalesce(sum({CURRENT}), 0) FROM memories m").fetchone()
 
+    def listed_only(self) -> list[Listed]:
+        """Memories whose own file is unmarked but which another memory's `supersedes` lists:
+        an interrupted supersession, or a wrong id in a hand edit."""
+        listed: dict[int, list[int]] = {}
+        for memory_id, lister in self.db.execute(
+            "SELECT m.id, s.id FROM memories m JOIN supersessions s ON s.superseded = m.id"
+            " WHERE m.superseded_by IS NULL AND m.invalidated_at IS NULL ORDER BY m.id, s.id"
+        ):
+            listed.setdefault(memory_id, []).append(lister)
+        return [Listed(memory_id, tuple(listers)) for memory_id, listers in listed.items()]
+
+    def cycles(self) -> list[tuple[int, ...]]:
+        """The groups of memories that reach themselves through `supersedes`."""
+        edges: dict[int, list[int]] = {}
+        for lister, listed in self.db.execute("SELECT id, superseded FROM supersessions"):
+            edges.setdefault(lister, []).append(listed)
+        return sorted(
+            tuple(sorted(group))
+            for group in _strongly_connected(edges)
+            if len(group) > 1 or group[0] in edges.get(group[0], ())
+        )
+
     def errors(self) -> list[FileError]:
         rows = self.db.execute("SELECT path, error FROM files WHERE error IS NOT NULL ORDER BY path")
         return [FileError(self.memories_dir / path, error) for path, error in rows]
+
+
+def _strongly_connected(edges: Mapping[int, Sequence[int]]) -> list[list[int]]:
+    """Tarjan's components, iteratively: linear in the edges, and a long
+    chain reaches no recursion limit."""
+    order: dict[int, int] = {}
+    low: dict[int, int] = {}
+    stack: list[int] = []
+    on_stack: set[int] = set()
+    groups: list[list[int]] = []
+    for root in edges:
+        if root in order:
+            continue
+        work: list[tuple[int, int]] = [(root, 0)]
+        while work:
+            node, i = work.pop()
+            if i == 0:
+                order[node] = low[node] = len(order)
+                stack.append(node)
+                on_stack.add(node)
+            successors = edges.get(node, ())
+            if i < len(successors):
+                work.append((node, i + 1))
+                nxt = successors[i]
+                if nxt not in order:
+                    work.append((nxt, 0))
+                elif nxt in on_stack:
+                    low[node] = min(low[node], order[nxt])
+                continue
+            if work:
+                parent = work[-1][0]
+                low[parent] = min(low[parent], low[node])
+            if low[node] == order[node]:
+                group: list[int] = []
+                while True:
+                    member = stack.pop()
+                    on_stack.discard(member)
+                    group.append(member)
+                    if member == node:
+                        break
+                groups.append(group)
+    return groups

@@ -3,7 +3,9 @@ from __future__ import annotations
 import os
 import re
 import stat
+import time
 from collections.abc import Callable, Iterator
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
@@ -11,8 +13,8 @@ import pytest
 
 from bog.mask import REDACTED, WITHHELD
 from bog.store import store as store_module
-from bog.store.files import Memory
-from bog.store.index import MAX_QUERY_PHRASES, fts_query
+from bog.store.files import Memory, parse, render
+from bog.store.index import MAX_QUERY_PHRASES, Listed, fts_query
 from bog.store.store import Changes, Draft, Store, StoreError, StoreWarning
 
 
@@ -529,6 +531,98 @@ def test_status_counts_and_lists_broken_files(store: Store, root: Path, now: dat
     status = store.status()
     assert (status.memories, status.current) == (2, 1)
     assert [e.path for e in status.errors] == [broken]
+
+
+def edit_supersedes(store: Store, memory_id: int, supersedes: tuple[int, ...]) -> None:
+    """A hand edit of a memory file's `supersedes` list."""
+    path = store.index.path(memory_id)
+    assert path is not None
+    path.write_text(render(replace(parse(path.read_text()), supersedes=supersedes)))
+
+
+def test_status_names_a_memory_hidden_by_a_wrong_id_in_supersedes(store: Store, now: datetime) -> None:
+    a = store.save(learning(), now)
+    b = store.save(learning(), now + timedelta(minutes=1))
+    edit_supersedes(store, b.id, (a.id,))
+    status = store.status()
+    assert (status.memories, status.current) == (2, 1)
+    assert (status.listed_only, status.cycles) == ([Listed(a.id, (b.id,))], [])
+
+
+def test_status_names_every_memory_listing_a_hidden_one(store: Store, now: datetime) -> None:
+    a = store.save(learning(), now)
+    b = store.save(learning(), now + timedelta(minutes=1))
+    c = store.save(learning(), now + timedelta(minutes=2))
+    edit_supersedes(store, b.id, (a.id,))
+    edit_supersedes(store, c.id, (a.id,))
+    assert store.status().listed_only == [Listed(a.id, (b.id, c.id))]
+
+
+def test_status_does_not_list_a_completed_supersession(store: Store, now: datetime) -> None:
+    a = store.save(learning(), now)
+    store.supersede(a.id, learning(), now + timedelta(hours=1))
+    status = store.status()
+    assert (status.listed_only, status.cycles) == ([], [])
+
+
+def test_status_lists_an_interrupted_supersession(store: Store, now: datetime, monkeypatch: pytest.MonkeyPatch) -> None:
+    a = store.save(learning(), now)
+
+    def fail(*_: object) -> None:
+        raise OSError("disk full")
+
+    monkeypatch.setattr(Store, "_mark_superseded", fail)
+    with pytest.warns(StoreWarning):
+        b = store.supersede(a.id, learning(), now + timedelta(hours=1))
+    monkeypatch.undo()
+    assert store.status().listed_only == [Listed(a.id, (b.id,))]
+
+
+def test_status_reports_supersession_cycles(store: Store, now: datetime) -> None:
+    a, b, c, d = (store.save(learning(), now + timedelta(minutes=i)) for i in range(4))
+    edit_supersedes(store, a.id, (a.id,))
+    edit_supersedes(store, b.id, (c.id,))
+    edit_supersedes(store, c.id, (b.id,))
+    edit_supersedes(store, d.id, (b.id,))
+    status = store.status()
+    assert (status.memories, status.current) == (4, 1)
+    assert status.cycles == [(a.id,), (b.id, c.id)]
+    assert status.listed_only == [], "a memory in a cycle is reported as a cycle only"
+
+
+def test_two_loops_sharing_a_memory_are_one_cycle(store: Store, now: datetime) -> None:
+    a, b, c = (store.save(learning(), now + timedelta(minutes=i)) for i in range(3))
+    edit_supersedes(store, a.id, (b.id,))
+    edit_supersedes(store, b.id, (a.id, c.id))
+    edit_supersedes(store, c.id, (b.id,))
+    assert store.status().cycles == [(a.id, b.id, c.id)]
+
+
+def test_a_memory_a_cycle_lists_is_reported_apart_from_the_cycle(store: Store, now: datetime) -> None:
+    a, b, c = (store.save(learning(), now + timedelta(minutes=i)) for i in range(3))
+    edit_supersedes(store, a.id, (b.id, c.id))
+    edit_supersedes(store, b.id, (a.id,))
+    status = store.status()
+    assert (status.cycles, status.listed_only) == ([(a.id, b.id)], [Listed(c.id, (a.id,))])
+
+
+def test_an_invalidated_memory_that_is_also_listed_is_not_reported(store: Store, now: datetime) -> None:
+    a = store.save(learning(), now)
+    b = store.save(learning(), now + timedelta(minutes=1))
+    store.invalidate(a.id, now + timedelta(minutes=2), now + timedelta(minutes=2))
+    edit_supersedes(store, b.id, (a.id,))
+    assert store.status().listed_only == []
+
+
+def test_a_long_chain_is_no_cycle(store: Store) -> None:
+    # Cycle detection is linear: a closure over a chain this long took seconds.
+    links = 5_000
+    store.index.db.executemany(
+        "INSERT INTO supersessions (id, superseded) VALUES (?, ?)", ((i + 1, i) for i in range(links))
+    )
+    started = time.monotonic()
+    assert store.index.cycles() == []
+    assert time.monotonic() - started < 1
 
 
 def test_reindex_rebuilds_with_the_same_results(store: Store, root: Path, now: datetime) -> None:

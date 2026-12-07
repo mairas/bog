@@ -179,6 +179,25 @@ def test_the_config_never_store_patterns_apply(root: Path, capsys: pytest.Captur
     assert "[withheld]" in out and "acme" not in out.lower()
 
 
+def test_status_names_hidden_memories_and_cycles(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    for _ in range(5):
+        bog(root, capsys, "save", "--kind", "note", "--title", "t")
+    with Store(root) as store:
+        for memory_id, supersedes in ((2, (1,)), (3, (1,)), (4, (4,))):
+            path = store.index.path(memory_id)
+            assert path is not None
+            path.write_text(path.read_text().replace("supersedes: []", f"supersedes: {list(supersedes)}"))
+    code, out, _ = bog(root, capsys, "status")
+    assert code == 0
+    assert out.splitlines()[:5] == [
+        "5 memories, 3 current",
+        "1 memory superseded only by another memory's supersedes list:",
+        "  bog:1, listed by bog:2, bog:3",
+        "1 supersession cycle:",
+        "  bog:4",
+    ]
+
+
 def test_status_lists_parked_sessions(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
     from bog import sweep
 
