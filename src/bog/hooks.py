@@ -391,14 +391,15 @@ def capture_if_due(root: Path, payload: Payload, turn: Turn, *, complete: bool) 
 
 def _capture(root: Path, payload: Payload, turn: Turn, *, complete: bool) -> None:
     """Live capture for Stop and a batch: an error is recorded, never lost
-    with the hook's other work, and the next capture that starts an
-    extractor ends it, so one that starts none leaves the failures alone."""
+    with the hook's other work. The next capture that starts an extractor
+    ends it, so one that starts none leaves the failures alone; with live
+    capture switched off, any Stop or batch ends it."""
     try:
         started = capture_if_due(root, payload, turn, complete=complete)
     except Exception as e:
         _record_error(root, CAPTURE, e)
         return
-    if started and (root / STATE_DIR / FAILURES_FILE).exists():
+    if (started or not turn.live) and (root / STATE_DIR / FAILURES_FILE).exists():
         from bog import failures
 
         failures.succeed(root, "hook", CAPTURE)

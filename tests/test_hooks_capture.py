@@ -279,8 +279,17 @@ def test_a_capture_that_starts_nothing_leaves_the_failures_alone(env: Env, confi
     env.grow(10)
     env.batch()
     env.hook("Stop")
-    assert ("hook", hooks.CAPTURE) not in cleared
+    if config == LIVE:
+        assert ("hook", hooks.CAPTURE) not in cleared, "with live on, only a start clears it"
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+
+def test_a_capture_failure_ends_once_live_capture_is_switched_off(env: Env, started: list[list[str]]) -> None:
+    failures.record(env.root, "hook", hooks.CAPTURE, "OSError: cannot start the extractor", datetime.now(UTC))
+    env.config(f"[extract]\nspan_chars = {SPAN_CHARS}\n")
+    env.prompt()
+    env.hook("Stop")
+    assert failures.outstanding(env.root) == [] and started == []
 
 
 def test_a_batch_with_nothing_due_imports_neither_the_store_nor_the_config(env: Env) -> None:
