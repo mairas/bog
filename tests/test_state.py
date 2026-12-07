@@ -98,3 +98,30 @@ def test_the_generation_is_one_until_one_is_recorded(work: Path) -> None:
     assert state.generation(work) == 3
     path.write_text(json.dumps({"generation": "3"}))
     assert state.generation(work) == 1
+
+
+def test_no_rebuild_is_in_progress_until_one_starts(work: Path) -> None:
+    assert state.rebuilding(work) is None
+
+
+def test_starting_a_rebuild_raises_the_generation_and_marks_it(work: Path, now: datetime) -> None:
+    state.write_json(work / state.STATE_DIR / state.GENERATION_FILE, {"generation": 2})
+    assert state.start_rebuild(work, now) == state.Rebuild(3, now)
+    assert state.generation(work) == 3
+    assert state.rebuilding(work) == state.Rebuild(3, now)
+    marker = work / state.STATE_DIR / state.REBUILD_FILE
+    assert stat.S_IMODE(marker.stat().st_mode) == 0o600
+
+
+def test_finishing_a_rebuild_removes_the_mark_and_keeps_the_generation(work: Path, now: datetime) -> None:
+    state.start_rebuild(work, now)
+    state.finish_rebuild(work)
+    assert state.rebuilding(work) is None
+    assert state.generation(work) == 2
+    state.finish_rebuild(work)
+
+
+def test_an_unreadable_mark_is_still_a_rebuild_at_the_recorded_generation(work: Path, now: datetime) -> None:
+    state.start_rebuild(work, now)
+    (work / state.STATE_DIR / state.REBUILD_FILE).write_text("{")
+    assert state.rebuilding(work) == state.Rebuild(2, None)

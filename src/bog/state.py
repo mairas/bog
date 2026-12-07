@@ -10,6 +10,13 @@ not leave behind. The span state, under the session's directory, holds the
 watermark (the last entry extracted), the attempts that failed since, and
 the timeouts on the span's current end.
 
+The extracted layer's generation is stamped on every extracted memory. A
+rebuild raises it, then marks itself in progress with its start time; the
+mark stays until the rebuild finishes, and while it stays every history
+run continues the rebuild at the recorded generation. The generation is
+written first, so a crash between the two writes leaves a raised
+generation and no rebuild, never a rebuild at a generation not recorded.
+
 This module stays light, standard library only and nothing that imports
 PyYAML or SQLite, because hooks run it on every tool batch.
 """
@@ -43,6 +50,8 @@ CLAIM_FILE = "extract.lock"
 # Under state/: the extracted layer's generation, which a rebuild raises.
 GENERATION_FILE = "extract-generation.json"
 FIRST_GENERATION = 1
+# Under state/: present while a rebuild of the extracted layer is in progress.
+REBUILD_FILE = "extract-rebuild.json"
 COMPACTION, SIZE, AGE, QUIET = "compaction", "size", "age", "quiet"
 
 
@@ -185,3 +194,33 @@ def generation(root: Path) -> int:
     if isinstance(value, int) and not isinstance(value, bool) and value >= FIRST_GENERATION:
         return value
     return FIRST_GENERATION
+
+
+@dataclass(frozen=True)
+class Rebuild:
+    generation: int
+    started: datetime | None  # None when the mark cannot be read
+
+
+def rebuilding(root: Path) -> Rebuild | None:
+    """The rebuild in progress: an unreadable mark is still one, at the recorded generation."""
+    path = root / STATE_DIR / REBUILD_FILE
+    if not path.exists():
+        return None
+    started = (read_json(path) or {}).get("started")
+    try:
+        at = datetime.fromisoformat(started) if isinstance(started, str) else None
+    except ValueError:
+        at = None
+    return Rebuild(generation(root), at)
+
+
+def start_rebuild(root: Path, now: datetime) -> Rebuild:
+    raised = generation(root) + 1
+    write_json(root / STATE_DIR / GENERATION_FILE, {"generation": raised})
+    write_json(root / STATE_DIR / REBUILD_FILE, {"generation": raised, "started": now.isoformat()})
+    return Rebuild(raised, now)
+
+
+def finish_rebuild(root: Path) -> None:
+    (root / STATE_DIR / REBUILD_FILE).unlink(missing_ok=True)
