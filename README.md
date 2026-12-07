@@ -86,8 +86,9 @@ owners = ["acme-corp"]
 
 # A renamed repo, a moved folder, or one that gained a remote: its old memories
 # still rank as the session's own. Aliases affect ranking only: a session keeps
-# the scopes it finds. Both sides are full scopes, repo: or dir:. A repo renamed twice chains
-# its aliases; a cycle is refused.
+# the scopes it finds, except in `bog extract-history`, which writes a session's
+# lessons under its scopes' aliases. Both sides are full scopes, repo: or dir:.
+# A repo renamed twice chains its aliases; a cycle is refused.
 [aliases]
 "repo:acme-corp/old-name" = "repo:acme-corp/new-name"
 "dir:~/work/widget" = "repo:acme-corp/widget"
@@ -143,6 +144,47 @@ bog import memories.jsonl --id-floor 10000
 ```
 
 Every line is checked before anything is written, against the same rules as any other write, and a line that fails is refused by its number. A record supersedes one that nothing else supersedes and that has no `ended`, and is created no earlier than it. Records are written in time order, so the history reads as the file states it at any time. Every field is masked and `never_store` text withheld as in any other write. `--id-floor N` starts the new memories' ids at `N`, above the other system's own, so the two never collide. A dry run prints the counts the real run prints, by kind and by scope, and writes nothing.
+
+## Extracting lessons from history
+
+`bog extract-history` drafts lessons from every interactive transcript under `~/.claude/projects` and from an optional file of older sessions, and writes them into the store as `extracted` memories, each dated to the last entry of the span it came from.
+
+```sh
+bog extract-history --dry-run
+bog extract-history --older older-sessions.jsonl --max-units 200
+```
+
+- **Units.** A unit is one span: a transcript's spans are those the background extractor would read from the finished session, after its watermark; an older session's are its entries cut at `extract.span_chars`. Units run oldest last entry first across both sources, so each lesson is checked against the store as it stood at its span's end.
+- **Which sessions.** A transcript counts when its entrypoint is `cli` or `claude-desktop`; every other is excluded and counted by reason. An older session whose id has a transcript is left to the transcript.
+- **Resuming.** Each transcript unit moves its session's watermark, a span with no lessons included, so live extraction later starts where the run stopped. Finished older units are listed in `~/.bog/state/extract-history-older.jsonl`. A rerun skips what is done and writes nothing twice.
+- **Stopping.** A quota, auth or availability failure stops the run, pauses background work as any other job's does and names the last unit completed; a run refuses to start while background work is paused. A unit that fails is reported, and its session's later units wait for the next run. `--max-units N` stops after N units.
+- **Speed.** Draft calls for the next spans run ahead, `--workers` at once (default 4); checking each lesson against the store and writing it happen one unit at a time, in order.
+- **Dry run.** `--dry-run` makes no model call and writes nothing. It prints, per source, the units pending and done, the sessions, the first and last unit's time and the characters to draft, the excluded sessions by reason, and the prompts in transcripts that the span reader does not read, such as those an older transcript's subagent entries cut off.
+
+### Moved directories
+
+A transcript's scope is its directory's. When the recorded directory no longer exists, the session is scoped to that path under home, `dir:~/<path>`. An alias maps it to where the project is now, and the run writes the session's lessons under the alias:
+
+```toml
+[aliases]
+"dir:~/old/place" = "repo:owner/name"
+```
+
+### The older-sessions file
+
+Sessions older than Claude Code's transcripts come from a JSON Lines file that a converter outside bog writes: one session per line, holding only sessions a person ran.
+
+| Field | What it holds |
+|---|---|
+| `session` | the session's id: letters, digits, `-` and `_`, once in the file |
+| `scope` | a list of scopes, as an import record's |
+| `entries` | a list of entries, each with `id` (unique in the session), `at` (ISO 8601 with a timezone), `role` (`user`, `assistant` or `tool`), `text`, and for a tool entry only, `tool`, the tool's name |
+
+```json
+{"session": "older-0001", "scope": ["repo:acme-corp/widget"], "entries": [{"id": "e1", "at": "2025-11-04T10:00:00Z", "role": "user", "text": "The exporter must scrape on port 9101"}]}
+```
+
+The whole file is checked before any model call, and a bad line is refused by its number. Entries are read as a transcript's are: a tool entry's text is cut short, and an entry naming a memory by `bog:<id>` is dropped.
 
 ## Development
 
