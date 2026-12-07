@@ -407,6 +407,24 @@ def test_a_planned_lesson_named_twice_is_replaced_once(
     assert ([m.title for m in out.written], out.duplicates) == (["Fuller"], 1)
 
 
+def test_a_lesson_replacing_a_planned_one_keeps_its_contradiction(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    saved = existing(store, now, layer="explicit")
+    s = session()
+    cause = uuid_of(s, "bilge relay")
+    claude_stub.queue(
+        drafted(lesson([cause]), lesson([cause], title="Relay coils need a 1N4007 flyback diode")),
+        verdict("contradicts", saved.id),
+        planned("supersedes", 1),
+    )
+    out = run(store, transcript(work, s), now)
+    assert [(m.title, m.supersedes, m.contradicts) for m in out.written] == [
+        ("Relay coils need a 1N4007 flyback diode", (), (saved.id,))
+    ]
+    assert store.get(saved.id) == saved and saved.id in [m.id for m in store.memories()]
+
+
 def test_a_tool_lesson_cannot_replace_a_planned_one(
     work: Path, store: Store, now: datetime, claude_stub: StubClaude
 ) -> None:
