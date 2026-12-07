@@ -816,3 +816,21 @@ def test_the_sweep_extracts_no_session_whose_last_message_is_before_its_watermar
     env.run()
     assert extracted(env) == ["s-after"]
     assert through(env, "s-before") is None and len(drafts(claude_stub)) == 1
+
+
+def test_a_session_parked_behind_its_last_entry_is_extracted_and_takes_a_cap_slot(
+    env: Env, claude_stub: StubClaude
+) -> None:
+    from bog import state
+
+    env.config(f"[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\ncap = 1\n\n[extract]\nlive = true\n")
+    grown = conversation(env.project, last=120, prompts=2)
+    env.session("s-grown", grown)
+    env.session("s-newer", conversation(env.project, last=40, prompts=2))
+    earlier = str(grown.entries[-2]["uuid"])
+    state.save_span(env.root, "s-grown", state.SpanState(attempts=5, parked=True, parked_at=earlier, error="bad"))
+    claude_stub.queue(LESSONS_NONE)
+    report = env.run()
+    assert report is not None and report.extracted == 1
+    assert extracted(env) == ["s-grown"]
+    assert through(env, "s-grown") == grown.entries[-1]["uuid"] and not state.load_span(env.root, "s-grown").parked
