@@ -76,7 +76,7 @@ remote = "origin"
 [models]
 summary = "haiku"
 recall = "haiku"
-extract = "sonnet"
+extract = "haiku"
 
 # Scopes rank recall, they never exclude: a memory scoped to the session's repo
 # comes before one scoped to its umbrella, language or tool, or to everywhere.

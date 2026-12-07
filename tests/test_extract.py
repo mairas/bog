@@ -135,7 +135,7 @@ def test_a_span_with_one_lesson_writes_one_memory_dated_to_its_last_entry(
     claude_stub.queue(drafted(lesson([cause])))
     out = run(store, path, now)
     assert (out.status, out.calls, len(out.written)) == (extract.EXTRACTED, 1, 1)
-    assert len(out.made) == 1 and out.made[0].wall_seconds > 0 and out.made[0].models == ["sonnet"]
+    assert len(out.made) == 1 and out.made[0].wall_seconds > 0 and out.made[0].models == ["haiku"]
     memory = out.written[0]
     last = s.entries[-1]
     assert memory.created == parse_time(cast(str, last["timestamp"]))
@@ -154,7 +154,7 @@ def test_a_span_with_one_lesson_writes_one_memory_dated_to_its_last_entry(
     assert store.get(memory.id) == memory
     assert watermark(store) == last["uuid"]
     call = claude_stub.calls()[0]
-    assert "--model" in cast(list[str], call["argv"]) and "sonnet" in cast(list[str], call["argv"])
+    assert "--model" in cast(list[str], call["argv"]) and "haiku" in cast(list[str], call["argv"])
     assert f'uuid="{cause}"' in stdin(call) and "relay=gpio17" in stdin(call)
 
 

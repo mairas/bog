@@ -63,7 +63,7 @@ def write(work: Path, text: str) -> Path:
 def test_a_missing_file_is_the_defaults(work: Path) -> None:
     config = load(work / "absent.toml")
     assert config == Config()
-    assert config.models == Models(summary="haiku", recall="haiku", extract="sonnet")
+    assert config.models == Models(summary="haiku", recall="haiku", extract="haiku")
     assert config.recall == Recall(
         mode="worker",
         queries=True,
