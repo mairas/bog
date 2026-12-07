@@ -39,8 +39,12 @@ same spans from the plan, so turns added since are left to the plain run
 and live extraction. A run continuing a plan with older sessions refuses
 without an older-sessions file holding them. A planned transcript that is
 gone, excluded or no longer holds its planned last entry is dropped from
-the rebuild: the lessons this generation wrote from it are retired, and its
-earlier generations stay current and count as kept. `bog extract` refuses
+the rebuild, keeping what the rebuild redid: its lessons of this generation
+stay current, its earlier lessons from spans ending no later than the last
+unit finished for it are retired, and the rest stay current and count as
+kept. The done file records each unit's end time for this, and the drop's
+retiring comes before the shortened plan is saved, so a stop between them
+repeats the drop. `bog extract` refuses
 while a rebuild is in progress, so only the rebuild writes its generation. A unit
 is done when `state/extract-rebuild-done.jsonl` holds it under the
 generation, or when the store holds a memory of the generation from that
@@ -225,25 +229,47 @@ def _transcript_units(
         after = span.end
 
 
-def _done(path: Path, generation: int | None = None) -> set[tuple[str, str]]:
-    """The (session, end) pairs a done file holds; with a generation, only those of that generation."""
+def _records(path: Path, generation: int | None) -> list[dict[str, object]]:
+    """A done file's records; with a generation, only those of that generation."""
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except FileNotFoundError:
-        return set()
-    done: set[tuple[str, str]] = set()
+        return []
+    records: list[dict[str, object]] = []
     for line in lines:
         try:
             value: object = json.loads(line)
         except ValueError:  # a line cut short by a crash
             continue
         fields = cast(dict[str, object], value) if isinstance(value, dict) else {}
+        if generation is None or fields.get("generation") == generation:
+            records.append(fields)
+    return records
+
+
+def _done(path: Path, generation: int | None = None) -> set[tuple[str, str]]:
+    """The (session, end) pairs a done file holds; with a generation, only those of that generation."""
+    done: set[tuple[str, str]] = set()
+    for fields in _records(path, generation):
         sid, end = fields.get("session"), fields.get("end")
-        if generation is not None and fields.get("generation") != generation:
-            continue
         if isinstance(sid, str) and isinstance(end, str):
             done.add((sid, end))
     return done
+
+
+def _redone(path: Path, generation: int) -> dict[str | None, datetime]:
+    """Each session's latest unit end that the rebuild done file holds for the generation."""
+    until: dict[str | None, datetime] = {}
+    for fields in _records(path, generation):
+        sid, end_at = fields.get("session"), fields.get("end_at")
+        if not isinstance(sid, str) or not isinstance(end_at, str):
+            continue
+        try:
+            at = datetime.fromisoformat(end_at)
+        except ValueError:
+            continue
+        until[sid] = max(at, until.get(sid, at))
+    return until
 
 
 def _older_units(
@@ -288,7 +314,8 @@ class Layer:
     generation: int
     held: set[tuple[str | None, str]]  # the spans the generation holds memories from
     earlier: dict[str | None, list[int]]  # earlier generations' memories, by session
-    current: dict[str | None, list[int]]  # the generation's memories, by session
+    created: dict[int, datetime]  # the earlier memories' span ends
+    redone: dict[str | None, datetime]  # each session's latest span end the generation holds a memory from
 
 
 def _generation_of(value: object) -> int:
@@ -296,7 +323,7 @@ def _generation_of(value: object) -> int:
 
 
 def layer(store: Store, generation: int) -> Layer:
-    found = Layer(generation, set(), {}, {})
+    found = Layer(generation, set(), {}, {}, {})
     for kind in KINDS:
         for memory in store.history(kind):
             if memory.layer != extract.EXTRACTED_LAYER:
@@ -305,8 +332,9 @@ def layer(store: Store, generation: int) -> Layer:
             sid = session if isinstance(session, str) else None
             if _generation_of(memory.source.get("generation")) < generation:
                 found.earlier.setdefault(sid, []).append(memory.id)
+                found.created[memory.id] = memory.created
                 continue
-            found.current.setdefault(sid, []).append(memory.id)
+            found.redone[sid] = max(memory.created, found.redone.get(sid, memory.created))
             if isinstance(end, str):
                 found.held.add((sid, end))
     return found
@@ -347,6 +375,7 @@ class RebuildListing:
     layer: Layer
     plan: RebuildPlan
     dropped: dict[str, str]  # planned transcripts left out of the rebuild, and why
+    redone: dict[str | None, datetime]  # each session's latest unit end the done file holds
 
 
 def rebuild_units(
@@ -404,7 +433,8 @@ def rebuild_units(
     listing.units.sort(key=lambda u: u.key)
     for sid in dropped:
         del planned.transcripts[sid]
-    return RebuildListing(listing, found, planned, dropped)
+    redone = _redone(store.root / STATE_DIR / REBUILD_DONE_FILE, generation)
+    return RebuildListing(listing, found, planned, dropped, redone)
 
 
 class MissingOlder(Exception):
@@ -423,7 +453,9 @@ class Rebuilding:
     pending: Counter[str]  # units not yet done, by session
     earlier: dict[str, list[int]]  # the memories each re-extracted session's done units retire
     kept: int  # earlier generations' memories of sessions not re-extracted
-    dropping: list[int]  # this generation's memories of the transcripts dropped from it
+    # Earlier memories of the transcripts dropped from the rebuild that it redid:
+    # each span ending no later than the last unit it finished for the session.
+    dropping: list[int]
     retired: int = 0
 
     @classmethod
@@ -431,8 +463,12 @@ class Rebuilding:
         planned = {*rebuild.plan.transcripts, *rebuild.plan.older}
         found = rebuild.layer
         earlier = {sid: ids for sid, ids in found.earlier.items() if sid in planned}
-        kept = sum(len(ids) for sid, ids in found.earlier.items() if sid not in earlier)
-        dropping = [i for sid in rebuild.dropped for i in found.current.get(sid, [])]
+        dropping: list[int] = []
+        for sid in rebuild.dropped:
+            until = max(filter(None, (found.redone.get(sid), rebuild.redone.get(sid))), default=None)
+            if until is not None:
+                dropping += [i for i in found.earlier.get(sid, []) if found.created[i] <= until]
+        kept = sum(len(ids) for sid, ids in found.earlier.items() if sid not in earlier) - len(dropping)
         pending = Counter(u.session for u in rebuild.listing.units if not u.done)
         return cls(found.generation, pending, earlier, kept, dropping)
 
@@ -444,10 +480,11 @@ class Rebuilding:
     def to_retire(self) -> int:
         return len(self.hidden) + len(self.dropping)
 
+    def retire_dropped(self, store: Store) -> None:
+        self.retired += store.retire(self.dropping)
+        self.dropping = []
+
     def retire_done(self, store: Store) -> None:
-        if self.dropping:
-            self.retired += store.retire(self.dropping)
-            self.dropping = []
         for sid in [sid for sid in self.earlier if not self.pending[sid]]:
             self.retired += store.retire(self.earlier.pop(sid))
 
@@ -543,6 +580,8 @@ def run(
         print(f"rebuild: would retire {rebuilding.to_retire}, keep {rebuilding.kept} whose source is gone")
         return 0
     if listed.dropped:
+        # Retired before the plan forgets the sessions, so a stop between the two repeats the drop.
+        rebuilding.retire_dropped(store)
         save_plan(root, listed.plan)
     return _Run(store, settings, clock, workers, rebuilding).run(listed.listing.units, max_units)
 
@@ -684,7 +723,12 @@ class _Run:
         """None for a transcript unit whose session another worker holds: it waits for the next run."""
 
         def done(unit: Unit) -> None:
-            record = {"generation": rebuilding.generation, "session": unit.session, "end": unit.span.end}
+            record = {
+                "generation": rebuilding.generation,
+                "session": unit.session,
+                "end": unit.span.end,
+                "end_at": unit.span.end_at.isoformat(),
+            }
             state.append_json_line(self.store.root / STATE_DIR / REBUILD_DONE_FILE, record)
 
         if unit.source == OLDER:
