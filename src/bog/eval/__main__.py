@@ -9,6 +9,9 @@
         [--requery-max N] [--no-session-start] [--half H] [--retry-failed]
         [--judge-model M] [--judge-effort E]
     report RUN [--half H] [--judge-model M] [--judge-effort E]
+    pilot-new RUN --turns FILE [--split-seed N] [--seed N] [--spans N] [--buckets N]
+        [--projects DIR] [--store DIR] [--config PATH] [--models M...]
+    pilot RUN [--judge-model M] [--judge-effort E]
 
 Every command takes --runs DIR (default ~/.bog/eval/runs). Output names
 runs, sessions by count and figures only, never transcript or memory text.
@@ -24,6 +27,7 @@ import hashlib
 import sys
 from collections.abc import Sequence
 from datetime import UTC, datetime
+from functools import partial
 from pathlib import Path
 
 from bog import claude, config
@@ -31,6 +35,7 @@ from bog.context import Context, detect
 from bog.eval import exposure as x
 from bog.eval import injectors as inj
 from bog.eval import judge as j
+from bog.eval import pilot as pl
 from bog.eval import replay as r
 from bog.eval import report as rep
 from bog.eval.instructions import Loaded, instruction_files
@@ -53,7 +58,7 @@ from bog.eval.store_adapter import DEFAULT_LAG, Adapter
 from bog.prompts import bundled
 from bog.store.files import LAYERS
 from bog.store.store import Store
-from bog.transcripts import effective_cwd, positive_int
+from bog.transcripts import PROJECTS_ROOT, effective_cwd, positive_int
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_ABORT = 0, 1, 2, 3
 DEFAULT_SEED = 1
@@ -262,6 +267,50 @@ def cmd_report(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+# --- pilot ----------------------------------------------------------------------------
+
+
+def cmd_pilot_new(args: argparse.Namespace) -> int:
+    pilot = pl.create(
+        args.runs,
+        args.run,
+        store=Path(args.store),
+        projects=Path(args.projects),
+        turns=Path(args.turns),
+        config_path=Path(args.config),
+        split_seed=args.split_seed,
+        seed=args.seed,
+        spans=args.spans,
+        buckets=args.buckets,
+        models=args.models,
+        now=datetime.now(UTC),
+    )
+    m = pilot.manifest
+    history = m.history[pl.TRANSCRIPTS]
+    print(
+        f"pilot {args.run}: {len(m.sample)} spans sampled from {m.eligible} eligible transcripts, "
+        f"{m.excluded} of them in the report half and left out; the history holds {history.spans} spans"
+    )
+    return EXIT_OK
+
+
+def cmd_pilot(args: argparse.Namespace) -> int:
+    pilot = pl.Pilot.open(args.runs, args.run)
+    ran = pl.extract_sample(pilot, partial(datetime.now, UTC))
+    graded = pl.grade_sample(pilot, args.judge_model, args.judge_effort, datetime.now(UTC))
+    report = pl.build_report(pilot, args.judge_model, args.judge_effort)
+    path = pilot.path(pl.REPORT_FILE)
+    write_private(path, report.text())
+    failed = sum(f.failed for f in report.models.values())
+    grade_failed = sum(f.grade_failed for f in report.models.values())
+    print(
+        f"pilot {args.run}: {ran} spans extracted and {graded} memories graded in this run; "
+        f"in all, {failed} spans and {grade_failed} grades failed"
+    )
+    print(path)
+    return EXIT_FAILED if failed or grade_failed else EXIT_OK
+
+
 # --- the parser -----------------------------------------------------------------------
 
 
@@ -339,6 +388,24 @@ def parser() -> argparse.ArgumentParser:
     report.add_argument("--half", choices=HALVES, default=r.TUNING)
     judge_options(report, "judge-")
     report.set_defaults(func=cmd_report)
+
+    pilot_new = sub.add_parser("pilot-new", help="sample transcript spans for the extraction pilot")
+    pilot_new.add_argument("run")
+    pilot_new.add_argument("--turns", required=True, help="full-1's turns file, whose report half is left out")
+    pilot_new.add_argument("--split-seed", type=int, default=DEFAULT_SEED, help="the seed full-1 is split with")
+    pilot_new.add_argument("--seed", type=int, default=DEFAULT_SEED, help="seed of the sample")
+    pilot_new.add_argument("--spans", type=positive_int, default=pl.DEFAULT_SPANS, help="spans to sample")
+    pilot_new.add_argument("--buckets", type=positive_int, default=pl.DEFAULT_BUCKETS, help="time buckets")
+    pilot_new.add_argument("--projects", default=str(PROJECTS_ROOT), help="Claude Code's transcripts")
+    pilot_new.add_argument("--store", default=str(Path.home() / ".bog"), help="the live store, copied, never written")
+    pilot_new.add_argument("--config", default=str(config.default_path()), help="bog config: span rules, filters")
+    pilot_new.add_argument("--models", nargs="+", default=list(pl.DEFAULT_MODELS), help="extraction models")
+    pilot_new.set_defaults(func=cmd_pilot_new)
+
+    pilot = sub.add_parser("pilot", help="extract, grade and report the pilot's sample; a rerun resumes")
+    pilot.add_argument("run")
+    judge_options(pilot, "judge-")
+    pilot.set_defaults(func=cmd_pilot)
     return p
 
 
