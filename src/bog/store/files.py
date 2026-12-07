@@ -4,8 +4,8 @@ Frontmatter is read with PyYAML's BaseLoader (libyaml's when PyYAML has it,
 for hook latency), which keeps every scalar a
 string, and coerced field by field: safe_load would turn `no` into False,
 `0123` into 83, `1.10` into 1.1 and `12:30:45` into a number of seconds.
-It is written with safe_dump, which quotes any string a YAML 1.1 reader
-would take for another type, so other tools read the same values.
+It is written as safe_dump writes it, which quotes any string a YAML 1.1
+reader would take for another type, so other tools read the same values.
 """
 
 from __future__ import annotations
@@ -33,6 +33,25 @@ SLUG_CHARS = 60
 MAX_ID = 2**63 - 1
 
 SourceValue = str | tuple[str, ...]
+NEXT_LINE = "\u0085"
+DOUBLE_QUOTED = '"'
+
+
+class _Dumper(yaml.SafeDumper):
+    """safe_dump's dumper, except that a string holding NEL is double-quoted:
+    raw, readers fold it to a space as a line break; double-quoted it is
+    written as the escape \\N."""
+
+
+def _represent_str(dumper: yaml.SafeDumper, value: str) -> yaml.ScalarNode:
+    style = DOUBLE_QUOTED if NEXT_LINE in value else None
+    # The stubs leave represent_scalar's value untyped.
+    return dumper.represent_scalar(  # pyright: ignore[reportUnknownMemberType]
+        "tag:yaml.org,2002:str", value, style=style
+    )
+
+
+_Dumper.add_representer(str, _represent_str)
 
 
 @dataclass(frozen=True)
@@ -112,8 +131,8 @@ def render(memory: Memory) -> str:
     }
     # A wide line keeps a long summary on one line for whoever edits the file.
     # The stubs type width with _typeshed.FloatInt, which pyright's typeshed lacks.
-    head = yaml.safe_dump(  # pyright: ignore[reportUnknownMemberType]
-        frontmatter, sort_keys=False, allow_unicode=True, default_flow_style=None, width=1 << 20
+    head = yaml.dump(  # pyright: ignore[reportUnknownMemberType]
+        frontmatter, Dumper=_Dumper, sort_keys=False, allow_unicode=True, default_flow_style=None, width=1 << 20
     )
     body = memory.body.strip("\n")
     return DELIMITER + head + DELIMITER + (body + "\n" if body else "")
