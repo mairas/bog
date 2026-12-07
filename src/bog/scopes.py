@@ -20,6 +20,7 @@ NAME_RE = re.compile(NAME)
 REPO_IDENTITY_RE = re.compile(rf"(?:{NAME}/)?{NAME}")
 REPO_PREFIX = "repo:"
 DIR_PREFIX = "dir:~/"
+EVERYWHERE = "everywhere"
 # Surrogates are bytes of a file name that is not UTF-8, which no file can hold.
 DIR_SEGMENT = r"(?!\.\.?(?:/|\Z))[^/\x00-\x1f\x7f-\x9f\ud800-\udfff]+"
 DIR_RE = re.compile(rf"dir:~(?:/{DIR_SEGMENT})+")
