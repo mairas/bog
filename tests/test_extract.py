@@ -15,7 +15,7 @@ import pytest
 
 from bog import claude, config, extract, failures, render, state
 from bog.store.files import Memory
-from bog.store.store import Changes, Draft, Store
+from bog.store.store import Changes, Draft, Store, StoreError
 from bog.transcripts import parse_time
 from tests.conftest import StubClaude
 from tests.eval.builder import T
@@ -822,6 +822,27 @@ def test_a_reply_without_a_lessons_list_counts_an_attempt(
     out = run(store, transcript(work, session()), now)
     assert (out.status, out.calls) == (extract.FAILED, 2)
     assert state.load_span(store.root, SESSION).attempts == 1
+
+
+def test_a_lesson_the_store_refuses_is_an_outstanding_failure_and_the_others_land(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    save = store.save
+
+    def refusing(draft: Draft, at: datetime) -> Memory:
+        if draft.title == "Refused":
+            raise StoreError("refused for the test")
+        return save(draft, at)
+
+    monkeypatch.setattr(store, "save", refusing)
+    s = session()
+    cause = uuid_of(s, "bilge relay")
+    claude_stub.queue(drafted(lesson([cause], title="Refused"), lesson([cause])), verdict("new"))
+    out = run(store, transcript(work, s), now)
+    assert [m.title for m in out.written] == ["Relay coils need a flyback diode"]
+    assert "refused for the test" in out.detail
+    assert [(f.job, f.unit) for f in failures.outstanding(store.root)] == [(extract.JOB, SESSION)]
+    assert watermark(store) == s.entries[-1]["uuid"]
 
 
 def test_a_token_in_a_draft_is_masked_before_the_file_is_written(

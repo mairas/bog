@@ -622,16 +622,20 @@ def _extract(
             raise
         out.status, out.detail = FAILED, _fail(store, session, span_state, span, f"{e.status}: {e.detail}", clock())
         return out
+    refused = False
     for draft, plan in planned:
         try:
             out.written.append(_write(store, draft, plan, clock()))
         except StoreError as e:
-            # The span's other lessons still land; this one is reported.
+            # The span's other lessons still land; this one stays outstanding until a later run succeeds.
             out.detail = scrub(f"a lesson was refused: {e}", store.never_store)
+            failures.record(root, JOB, session, out.detail, clock())
+            refused = True
     if out.written or out.duplicates:
         out.status = EXTRACTED
     state.save_span(root, session, state.SpanState(through=span.end))
-    failures.succeed(root, JOB, session)
+    if not refused:
+        failures.succeed(root, JOB, session)
     return out
 
 
