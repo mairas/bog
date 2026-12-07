@@ -14,7 +14,17 @@ from typing import cast
 
 import pytest
 
+from bog.context import GIT_LOCAL_ENV_VARS
+
 NOW = datetime(2026, 3, 10, 12, 0, tzinfo=UTC)
+
+
+@pytest.fixture(autouse=True)
+def isolated_git(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Run under `git rebase --exec`, a hook or `git bisect run`, the suite
+    inherits variables that would point the tests' git at that repository."""
+    for name in GIT_LOCAL_ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture

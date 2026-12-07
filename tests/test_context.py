@@ -388,13 +388,34 @@ def test_an_alias_matches_a_remote_in_any_letter_case(work: Path) -> None:
     assert detect(kept, config).scopes == ("repo:Example-Org/Widget",)
 
 
-def test_git_location_variables_do_not_redirect_detection(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_repo_local_git_variables_do_not_redirect_detection(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     widget = repo(work / "widget", origin="https://git.example/example-org/widget")
     other = repo(work / "other", origin="https://git.example/other-org/other")
     monkeypatch.setenv("GIT_DIR", str(other / ".git"))
     monkeypatch.setenv("GIT_WORK_TREE", str(other))
     monkeypatch.setenv("GIT_COMMON_DIR", str(other / ".git"))
+    monkeypatch.setenv("GIT_INDEX_FILE", str(other / ".git" / "index"))
+    monkeypatch.setenv("GIT_OBJECT_DIRECTORY", str(other / ".git" / "objects"))
+    monkeypatch.setenv("GIT_CONFIG", str(other / ".git" / "config"))
     assert detect(widget, Config()).scopes == ("repo:example-org/widget",)
+
+
+def test_inherited_git_config_settings_do_not_add_a_remote(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    local = repo(work / "local")
+    alone = detect(local, Config()).scopes
+    injected = ("remote.origin.url", "https://git.example/other-org/other")
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", injected[0])
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", injected[1])
+    assert detect(local, Config()).scopes == alone
+    monkeypatch.delenv("GIT_CONFIG_COUNT")
+    monkeypatch.setenv("GIT_CONFIG_PARAMETERS", "'{}'='{}'".format(*injected))
+    assert detect(local, Config()).scopes == alone
+
+
+def test_every_variable_git_lists_as_repo_local_is_cleared() -> None:
+    listed = subprocess.run(["git", "rev-parse", "--local-env-vars"], check=True, capture_output=True, text=True)
+    assert set(listed.stdout.split()) <= set(context.GIT_LOCAL_ENV_VARS)
 
 
 def stub_git(work: Path, monkeypatch: pytest.MonkeyPatch, script: str | None) -> None:
