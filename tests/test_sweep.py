@@ -657,3 +657,135 @@ def test_a_sweep_summary_is_among_the_recent_sessions_at_the_next_start_in_its_r
     with Store(env.root) as store:
         text = session_start(store, detect(env.project, Config()), NOW + timedelta(hours=1))
     assert f"{SESSIONS}\n\n- bog:{memory.id} summary, 0d: Fix the bilge pump relay" in text
+
+
+# --- live capture: extracting quiet sessions ------------------------------------
+
+LESSONS_NONE = json.dumps({"lessons": []})
+
+
+def live(env: Env, extra: str = "") -> None:
+    env.config(f"[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\n\n[extract]\nlive = true\n{extra}")
+
+
+def drafts(claude_stub: StubClaude) -> list[str]:
+    """The draft calls' messages, in the order they were made."""
+    return [str(c["stdin"]) for c in claude_stub.calls() if "<span part=" in str(c["stdin"])]
+
+
+def extracted(env: Env) -> list[str]:
+    return [str(line["session"]) for line in env.log() if str(line["outcome"]).startswith("extract ")]
+
+
+def through(env: Env, sid: str) -> str | None:
+    from bog import state
+
+    return state.load_span(env.root, sid).through
+
+
+def test_with_live_capture_off_the_sweep_extracts_nothing(env: Env, claude_stub: StubClaude) -> None:
+    env.session("s-quiet", conversation(env.project, prompts=2))
+    claude_stub.queue()
+    env.run()
+    assert claude_stub.calls() == [] and through(env, "s-quiet") is None
+
+
+def test_the_sweep_extracts_quiet_sessions_oldest_first(env: Env, claude_stub: StubClaude) -> None:
+    live(env)
+    newer = conversation(env.project, last=40, prompts=2)
+    older = conversation(env.project, last=120, prompts=2)
+    env.session("s-newer", newer)
+    env.session("s-older", older)
+    claude_stub.queue(LESSONS_NONE, LESSONS_NONE)
+    report = env.run()
+    assert report is not None and report.extracted == 2
+    assert extracted(env) == ["s-older", "s-newer"]
+    assert (through(env, "s-older"), through(env, "s-newer")) == (older.entries[-1]["uuid"], newer.entries[-1]["uuid"])
+
+    claude_stub.queue()
+    env.run(NOW + timedelta(hours=1))
+    assert claude_stub.calls() == [], "a session already fully extracted is skipped"
+
+
+def test_the_sweep_summarizes_and_extracts_a_session(env: Env, claude_stub: StubClaude) -> None:
+    live(env)
+    env.session("s-quiet", conversation(env.project))
+    claude_stub.queue(FIRST, LESSONS_NONE)
+    env.run()
+    assert len(env.summaries()) == 1 and len(drafts(claude_stub)) == 1
+
+
+def test_the_sweep_leaves_a_session_active_within_the_extract_quiet_window(env: Env, claude_stub: StubClaude) -> None:
+    live(env, "quiet_minutes = 60\n")
+    env.session("s-recent", conversation(env.project, last=40, prompts=2))
+    claude_stub.queue()
+    env.run()
+    assert claude_stub.calls() == [] and through(env, "s-recent") is None
+    claude_stub.queue(LESSONS_NONE)
+    env.run(NOW + timedelta(minutes=30))
+    assert len(drafts(claude_stub)) == 1
+
+
+@pytest.mark.parametrize("entrypoint", ["sdk-cli", None])
+def test_the_sweep_never_extracts_a_session_no_person_ran(
+    env: Env, claude_stub: StubClaude, entrypoint: str | None
+) -> None:
+    live(env)
+    s = conversation(env.project, prompts=2, entrypoint=entrypoint or "cli")
+    if entrypoint is None:
+        for e in s.entries:
+            del e["entrypoint"]
+    env.session("s-other", s)
+    claude_stub.queue()
+    env.run()
+    assert claude_stub.calls() == [] and through(env, "s-other") is None
+
+
+def test_during_a_rebuild_the_sweep_extracts_nothing(env: Env, claude_stub: StubClaude) -> None:
+    from bog import state
+
+    live(env)
+    env.session("s-quiet", conversation(env.project, prompts=2))
+    state.start_rebuild(env.root, NOW)
+    claude_stub.queue()
+    env.run()
+    assert claude_stub.calls() == [] and through(env, "s-quiet") is None
+
+
+def test_a_failed_extraction_in_the_sweep_is_recorded_until_the_session_next_succeeds(
+    env: Env, claude_stub: StubClaude
+) -> None:
+    live(env)
+    env.session("s-quiet", conversation(env.project, prompts=2))
+    claude_stub.queue(BAD_REPLY, BAD_REPLY)
+    env.run()
+    assert {(f.job, f.unit) for f in failures.outstanding(env.root)} == {("extract", "s-quiet")}
+    claude_stub.queue(LESSONS_NONE)
+    env.run(NOW + timedelta(minutes=20))
+    assert failures.outstanding(env.root) == []
+
+
+def test_an_extraction_abort_stops_the_sweep_and_pauses(env: Env, claude_stub: StubClaude) -> None:
+    live(env)
+    env.session("s-first", conversation(env.project, last=100, prompts=2))
+    env.session("s-second", conversation(env.project, last=40, prompts=2))
+    claude_stub.queue(QUOTA_REPLY)
+    report = env.run()
+    assert report is not None and report.stopped is not None and "quota" in report.stopped
+    assert len(claude_stub.calls()) == 1, "the second session is not tried"
+    assert {(f.job, f.unit) for f in failures.outstanding(env.root)} == {("extract", "s-first")}
+    assert failures.paused_until(env.root, NOW) is not None
+
+
+def test_the_sweep_extracts_at_most_its_cap_of_sessions_and_leaves_the_rest_for_the_next_run(
+    env: Env, claude_stub: StubClaude
+) -> None:
+    env.config(f"[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\ncap = 1\n\n[extract]\nlive = true\n")
+    env.session("s-older", conversation(env.project, last=120, prompts=2))
+    env.session("s-newer", conversation(env.project, last=40, prompts=2))
+    claude_stub.queue(LESSONS_NONE)
+    env.run()
+    assert extracted(env) == ["s-older"]
+    claude_stub.queue(LESSONS_NONE)
+    env.run(NOW + timedelta(minutes=20))
+    assert extracted(env) == ["s-older", "s-newer"]
