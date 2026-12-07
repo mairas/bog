@@ -34,11 +34,6 @@ def test_a_lesson_citing_nothing_has_no_provenance() -> None:
     assert derive([]) is None
 
 
-def test_only_a_tool_lesson_may_not_supersede() -> None:
-    assert Provenance(USER).may_supersede and Provenance(SESSION).may_supersede
-    assert not Provenance(TOOL, ("WebFetch",)).may_supersede
-
-
 def test_a_tool_lessons_everywhere_scope_is_narrowed_to_the_sessions_repo() -> None:
     tool = Provenance(TOOL, ("WebFetch",))
     assert narrow(("everywhere", "tool:uv"), tool, SESSION_SCOPE) == ("tool:uv", *SESSION_SCOPE)

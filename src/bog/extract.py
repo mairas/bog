@@ -32,8 +32,7 @@ supersedes or contradicts them. The reply may name only those candidates. A
 duplicate of a planned lesson is dropped; a lesson superseding one replaces
 it in the plan and takes over its target. Extraction supersedes only an extracted memory
 created before the lesson; against any other memory it would replace, it
-records `contradicts` and leaves that memory current. A tool lesson
-supersedes nothing.
+records `contradicts` and leaves that memory current.
 
 Every model call is made before anything is written, so a failure that
 stops the run (claude.Abort) writes nothing and leaves the watermark; a
@@ -494,10 +493,15 @@ def reconcile_message(lesson: Lesson, candidates: list[Memory], planned: dict[in
 
 
 def _plan(
-    verdict: Verdict, candidates: list[Memory], planned: dict[int, Plan], provenance: Provenance, created: datetime
+    verdict: Verdict,
+    candidates: list[Memory],
+    planned: dict[int, Plan],
+    created: datetime,
+    kept: frozenset[int] = frozenset(),
 ) -> Plan | None:
     """What the reconcile rules make of the verdict; None for a duplicate.
-    A lesson replacing planned ones takes over their targets and contradictions."""
+    A lesson replacing planned ones takes over their targets and contradictions;
+    one that would replace a planned lesson in `kept` is written beside it."""
     by_id = {m.id: m for m in candidates}
     named = verdict.ids or verdict.planned
     if verdict.name == NEW or not named or any(i not in by_id for i in verdict.ids):
@@ -509,7 +513,8 @@ def _plan(
     if verdict.name == CONTRADICTS:
         # A planned lesson has no id yet to record against.
         return Plan(contradicts=verdict.ids)
-    if not provenance.may_supersede:
+    verdict = replace(verdict, planned=tuple(n for n in verdict.planned if n not in kept))
+    if not verdict.ids and not verdict.planned:
         return Plan()
     replaced = [planned[n] for n in verdict.planned]
     others = [i for i in verdict.ids if by_id[i].layer != EXTRACTED_LAYER]
@@ -762,7 +767,12 @@ def _reconciled(
         if candidates or planned:
             message = reconcile_message(lesson, candidates, {n: d for n, (d, _) in planned.items()})
             verdict = _ask(reconciler.text, message, parse_verdict, settings, out)
-            plan = _plan(verdict, candidates, {n: p for n, (_, p) in planned.items()}, provenance, span.end_at)
+            # A replaced planned lesson is never written, so no supersession shows it:
+            # a lesson on tool output must not drop one resting on the session alone.
+            kept = frozenset(
+                n for n, (d, _) in planned.items() if provenance.kind == TOOL and d.source.get("provenance") != TOOL
+            )
+            plan = _plan(verdict, candidates, {n: p for n, (_, p) in planned.items()}, span.end_at, kept)
         if plan is None:
             out.duplicates += 1
             continue

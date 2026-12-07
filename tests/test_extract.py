@@ -262,7 +262,7 @@ def test_a_contradicts_verdict_writes_a_new_memory_naming_them(
 # --- reconcile rules ----------------------------------------------------------
 
 
-def test_a_lesson_citing_only_a_web_fetch_is_a_tool_memory_that_cannot_spread_or_supersede(
+def test_a_lesson_citing_only_a_web_fetch_is_a_tool_memory_that_cannot_spread_but_supersedes(
     work: Path, store: Store, now: datetime, claude_stub: StubClaude
 ) -> None:
     old = existing(store, now)
@@ -275,9 +275,23 @@ def test_a_lesson_citing_only_a_web_fetch_is_a_tool_memory_that_cannot_spread_or
     memory = run(store, transcript(work, s), now).written[0]
     assert memory.source["provenance"] == "tool" and memory.source["tools"] == ("WebFetch",)
     assert memory.scope == ("tool:relay", *SCOPE)
-    assert (memory.supersedes, memory.contradicts) == ((), ())
-    assert store.get(old.id) == old
+    assert (memory.supersedes, memory.contradicts) == ((old.id,), ())
+    assert [m.id for m in store.memories()] == [memory.id]
     assert render.line(memory, now).endswith("(from tool output)")
+
+
+def test_a_tool_lesson_against_an_explicit_save_records_contradicts_and_leaves_it_current(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    saved = existing(store, now, layer="explicit")
+    s = T(cwd="/work/boat-ops", session=SESSION)
+    s.prompt("What does the relay datasheet say?")
+    s.tool("WebFetch", "Coil relays need a flyback diode across the coil.", url="https://docs.example/relay")
+    s.text("Done reading.")
+    claude_stub.queue(drafted(lesson([uuid_of(s, "Coil relays need")])), verdict("supersedes", saved.id))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert (memory.supersedes, memory.contradicts) == ((), (saved.id,))
+    assert sorted(m.id for m in store.memories()) == [saved.id, memory.id]
 
 
 def test_a_lesson_citing_a_prompt_and_a_web_fetch_is_a_tool_memory(
@@ -293,8 +307,7 @@ def test_a_lesson_citing_a_prompt_and_a_web_fetch_is_a_tool_memory(
     memory = run(store, transcript(work, s), now).written[0]
     assert memory.source["provenance"] == "tool" and memory.source["tools"] == ("WebFetch",)
     assert memory.scope == SCOPE
-    assert (memory.supersedes, memory.contradicts) == ((), ())
-    assert store.get(old.id) == old
+    assert memory.supersedes == (old.id,)
     assert render.line(memory, now).endswith("(from tool output)")
 
 
@@ -426,9 +439,10 @@ def test_a_lesson_replacing_a_planned_one_keeps_its_contradiction(
     assert store.get(saved.id) == saved and saved.id in [m.id for m in store.memories()]
 
 
-def test_a_tool_lesson_cannot_replace_a_planned_one(
+def test_a_tool_lesson_cannot_replace_a_planned_lesson_resting_on_no_tool_output(
     work: Path, store: Store, now: datetime, claude_stub: StubClaude
 ) -> None:
+    """A replaced planned lesson is never written, so nothing would show or restore it."""
     s = session()
     claude_stub.queue(
         drafted(lesson([uuid_of(s, "bilge relay")]), lesson([uuid_of(s, "relay=gpio17")], title="Relay on gpio17")),
@@ -436,7 +450,39 @@ def test_a_tool_lesson_cannot_replace_a_planned_one(
     )
     out = run(store, transcript(work, s), now)
     assert [m.source["provenance"] for m in out.written] == ["user", "tool"]
-    assert all(m.supersedes == () for m in out.written)
+    assert all(m.supersedes == () for m in out.written) and out.duplicates == 0
+
+
+@pytest.mark.parametrize(("layer", "superseded"), [("extracted", True), ("explicit", False)])
+def test_a_tool_lesson_naming_a_stored_memory_and_a_kept_planned_lesson_still_reconciles_the_stored_one(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, layer: str, superseded: bool
+) -> None:
+    old = existing(store, now, layer=layer)
+    s = session()
+    claude_stub.queue(
+        drafted(lesson([uuid_of(s, "bilge relay")]), lesson([uuid_of(s, "relay=gpio17")], title="Relay on gpio17")),
+        verdict("new"),
+        json.dumps({"verdict": "supersedes", "ids": [f"bog:{old.id}", "planned:1"]}),
+    )
+    out = run(store, transcript(work, s), now)
+    assert [m.source["provenance"] for m in out.written] == ["user", "tool"]
+    tool = out.written[1]
+    assert (tool.supersedes, tool.contradicts) == (((old.id,), ()) if superseded else ((), (old.id,)))
+    assert out.duplicates == 0
+
+
+def test_a_tool_lesson_replaces_a_planned_tool_lesson(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    tool = uuid_of(s, "relay=gpio17")
+    claude_stub.queue(
+        drafted(lesson([tool]), lesson([tool], title="Relay on gpio17")),
+        planned("supersedes", 1),
+    )
+    out = run(store, transcript(work, s), now)
+    assert [(m.title, m.source["provenance"]) for m in out.written] == [("Relay on gpio17", "tool")]
+    assert out.duplicates == 1
 
 
 def test_a_reconcile_naming_a_planned_lesson_it_was_not_given_writes_the_draft_as_new(

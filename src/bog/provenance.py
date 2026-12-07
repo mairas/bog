@@ -4,10 +4,11 @@ rather than from the model's word for it.
 The least trusted entry a lesson cites decides: one citing any tool result
 is the tools', recorded with their names; else one citing the main agent's
 own text is the session's; else, citing only prompts, it is the user's.
-Tool output is text nobody in the session vouched for, and a prompt cited
-beside it does not vouch for it either, so a tool lesson cannot apply
-everywhere (its `everywhere` scope becomes the session's repo) and cannot
-supersede a memory.
+Tool output is the one place text written outside the session enters it (a
+fetched page, an issue body), and a prompt cited beside it does not vouch for
+it, so a tool lesson cannot apply everywhere: its `everywhere` scope becomes
+the session's repo. It may supersede an older extracted memory like any
+lesson, since tool output is often the best evidence a correction has.
 """
 
 from __future__ import annotations
@@ -32,10 +33,6 @@ class Cited:
 class Provenance:
     kind: str
     tools: tuple[str, ...] = ()
-
-    @property
-    def may_supersede(self) -> bool:
-        return self.kind != TOOL
 
 
 def derive(cited: Sequence[Cited]) -> Provenance | None:
