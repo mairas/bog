@@ -137,7 +137,7 @@ NEW = json.dumps({"verdict": "new", "ids": []})
 
 def verdicts(*failing: str) -> str:
     return json.dumps(
-        {c: {"pass": c not in failing, "reason": "because"} for c in ("correct", "lesson", "novel", "scope")}
+        {c: {"pass": c not in failing, "reason": "because"} for c in ("true", "cited", "lesson", "novel", "scope")}
     )
 
 
@@ -301,7 +301,7 @@ def run_happy_path(setup: Setup, claude_stub: StubClaude, *more: str) -> int:
         drafted(),
         drafted(lesson("delta", ids(b, 2))),
         # the judge, sonnet's memories then haiku's
-        verdicts(),
+        verdicts("cited"),
         verdicts("lesson"),
         verdicts("novel", "scope"),
         verdicts(),
@@ -317,20 +317,36 @@ def test_a_graded_sample_yields_per_criterion_rates_per_model(
     report = p.build_report(opened(setup), "opus", "high")
     sonnet, haiku = report.models["sonnet"], report.models["haiku"]
     assert (sonnet.spans, sonnet.lessons, sonnet.calls) == (2, 3, 3)
-    assert {c: sonnet.passed[c] for c in sonnet.passed} == {"correct": 3, "lesson": 2, "novel": 2, "scope": 2}
-    assert (sonnet.graded, sonnet.all_passed) == (3, 1)
+    assert {c: sonnet.passed[c] for c in sonnet.passed} == {"true": 3, "cited": 2, "lesson": 2, "novel": 2, "scope": 2}
+    assert (sonnet.graded, sonnet.all_but_cited, sonnet.all_passed) == (3, 1, 0)
     assert sonnet.provenance == {"user": 1, "tool": 1, "session": 1}
     assert (haiku.spans, haiku.lessons, haiku.calls, haiku.graded, haiku.all_passed) == (2, 1, 2, 1, 1)
     assert haiku.provenance == {"session": 1}
     assert sonnet.rate("lesson") == pytest.approx(2 / 3) and haiku.rate("lesson") == 1
-    assert sonnet.overall == pytest.approx(1 / 3)
+    assert sonnet.overall == 0 and haiku.overall == 1
     assert sonnet.seconds > 0
     out = capsys.readouterr().out
     text = (opened(setup).dir / p.REPORT_FILE).read_text()
     for shown in (out, text):
         assert SECRET_PROMPT not in shown and "alpha" not in shown.replace("p1", "") and "because" not in shown
     assert "sonnet" in text and "haiku" in text and "67%" in text
+    assert "| all but cited | 1/3 (33%) | 1/1 (100%) |" in text and "| all five | 0/3 (0%) | 1/1 (100%) |" in text
+    assert "correct" not in text and "all four" not in text
     assert stat.S_IMODE((opened(setup).dir / p.REPORT_FILE).stat().st_mode) == 0o600
+
+
+def test_grades_under_the_old_judge_prompt_are_left_out_of_the_report(setup: Setup, claude_stub: StubClaude) -> None:
+    assert run_happy_path(setup, claude_stub) == EXIT_OK
+    before = p.build_report(opened(setup), "opus", "high").models
+    grades = opened(setup).dir / p.GRADES
+    old: list[str] = []
+    for line in grades.read_text().splitlines():
+        record = json.loads(line)
+        record["prompt_version"] = "extract-grade-1"
+        record["criteria"] = {c: {"passed": False, "reason": "old"} for c in ("correct", "lesson", "novel", "scope")}
+        old.append(json.dumps(record))
+    grades.write_text("\n".join(old) + "\n" + grades.read_text())
+    assert p.build_report(opened(setup), "opus", "high").models == before
 
 
 def test_a_span_with_zero_lessons_counts_in_lessons_per_span(setup: Setup, claude_stub: StubClaude) -> None:
@@ -392,9 +408,12 @@ def test_a_span_starting_mid_session_is_extracted_and_graded_from_its_own_turn(
     ]
     claude_stub.queue(drafted(lesson("alpha", [prompt])), verdicts())
     assert go(setup, run) == EXIT_OK
-    draft, judge = (cast(str, c["stdin"]) for c in claude_stub.calls())
+    draft_call, judge_call = claude_stub.calls()
+    draft, judge = cast(str, draft_call["stdin"]), cast(str, judge_call["stdin"])
     assert asked in draft and not any(other in draft for other in others)
-    assert asked in judge.split("<cited>")[1].split("</cited>")[0]
+    judged = cast(str, judge_call["system"]).split("<span>\n")[1].split("</span>")[0]
+    assert asked in judged and not any(other in judged for other in others)
+    assert judge.split("<cited>")[1].split("</cited>")[0].split() == [prompt]
     pilot = opened(setup, run)
     with Store(pilot.scratch("sonnet")) as store:
         (memory,) = [m for m in store.memories() if m.layer == "extracted"]
@@ -451,9 +470,9 @@ def test_a_failed_grade_is_counted_apart_from_the_rates_and_fails_the_run(
     assert "0 spans and 1 grades failed" in capsys.readouterr().out
     figures = p.build_report(opened(setup), "opus", "high").models["sonnet"]
     assert (figures.lessons, figures.graded, figures.grade_failed, figures.failed) == (2, 1, 1, 0)
-    assert (figures.rate("correct"), figures.rate("lesson"), figures.overall) == (1, 0, 0)
+    assert (figures.rate("true"), figures.rate("lesson"), figures.overall) == (1, 0, 0)
     text = (opened(setup).dir / p.REPORT_FILE).read_text()
-    assert "| grades failed | 1 |" in text and "| all four | 0/1 (0%) |" in text
+    assert "| grades failed | 1 |" in text and "| all five | 0/1 (0%) |" in text
     claude_stub.queue()
     assert go(setup) == EXIT_FAILED
     assert claude_stub.calls() == []
