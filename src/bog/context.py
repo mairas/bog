@@ -232,12 +232,14 @@ def _repo(directory: Path, config: Config) -> str | None:
 
 
 def _dir_scope(path: Path, never_store: Iterable[re.Pattern[str]]) -> str | None:
+    """The directory's home scope; None for one that does not exist, which a scope would outlive."""
+    return home_scope(path, never_store) if path.is_dir() else None
+
+
+def home_scope(path: Path, never_store: Iterable[re.Pattern[str]]) -> str | None:
     """`dir:~/<path>` of the resolved path under the resolved home; None
-    outside home, at home itself, for a path that fits no scope or holds
-    never_store text, or for a directory that does not exist, which a scope
-    would outlive."""
-    if not path.is_dir():
-        return None
+    outside home, at home itself, or for a path that fits no scope or holds
+    never_store text."""
     try:
         home = Path(os.path.realpath(Path.home()))
     except RuntimeError:

@@ -1,0 +1,602 @@
+"""The history run: transcripts and older sessions extracted in time order, with the stub `claude` and a real store."""
+
+from __future__ import annotations
+
+import json
+import re
+from collections.abc import Iterator
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import cast
+
+import pytest
+
+from bog import claude, cli, config, failures, history, older, state
+from bog.store.files import Memory
+from bog.store.store import Draft, Store
+from bog.transcripts import Entry, parse_time
+from tests.conftest import StubClaude
+from tests.eval.builder import T
+
+SID_A = "aaaaaaaa-1111-2222-3333-444444444444"
+SID_B = "bbbbbbbb-1111-2222-3333-444444444444"
+SID_SDK = "cccccccc-1111-2222-3333-444444444444"
+OLDER_SID = "older-0001"
+# One span per turn, so a session holds several units.
+SETTINGS = config.Config(extract=config.Extract(span_chars=1))
+QUOTA_REPLY: dict[str, object] = {"result": "usage limit reached", "is_error": True, "exit": 1}
+NO_LESSONS = json.dumps({"lessons": []})
+MOVED_SCOPE = "dir:~/w/boat-ops"
+
+
+class Session(T):
+    """Entry uuids prefixed with the session's, so no two sessions share one."""
+
+    def base(self, kind: str) -> Entry:
+        e = super().base(kind)
+        e["uuid"] = f"{self.session[:8]}-{e['uuid']}"
+        return e
+
+
+@pytest.fixture
+def home(work: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    path = work / "home"
+    path.mkdir()
+    monkeypatch.setenv("HOME", str(path))
+    return path
+
+
+@pytest.fixture
+def store(work: Path) -> Iterator[Store]:
+    with Store(work / "store", (re.compile("(?i)acme corp"),)) as s:
+        yield s
+
+
+@pytest.fixture
+def projects(work: Path) -> Path:
+    return work / "projects"
+
+
+def session(home: Path, sid: str, start: str, entrypoint: str = "cli", place: str = "w/boat-ops") -> Session:
+    return Session(cwd=str(home / place), entrypoint=entrypoint, session=sid, start=parse_time(start))
+
+
+def save(projects: Path, s: T) -> Path:
+    return s.write(projects / "-home-w-boat-ops" / f"{s.session}.jsonl")
+
+
+def uuid_of(s: T, text: str) -> str:
+    for e in s.entries:
+        if text in json.dumps(e):
+            return cast(str, e["uuid"])
+    raise AssertionError(f"no entry holds {text!r}")
+
+
+def lesson(title: str, cites: list[str]) -> dict[str, object]:
+    return {"kind": "learning", "title": title, "summary": title, "body": "", "scope": [], "tags": [], "cites": cites}
+
+
+def drafted(*lessons: dict[str, object]) -> str:
+    return json.dumps({"lessons": list(lessons)})
+
+
+def verdict(name: str, *ids: int) -> str:
+    return json.dumps({"verdict": name, "ids": [f"bog:{i}" for i in ids]})
+
+
+@pytest.fixture
+def fixture(home: Path, projects: Path, work: Path) -> Fixture:
+    return Fixture(home, projects, work)
+
+
+class Fixture:
+    """Two transcripts and an older session, interleaved in time:
+    A1 (09:00), the older session (09:30), B1 (10:00), A2 (11:00)."""
+
+    def __init__(self, home: Path, projects: Path, work: Path) -> None:
+        self.a = session(home, SID_A, "2026-03-02T09:00:00Z")
+        self.a.prompt("alpha-one: the anchor drags in soft mud")
+        self.a.text("A heavier anchor holds.")
+        self.a.clock += timedelta(hours=2)
+        self.a.prompt("alpha-two: thanks")
+        self.a.text("Glad to help.")
+        save(projects, self.a)
+        self.b = session(home, SID_B, "2026-03-02T10:00:00Z")
+        self.b.prompt("bravo-one: the halyard chafes at the sheave")
+        self.b.text("Replace the sheave.")
+        save(projects, self.b)
+        self.older = work / "older.jsonl"
+        entries = [
+            {"id": "o1", "at": "2026-03-02T09:30:00Z", "role": "user", "text": "older-one: the bilge pump clogs"}
+        ]
+        line = {"session": OLDER_SID, "scope": ["repo:example-org/boat-ops"], "entries": entries}
+        self.older.write_text(json.dumps(line) + "\n")
+
+    @property
+    def a1(self) -> str:
+        return uuid_of(self.a, "alpha-one")
+
+    @property
+    def a1_end(self) -> str:
+        return uuid_of(self.a, "heavier anchor")
+
+    @property
+    def a_end(self) -> str:
+        return cast(str, self.a.entries[-1]["uuid"])
+
+    @property
+    def b_end(self) -> str:
+        return cast(str, self.b.entries[-1]["uuid"])
+
+    def replies(self, **over: str | dict[str, object]) -> list[tuple[str, str | dict[str, object]]]:
+        found: dict[str, str | dict[str, object]] = {
+            "alpha-one": drafted(lesson("Anchors drag", [self.a1])),
+            "older-one": drafted(lesson("Bilge clogs", ["o1"])),
+            "bravo-one": drafted(lesson("Halyards chafe", [uuid_of(self.b, "bravo-one")])),
+            "alpha-two": NO_LESSONS,
+        }
+        found.update(over)
+        return list(found.items())
+
+
+def run(
+    store: Store,
+    projects: Path,
+    now: datetime,
+    *,
+    older_file: Path | None = None,
+    settings: config.Config = SETTINGS,
+    workers: int = history.DEFAULT_WORKERS,
+    max_units: int | None = None,
+    dry_run: bool = False,
+) -> int:
+    return history.run(
+        store,
+        settings,
+        lambda: now,
+        projects=projects,
+        older_file=older_file,
+        workers=workers,
+        max_units=max_units,
+        dry_run=dry_run,
+    )
+
+
+def extracted(store: Store) -> list[Memory]:
+    return sorted((m for m in store.memories() if m.layer == "extracted"), key=lambda m: m.id)
+
+
+def drafts_made(claude_stub: StubClaude) -> list[str]:
+    """The draft calls, by the unit text their stdin holds."""
+    found: list[str] = []
+    for call in claude_stub.calls():
+        stdin = cast(str, call["stdin"])
+        found += [k for k in ("alpha-one", "older-one", "bravo-one", "alpha-two") if k in stdin and "<span" in stdin]
+    return found
+
+
+def snapshot(root: Path) -> dict[str, tuple[bytes, int]]:
+    """Every file's bytes and time, but SQLite's shared-memory index, which a read touches."""
+    files = (p for p in root.rglob("*") if p.is_file() and not p.name.endswith("-shm"))
+    return {str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns) for p in files}
+
+
+# --- the happy path -----------------------------------------------------------
+
+
+def test_units_of_both_sources_are_written_in_time_order(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    claude_stub.queue_keyed(*fixture.replies())
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    memories = extracted(store)
+    assert [m.title for m in memories] == ["Anchors drag", "Bilge clogs", "Halyards chafe"]
+    assert [m.created for m in memories] == sorted(m.created for m in memories)
+    assert memories[1].created == parse_time("2026-03-02T09:30:00Z")
+    assert (memories[1].source["session"], memories[1].source["span_end"]) == (OLDER_SID, "o1")
+    assert memories[1].scope == ("repo:example-org/boat-ops",)
+    # The zero-lesson span moves its session's watermark too.
+    assert state.load_span(store.root, SID_A).through == fixture.a_end
+    assert state.load_span(store.root, SID_B).through == fixture.b_end
+    assert sorted(drafts_made(claude_stub)) == ["alpha-one", "alpha-two", "bravo-one", "older-one"]
+
+
+def test_a_rerun_after_a_full_run_does_nothing(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    claude_stub.queue_keyed(*fixture.replies())
+    run(store, projects, now, older_file=fixture.older)
+    claude_stub.queue_keyed(*fixture.replies())
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    assert claude_stub.calls() == [] and len(extracted(store)) == 3
+
+
+def test_as_of_a_time_between_two_units_only_the_first_is_found(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    claude_stub.queue_keyed(*fixture.replies())
+    run(store, projects, now, older_file=fixture.older)
+    between = parse_time("2026-03-02T09:15:00Z")
+    assert [h.memory.title for h in store.search("anchors", at=between)] == ["Anchors drag"]
+    assert store.search("bilge", at=between) == []
+    assert [h.memory.title for h in store.search("bilge")] == ["Bilge clogs"]
+
+
+@pytest.mark.parametrize("reply", ["supersedes", "duplicate"])
+def test_a_span_repeating_an_imported_memory_never_supersedes_it(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude, reply: str
+) -> None:
+    imported = store.save(
+        Draft(
+            "learning",
+            "Anchors drag in mud",
+            "A heavier anchor holds in soft mud",
+            created=parse_time("2026-03-01T09:00:00Z"),
+            source={"type": "imported"},
+        ),
+        now,
+    )
+    claude_stub.queue_keyed(("<draft>", verdict(reply, imported.id)), *fixture.replies())
+    assert run(store, projects, now) == 0
+    assert store.head(imported.id).id == imported.id
+    repeats = [m for m in extracted(store) if m.title == "Anchors drag"]
+    if reply == "duplicate":
+        assert repeats == []
+    else:
+        assert [m.contradicts for m in repeats] == [(imported.id,)]
+
+
+# --- resuming -----------------------------------------------------------------
+
+
+def test_a_run_capped_by_max_units_resumes_at_the_next_unit(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    claude_stub.queue_keyed(*fixture.replies())
+    assert run(store, projects, now, older_file=fixture.older, max_units=2) == 0
+    assert [m.title for m in extracted(store)] == ["Anchors drag", "Bilge clogs"]
+    assert "max-units" in capsys.readouterr().out
+    assert state.load_span(store.root, SID_A).through == fixture.a1_end
+    claude_stub.queue_keyed(*fixture.replies())
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    assert sorted(drafts_made(claude_stub)) == ["alpha-two", "bravo-one"]
+    assert [m.title for m in extracted(store)] == ["Anchors drag", "Bilge clogs", "Halyards chafe"]
+
+
+def test_an_older_unit_done_is_recorded_and_not_extracted_again(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    claude_stub.queue_keyed(*fixture.replies())
+    run(store, projects / "none", now, older_file=fixture.older)
+    lines = (store.root / "state" / history.DONE_FILE).read_text().splitlines()
+    assert [json.loads(line) for line in lines] == [{"session": OLDER_SID, "end": "o1"}]
+    claude_stub.queue_keyed(*fixture.replies())
+    assert run(store, projects / "none", now, older_file=fixture.older) == 0
+    assert claude_stub.calls() == [] and len(extracted(store)) == 1
+
+
+def test_a_transcript_span_the_store_already_holds_moves_the_watermark_without_a_call(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    claude_stub.queue_keyed(*fixture.replies())
+    run(store, projects, now)
+    # A crash between the writes and the watermark leaves the watermark behind.
+    state.save_span(store.root, SID_B, state.SpanState())
+    claude_stub.queue_keyed(*fixture.replies())
+    assert run(store, projects, now) == 0
+    assert claude_stub.calls() == []
+    assert state.load_span(store.root, SID_B).through == fixture.b_end
+    assert len(extracted(store)) == 2
+
+
+# --- aborts and failures ------------------------------------------------------
+
+
+def test_a_quota_abort_stops_the_run_pauses_and_a_rerun_refuses(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    claude_stub.queue_keyed(*fixture.replies(**{"bravo-one": QUOTA_REPLY}))
+    assert run(store, projects, now, older_file=fixture.older) == 1
+    assert [m.title for m in extracted(store)] == ["Anchors drag", "Bilge clogs"]
+    assert state.load_span(store.root, SID_A).through == fixture.a1_end
+    assert state.load_span(store.root, SID_B).through is None
+    until = failures.paused_until(store.root, now)
+    assert until is not None
+    err = capsys.readouterr().err
+    assert "quota" in err and f"{OLDER_SID} through o1" in err
+    claude_stub.queue_keyed(*fixture.replies())
+    assert run(store, projects, now, older_file=fixture.older) == 1
+    assert claude_stub.calls() == []
+    assert f"paused until {until.isoformat()}" in capsys.readouterr().err
+
+
+def test_a_failed_unit_is_reported_and_its_session_waits_while_the_run_goes_on(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    claude_stub.queue_keyed(*fixture.replies(**{"alpha-one": "not json"}))
+    assert run(store, projects, now, older_file=fixture.older) == 1
+    assert [m.title for m in extracted(store)] == ["Bilge clogs", "Halyards chafe"]
+    a = state.load_span(store.root, SID_A)
+    assert (a.through, a.attempts) == (None, 1)
+    # Its draft may have run ahead, but the unit is not settled.
+    assert fixture.a_end not in capsys.readouterr().out
+    claude_stub.queue_keyed(*fixture.replies())
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    assert sorted(drafts_made(claude_stub)) == ["alpha-one", "alpha-two"]
+    assert state.load_span(store.root, SID_A).through == fixture.a_end
+
+
+def timing_out_on(text: str, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Model calls whose message holds `text` time out; the rest reach the stub."""
+    ask = claude.ask
+
+    def asking(system: str, message: str, *args: object, **kwargs: object) -> object:
+        if text in message:
+            raise claude.Abort(claude.TIMEOUT, "model call timed out after 600 s")
+        return ask(system, message, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(claude, "ask", asking)
+
+
+def test_an_older_unit_that_times_out_fails_without_stopping_the_run(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timing_out_on("older-one", monkeypatch)
+    claude_stub.queue_keyed(*fixture.replies())
+    assert run(store, projects, now, older_file=fixture.older) == 1
+    assert [m.title for m in extracted(store)] == ["Anchors drag", "Halyards chafe"]
+    assert failures.paused_until(store.root, now) is None
+    assert not (store.root / "state" / history.DONE_FILE).exists()
+
+
+def test_a_transcript_units_first_timeout_stops_the_run(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timing_out_on("bravo-one", monkeypatch)
+    claude_stub.queue_keyed(*fixture.replies())
+    assert run(store, projects, now, older_file=fixture.older) == 1
+    assert [m.title for m in extracted(store)] == ["Anchors drag", "Bilge clogs"]
+    assert state.load_span(store.root, SID_B).timeouts == 1
+    assert failures.paused_until(store.root, now) is not None
+
+
+def test_a_malformed_older_line_stops_before_any_call(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    fixture.older.write_text(fixture.older.read_text() + '{"session": "x", "scope": [], "entries": [{}]}\n')
+    claude_stub.queue_keyed(*fixture.replies())
+    before = snapshot(store.root)
+    with pytest.raises(older.OlderFileError, match="line 2"):
+        run(store, projects, now, older_file=fixture.older)
+    assert claude_stub.calls() == [] and snapshot(store.root) == before
+
+
+# --- parallel drafts ----------------------------------------------------------
+
+
+def test_drafts_run_ahead_but_reconciles_and_writes_keep_unit_order(
+    home: Path, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    # Every lesson finds this one, so every unit makes a reconcile call.
+    store.save(
+        Draft(
+            "learning",
+            "Windlass notes",
+            "windlass",
+            created=parse_time("2026-03-01T09:00:00Z"),
+            source={"type": "explicit"},
+        ),
+        now,
+    )
+    s = session(home, SID_A, "2026-03-02T09:00:00Z")
+    replies: list[tuple[str, str | dict[str, object]]] = []
+    for n in range(1, 5):
+        s.prompt(f"unit-{n}: the windlass slips")
+        s.text("Noted.")
+        s.clock += timedelta(hours=1)
+        reply = drafted(lesson(f"Windlass lesson{n}", [uuid_of(s, f"unit-{n}")]))
+        # The first unit's draft finishes last.
+        replies.append((f"unit-{n}:", {"result": reply, "sleep": 0.6} if n == 1 else reply))
+        replies.append((f"lesson{n}", verdict("new")))
+    save(projects, s)
+    claude_stub.queue_keyed(*replies)
+    assert run(store, projects, now, workers=4) == 0
+    calls = [cast(str, c["stdin"]) for c in claude_stub.calls()]
+    reconciles = [i for i, stdin in enumerate(calls) if stdin.startswith("<draft>")]
+    order = [int(m[1]) for i in reconciles if (m := re.search(r"title: Windlass lesson(\d)", calls[i]))]
+    assert order == [1, 2, 3, 4]
+    later_drafts = [i for i, stdin in enumerate(calls) if "unit-4:" in stdin and "<span" in stdin]
+    assert later_drafts[0] < reconciles[0]
+    memories = extracted(store)
+    assert [m.title for m in memories] == [f"Windlass lesson{n}" for n in range(1, 5)]
+    assert [m.created for m in memories] == sorted(m.created for m in memories)
+
+
+# --- which sessions count, and their scope ------------------------------------
+
+
+def test_a_non_interactive_transcript_is_excluded_and_counted(
+    fixture: Fixture,
+    home: Path,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sdk = session(home, SID_SDK, "2026-03-02T09:10:00Z", entrypoint="sdk-cli")
+    sdk.prompt("sdk-run: lint the repo")
+    sdk.text("Done.")
+    save(projects, sdk)
+    run(store, projects, now, dry_run=True)
+    assert "non-interactive-entrypoint 1" in capsys.readouterr().out
+    claude_stub.queue_keyed(*fixture.replies())
+    run(store, projects, now)
+    assert all("sdk-run" not in cast(str, c["stdin"]) for c in claude_stub.calls())
+    assert state.load_span(store.root, SID_SDK).through is None
+
+
+def test_a_moved_directory_gives_its_recorded_dir_scope(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    claude_stub.queue_keyed(*fixture.replies())
+    run(store, projects, now)
+    assert {m.scope for m in extracted(store)} == {(MOVED_SCOPE,)}
+    assert MOVED_SCOPE in cast(str, claude_stub.calls()[0]["stdin"])
+
+
+def test_an_alias_maps_a_moved_directory_to_its_repo(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    settings = config.Config(extract=SETTINGS.extract, aliases={MOVED_SCOPE: "repo:example-org/boat-ops"})
+    claude_stub.queue_keyed(*fixture.replies())
+    run(store, projects, now, settings=settings)
+    assert {m.scope for m in extracted(store)} == {("repo:example-org/boat-ops",)}
+
+
+def test_an_existing_directory_keeps_its_own_scope(
+    home: Path, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    (home / "w" / "present").mkdir(parents=True)
+    s = session(home, SID_A, "2026-03-02T09:00:00Z", place="w/present")
+    s.prompt("alpha-one: the anchor drags in soft mud")
+    s.text("A heavier anchor holds.")
+    save(projects, s)
+    claude_stub.queue_keyed(("alpha-one", drafted(lesson("Anchors drag", [uuid_of(s, "alpha-one")]))))
+    run(store, projects, now)
+    assert [m.scope for m in extracted(store)] == [("dir:~/w/present",)]
+
+
+def test_an_older_session_with_a_transcript_is_left_to_the_transcript(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    line = {
+        "session": SID_A,
+        "scope": [],
+        "entries": [{"id": "x1", "at": "2026-03-02T08:00:00Z", "role": "user", "text": "hi"}],
+    }
+    fixture.older.write_text(json.dumps(line) + "\n")
+    run(store, projects, now, older_file=fixture.older, dry_run=True)
+    out = capsys.readouterr().out
+    assert "older sessions excluded: has-a-transcript 1" in out
+
+
+# --- the dry run --------------------------------------------------------------
+
+
+def test_a_dry_run_counts_each_source_and_writes_nothing(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    claude_stub.queue_keyed(*fixture.replies())
+    before = snapshot(store.root)
+    assert run(store, projects, now, older_file=fixture.older, dry_run=True) == 0
+    assert claude_stub.calls() == [] and snapshot(store.root) == before
+    out = capsys.readouterr().out
+    assert "transcripts: 3 pending, 0 done, 2 sessions, 2026-03-02T09:00:20+00:00 to 2026-03-02T11:00:40+00:00" in out
+    assert "older sessions: 1 pending, 0 done, 1 session, 2026-03-02T09:30:00+00:00 to 2026-03-02T09:30:00+00:00" in out
+    assert "transcripts: 0 prompts off the read chain, in 0 files" in out
+
+
+def test_a_dry_run_after_a_capped_run_counts_the_done_units(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    claude_stub.queue_keyed(*fixture.replies())
+    run(store, projects, now, older_file=fixture.older, max_units=2)
+    capsys.readouterr()
+    run(store, projects, now, older_file=fixture.older, dry_run=True)
+    out = capsys.readouterr().out
+    assert "transcripts: 2 pending, 1 done, 2 sessions" in out
+    assert "older sessions: 0 pending, 1 done, 0 sessions" in out
+
+
+def test_a_dry_run_counts_prompts_the_chain_reader_drops(
+    home: Path, store: Store, projects: Path, now: datetime, capsys: pytest.CaptureFixture[str]
+) -> None:
+    s = session(home, SID_A, "2026-03-02T09:00:00Z")
+    s.prompt("first try")
+    s.text("ok")
+    s.rewind(None)
+    s.prompt("second try")
+    s.text("ok")
+    save(projects, s)
+    run(store, projects, now, dry_run=True)
+    assert "transcripts: 1 prompts off the read chain, in 1 files" in capsys.readouterr().out
+
+
+def test_a_dry_run_works_while_paused(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, capsys: pytest.CaptureFixture[str]
+) -> None:
+    failures.pause(store.root, now, "usage limit reached")
+    assert run(store, projects, now, dry_run=True) == 0
+    assert "paused until" in capsys.readouterr().out
+
+
+# --- the command --------------------------------------------------------------
+
+
+def test_the_command_runs_a_dry_run(
+    fixture: Fixture, work: Path, projects: Path, claude_stub: StubClaude, capsys: pytest.CaptureFixture[str]
+) -> None:
+    argv = ["--root", str(work / "store"), "extract-history", "--projects", str(projects)]
+    assert cli.main([*argv, "--older", str(fixture.older), "--dry-run"]) == 0
+    # The default span size holds each session in one span.
+    assert "transcripts: 2 pending" in capsys.readouterr().out
+    assert claude_stub.calls() == []
+
+
+def test_the_command_names_a_malformed_older_line(
+    fixture: Fixture, work: Path, projects: Path, claude_stub: StubClaude, capsys: pytest.CaptureFixture[str]
+) -> None:
+    fixture.older.write_text("{}\n")
+    argv = [
+        "--root",
+        str(work / "store"),
+        "extract-history",
+        "--projects",
+        str(projects),
+        "--older",
+        str(fixture.older),
+    ]
+    assert cli.main(argv) == 1
+    assert "line 1" in capsys.readouterr().err
+    assert claude_stub.calls() == []

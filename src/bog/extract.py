@@ -23,6 +23,8 @@ The memories the span names by `bog:<id>`, explicit saves among them, are
 listed for the model as already held, so they are not drafted again. Agent
 results are kept, cut short; subagent transcripts are not read.
 
+The draft calls read no store, so a history run (bog.history) makes them
+for several spans at once and reconciles the spans one at a time.
 The draft call returns lessons, each citing the entries it rests on; a
 lesson citing none, or an entry outside the span, is dropped. Provenance
 comes from the cited entries (bog.provenance). For each lesson the store is
@@ -347,13 +349,18 @@ def read_span(
     return Span(kept, items, known, compacted, chars) if kept else Span([], [], set(), False)
 
 
+def finished_span(entries: list[Entry], after: str | None, now: datetime, settings: Config) -> Span:
+    """The span after `after` of a session whose last turn has ended."""
+    rules = settings.extract
+    quiet = timedelta(minutes=rules.quiet_minutes)
+    return read_span(entries, after, now, quiet, rules.skip_tools, True, rules.span_chars)
+
+
 def spans(entries: list[Entry], after: str | None, now: datetime, settings: Config) -> list[Span]:
     """The spans a finished session holds after `after`, each read from the
     end of the one before, until none is left or a span's end does not advance."""
-    rules = settings.extract
-    quiet = timedelta(minutes=rules.quiet_minutes)
     found: list[Span] = []
-    while (span := read_span(entries, after, now, quiet, rules.skip_tools, True, rules.span_chars)).entries:
+    while (span := finished_span(entries, after, now, settings)).entries:
         if span.end == after:
             break
         found.append(span)
@@ -608,7 +615,7 @@ def extracted_ends(store: Store) -> set[str]:
     return ends
 
 
-def _done_through(span: Span, ends: set[str]) -> str | None:
+def done_through(span: Span, ends: set[str]) -> str | None:
     return next((cast(str, e["uuid"]) for e in reversed(span.entries) if e["uuid"] in ends), None)
 
 
@@ -673,7 +680,7 @@ def _extract(
     span_state = state.load_span(root, session)
     quiet = timedelta(minutes=rules.quiet_minutes)
     span = read_span(entries, span_state.through, now, quiet, rules.skip_tools, complete, rules.span_chars)
-    if span.entries and (done := _done_through(span, extracted_ends(store))) is not None:
+    if span.entries and (done := done_through(span, extracted_ends(store))) is not None:
         span_state = state.SpanState(through=done)
         state.save_span(root, session, span_state)
         span = read_span(entries, done, now, quiet, rules.skip_tools, complete, rules.span_chars)
@@ -730,7 +737,7 @@ def settle(
     root = store.root
     out = Outcome(NOTHING)
     try:
-        planned = reconcile(store, span, session, scope, settings, _take(drafts(), out), out) if span.items else []
+        planned = reconciled(store, span, session, scope, settings, drafts, out)
     except Failed as e:
         out.made = e.made + out.made
         out.status, out.detail = FAILED, _fail(store, session, span_state, span, last, e.detail, clock())
@@ -786,10 +793,22 @@ class Drafts:
     made: list[claude.Call] = field(default_factory=list[claude.Call])
 
 
-def _take(drafts: Drafts, out: Outcome) -> list[Lesson]:
-    out.made += drafts.made
-    out.dropped += drafts.dropped
-    return drafts.lessons
+def reconciled(
+    store: Store,
+    span: Span,
+    session: str,
+    scope: tuple[str, ...],
+    settings: Config,
+    drafts: Callable[[], Drafts],
+    out: Outcome,
+) -> list[tuple[Draft, Plan]]:
+    """The span's lessons, drafted by `drafts` unless the span has no items, then reconciled."""
+    if not span.items:
+        return []
+    found = drafts()
+    out.made += found.made
+    out.dropped += found.dropped
+    return reconcile(store, span, session, scope, settings, found.lessons, out)
 
 
 def _ask(system: str, message: str, parse: Callable[[str], T], settings: Config, made: list[claude.Call]) -> T:
