@@ -83,7 +83,7 @@ Back up the whole root; the parts differ in what losing them costs.
 Must be backed up:
 
 - `memories/`: the memories themselves. Nothing else holds them.
-- `config.toml`: your `never_store` patterns, umbrellas, aliases and settings.
+- `config.toml`: your `never_store` patterns, umbrellas and settings.
 - `state/counter`: without it the next id is one above the highest id in `memories/` (`Store._next_id`), so the id of a memory whose file was deleted could be given again.
 - `state/sweep-watermark.json`: without it the next sweep writes a new one at its own time, and sessions that fell quiet before then but were not yet summarized are never summarized.
 
