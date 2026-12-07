@@ -107,6 +107,20 @@ def test_the_judge_sees_the_stores_hits_as_of_the_spans_end_without_the_memory_i
     assert f"bog:{later.id}" not in existing and f"bog:{memory.id}" not in existing
 
 
+def test_the_judge_does_not_see_the_lessons_written_from_the_same_span(
+    store: Store, grader: g.Grader, now: datetime, claude_stub: StubClaude
+) -> None:
+    other_span = save(store, now, "Relay diode lore", START, session="s1", span_end="e0", cites=("e0",))
+    memory = lesson(store, now)
+    sibling = save(store, now, "Relay diode sizing", START, session="s1", span_end="e4", cites=("e3",))
+    claude_stub.queue(verdicts(), verdicts())
+    for graded in (memory, sibling):
+        grader.grade("haiku", store, graded, SCOPE, ITEMS)
+    first, second = (stdin(claude_stub, n).split("<existing>")[1].split("</existing>")[0] for n in (0, 1))
+    assert f"bog:{other_span.id}" in first and f"bog:{other_span.id}" in second
+    assert f"bog:{sibling.id}" not in first and f"bog:{memory.id}" not in second
+
+
 def test_a_memory_it_supersedes_or_contradicts_is_marked_among_the_hits(
     store: Store, grader: g.Grader, now: datetime, claude_stub: StubClaude
 ) -> None:

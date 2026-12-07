@@ -10,8 +10,8 @@ One call per memory. The judge sees the memory, the session's project
 scopes, the cited entries as the extractor rendered them to the draft call
 (cut at ENTRY_CHARS), and what the store held on the subject when the memory
 was written: the search the extractor runs, as of the span's end, without
-the memory itself, plus any memory it superseded, which that search no
-longer finds current.
+the memory itself and the other lessons written from its span, plus any
+memory it superseded, which that search no longer finds current.
 
 Results: one record per (extraction model, memory id, prompt version, judge
 model, effort); a key already there is returned without a call. A reply off
@@ -31,7 +31,7 @@ from typing import cast
 from bog import claude
 from bog.eval.judge import DEFAULT_EFFORT, DEFAULT_MODEL
 from bog.eval.results import TIME_FORMAT, Json, Malformed, Results, calls_from, integer, optional_string, string
-from bog.extract import CANDIDATES, SUMMARY_CHARS, TITLE_CHARS, Item
+from bog.extract import CANDIDATES, EXTRACTED_LAYER, SUMMARY_CHARS, TITLE_CHARS, Item
 from bog.prompts import Prompt
 from bog.provenance import SESSION
 from bog.store.files import Memory
@@ -135,11 +135,23 @@ def _entry(item: Item) -> str:
     return f'<entry uuid="{item.uuid}" from="{source}"{tools}>\n{neutralize(text)}\n</entry>'
 
 
+def _same_span(memory: Memory, other: Memory) -> bool:
+    """Both written from one span: the extractor's search never saw the other."""
+    span = [memory.source.get(k) for k in ("session", "span_end")]
+    return (
+        other.layer == EXTRACTED_LAYER
+        and all(isinstance(v, str) for v in span)
+        and [other.source.get(k) for k in ("session", "span_end")] == span
+    )
+
+
 def existing(store: Store, memory: Memory) -> list[Memory]:
-    """What the store held on the memory's subject when it was written."""
+    """What the store held on the memory's subject when it was written: the
+    lessons written from the same span are not among it."""
+    left_out = 1 + sum(_same_span(memory, m) for m in store.memories(at=memory.created) if m.id != memory.id)
     query = " ".join([memory.title, memory.summary, *memory.tags])
-    hits = [h.memory for h in store.search(query, at=memory.created, limit=CANDIDATES + 1)]
-    found = [m for m in hits if m.id != memory.id][:CANDIDATES]
+    hits = [h.memory for h in store.search(query, at=memory.created, limit=CANDIDATES + left_out)]
+    found = [m for m in hits if m.id != memory.id and not _same_span(memory, m)][:CANDIDATES]
     for old in memory.supersedes:
         replaced = store.get(old)
         if replaced is not None and all(m.id != old for m in found):
