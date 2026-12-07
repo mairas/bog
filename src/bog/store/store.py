@@ -266,8 +266,10 @@ class Store:
         letter case, with a copy holding the new one in its place; the
         memories replaced, or in a dry run those that would be. The copy
         keeps every field but `written_at`, `created` included, so it wins
-        the tie and an as-of read at any past time finds it. Every copy is
-        checked before the first is written."""
+        the tie and an as-of read at any past time finds it; of its
+        `contradicts`, only the memories the store still holds, since a
+        rebuild retires some. Every copy is checked before the first is
+        written."""
         old, new = (self._project_scope(text, side) for text, side in ((old, "old"), (new, "new")))
         if fold(old) == fold(new):
             raise StoreError("the old and new scopes are the same scope")
@@ -289,8 +291,8 @@ class Store:
         except ScopeError as e:
             raise StoreError(f"the {side} scope {e}") from None
 
-    @staticmethod
-    def _rescoped(memory: Memory, old: str, new: str) -> Draft:
+    def _rescoped(self, memory: Memory, old: str, new: str) -> Draft:
+        """With the lock held and the index reconciled."""
         replaced = [new if fold(s) == fold(old) else s for s in memory.scope]
         first = next(i for i, s in enumerate(replaced) if fold(s) == fold(new))
         scope = tuple(s for i, s in enumerate(replaced) if i == first or fold(s) != fold(new))
@@ -304,7 +306,7 @@ class Store:
             memory.status,
             memory.created,
             memory.source,
-            memory.contradicts,
+            tuple(i for i in memory.contradicts if self.index.get(i) is not None),
         )
 
     def retire(self, memory_ids: Iterable[int]) -> int:

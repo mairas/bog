@@ -163,3 +163,15 @@ def test_other_scopes_are_kept_as_they_are(store: Store, now: datetime) -> None:
     original = store.save(draft(scope=("lang:Python", "lang:python", OLD)), now)
     store.rescope(OLD, NEW, now)
     assert head(store, original).scope == ("lang:Python", "lang:python", NEW)
+
+
+def test_a_contradiction_of_a_retired_memory_is_dropped_from_the_copy(store: Store, now: datetime) -> None:
+    gone = store.save(draft("Retired view", scope=(), source={"type": "extracted"}), now)
+    disagreeing = store.save(draft("Disagrees", contradicts=(gone.id,)), now)
+    newer = store.save(draft("Newer"), now + timedelta(minutes=1))
+    store.retire([gone.id])
+    later = now + timedelta(hours=1)
+    assert len(store.rescope(OLD, NEW, later, dry_run=True)) == 2
+    assert sorted(m.id for m in store.rescope(OLD, NEW, later)) == [disagreeing.id, newer.id]
+    assert head(store, disagreeing).contradicts == ()
+    assert head(store, newer).scope == (NEW,)

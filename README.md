@@ -113,7 +113,7 @@ bog rescope dir:~/work/widget repo:acme-corp/widget --dry-run
 bog rescope dir:~/work/widget repo:acme-corp/widget
 ```
 
-Both are full scopes, `repo:[<owner>/]<name>` or `dir:~/<path>`; the old one matches in any letter case. Each current memory holding the old scope is superseded by a copy holding the new one in its place, or only the new one where it already held both, with every other field kept, its `created` time included, so a search as of any earlier time finds the copy too. The original stays on disk as a superseded memory; memories already superseded keep their old scope. The command prints how many memories it rewrote, by kind; `--dry-run` prints the same counts and writes nothing. A second run finds nothing to rewrite. It refuses while a rebuild of the extracted layer is in progress.
+Both are full scopes, `repo:[<owner>/]<name>` or `dir:~/<path>`; the old one matches in any letter case. Each current memory holding the old scope is superseded by a copy holding the new one in its place, or only the new one where it already held both, with every other field kept, its `created` time included, so a search as of any earlier time finds the copy too; only a contradicted memory that a rebuild has since retired is dropped from the copy's list. The original stays on disk as a superseded memory; memories already superseded keep their old scope. The command prints how many memories it rewrote, by kind; `--dry-run` prints the same counts and writes nothing. A second run finds nothing to rewrite. It refuses while a rebuild of the extracted layer is in progress.
 
 ## Importing memories
 
