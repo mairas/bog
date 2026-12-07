@@ -11,12 +11,19 @@ FETCHED = Cited(TOOL, ("WebFetch",))
 READ = Cited(TOOL, ("Read", "Bash"))
 
 
-def test_a_lesson_citing_a_prompt_is_the_users() -> None:
-    assert derive([FETCHED, REPLY, PROMPT]) == Provenance(USER)
+def test_the_least_trusted_cited_entry_decides() -> None:
+    assert derive([FETCHED, REPLY, PROMPT]) == Provenance(TOOL, ("WebFetch",))
+    assert derive([FETCHED, REPLY]) == Provenance(TOOL, ("WebFetch",))
+    assert derive([PROMPT, READ]) == Provenance(TOOL, ("Bash", "Read"))
 
 
-def test_a_lesson_citing_the_agents_own_text_and_no_prompt_is_the_sessions() -> None:
-    assert derive([FETCHED, REPLY]) == Provenance(SESSION)
+def test_a_lesson_citing_the_agents_own_text_and_no_tool_result_is_the_sessions() -> None:
+    assert derive([PROMPT, REPLY]) == Provenance(SESSION)
+    assert derive([REPLY]) == Provenance(SESSION)
+
+
+def test_a_lesson_citing_only_prompts_is_the_users() -> None:
+    assert derive([PROMPT, PROMPT]) == Provenance(USER)
 
 
 def test_a_lesson_citing_only_tool_results_is_the_tools_with_their_names() -> None:

@@ -1,12 +1,13 @@
 """Where an extracted lesson comes from, derived from the entries it cites
 rather than from the model's word for it.
 
-A lesson citing a prompt is the user's; one citing the main agent's own
-text, and no prompt, is the session's; one citing only tool results is the
-tools', recorded with their names. Tool output is text nobody in the
-session vouched for, so a tool lesson cannot apply everywhere (its
-`everywhere` scope becomes the session's repo) and cannot supersede a
-memory.
+The least trusted entry a lesson cites decides: one citing any tool result
+is the tools', recorded with their names; else one citing the main agent's
+own text is the session's; else, citing only prompts, it is the user's.
+Tool output is text nobody in the session vouched for, and a prompt cited
+beside it does not vouch for it either, so a tool lesson cannot apply
+everywhere (its `everywhere` scope becomes the session's repo) and cannot
+supersede a memory.
 """
 
 from __future__ import annotations
@@ -42,11 +43,11 @@ def derive(cited: Sequence[Cited]) -> Provenance | None:
     if not cited:
         return None
     roles = {c.role for c in cited}
-    if USER in roles:
-        return Provenance(USER)
+    if TOOL in roles:
+        return Provenance(TOOL, tuple(sorted({tool for c in cited for tool in c.tools})))
     if SESSION in roles:
         return Provenance(SESSION)
-    return Provenance(TOOL, tuple(sorted({tool for c in cited for tool in c.tools})))
+    return Provenance(USER)
 
 
 def narrow(scope: tuple[str, ...], provenance: Provenance, session_scope: tuple[str, ...]) -> tuple[str, ...]:

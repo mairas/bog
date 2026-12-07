@@ -279,6 +279,24 @@ def test_a_lesson_citing_only_a_web_fetch_is_a_tool_memory_that_cannot_spread_or
     assert render.line(memory, now).endswith("(from tool output)")
 
 
+def test_a_lesson_citing_a_prompt_and_a_web_fetch_is_a_tool_memory(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    old = existing(store, now)
+    s = T(cwd="/work/boat-ops", session=SESSION)
+    s.prompt("What does the relay datasheet say?")
+    s.tool("WebFetch", "Coil relays need a flyback diode across the coil.", url="https://docs.example/relay")
+    s.text("Done reading.")
+    cites = [uuid_of(s, "relay datasheet"), uuid_of(s, "Coil relays need")]
+    claude_stub.queue(drafted(lesson(cites, scope=["everywhere"])), verdict("supersedes", old.id))
+    memory = run(store, transcript(work, s), now).written[0]
+    assert memory.source["provenance"] == "tool" and memory.source["tools"] == ("WebFetch",)
+    assert memory.scope == SCOPE
+    assert (memory.supersedes, memory.contradicts) == ((), ())
+    assert store.get(old.id) == old
+    assert render.line(memory, now).endswith("(from tool output)")
+
+
 def test_a_draft_citing_no_entry_or_an_unknown_one_is_dropped(
     work: Path, store: Store, now: datetime, claude_stub: StubClaude
 ) -> None:
