@@ -131,6 +131,7 @@ class SpanState:
     parked: bool = False
     error: str | None = None
     timeouts: int = 0  # model calls that timed out on the span ending at failed_through
+    parked_at: str | None = None  # the transcript's last entry when the session was parked
 
 
 def load_span(root: Path, session_id: str) -> SpanState:
@@ -140,9 +141,9 @@ def load_span(root: Path, session_id: str) -> SpanState:
     data = read_json(session_dir(root, session_id) / SPAN_FILE)
     if data is None:
         return SpanState()
-    through, failed, error = data.get("through"), data.get("failed_through"), data.get("error")
+    through, failed, error, parked_at = (data.get(k) for k in ("through", "failed_through", "error", "parked_at"))
     attempts, parked, timeouts = data.get("attempts", 0), data.get("parked", False), data.get("timeouts", 0)
-    if not all(isinstance(v, str | None) for v in (through, failed, error)):
+    if not all(isinstance(v, str | None) for v in (through, failed, error, parked_at)):
         return SpanState()
     if not all(isinstance(v, int) and not isinstance(v, bool) for v in (attempts, timeouts)):
         return SpanState()
@@ -155,6 +156,7 @@ def load_span(root: Path, session_id: str) -> SpanState:
         parked,
         cast(str | None, error),
         cast(int, timeouts),
+        cast(str | None, parked_at),
     )
 
 

@@ -41,7 +41,7 @@ timeout does the same once, and every later timeout of a span with the
 same end counts as a failed attempt instead, as the sweep's does. A
 reply that cannot be parsed counts a failed attempt (an off-shape lesson
 in a draft reply is dropped, not the reply); the fifth parks the session
-until its transcript grows, with a failure the user sees. Each memory
+until its transcript gains an entry, with a failure the user sees. Each memory
 records its span (`source.session` and `source.span_end`), so a rerun
 after a crash between the writes and the watermark finds the span done and
 writes nothing new; an entry extracted under any session counts as done.
@@ -576,13 +576,22 @@ def _done_through(span: Span, ends: set[str]) -> str | None:
     return next((cast(str, e["uuid"]) for e in reversed(span.entries) if e["uuid"] in ends), None)
 
 
-def _fail(store: Store, session: str, span_state: state.SpanState, span: Span, detail: str, now: datetime) -> str:
-    """Count a failed attempt at the span; the last parks the session until its transcript grows."""
+def _last_entry(entries: list[Entry]) -> str | None:
+    return next((cast(str, e["uuid"]) for e in reversed(entries) if isinstance(e.get("uuid"), str)), None)
+
+
+def _fail(
+    store: Store, session: str, span_state: state.SpanState, span: Span, last: str | None, detail: str, now: datetime
+) -> str:
+    """Count a failed attempt at the span; the last parks the session until its
+    transcript's last entry is another than `last`. Not until the span's end
+    moves: a span capped at `span_chars` ends at the same turn however much
+    the session grows."""
     detail = scrub(detail, store.never_store)
     span_state.attempts += 1
     span_state.failed_through, span_state.error = span.end, detail
     if span_state.attempts >= MAX_ATTEMPTS:
-        span_state.parked = True
+        span_state.parked, span_state.parked_at = True, last
         failures.record(store.root, JOB, session, f"parked after {span_state.attempts} attempts: {detail}", now)
     state.save_span(store.root, session, span_state)
     return detail
@@ -635,7 +644,7 @@ def _extract(
     if not span.entries:
         return Outcome(NO_SPAN)
     if span_state.parked:
-        if span_state.failed_through == span.end:
+        if span_state.parked_at == _last_entry(entries):
             return Outcome(PARKED, span_state.error or "")
         span_state = state.SpanState(through=span_state.through)
     due = state.span_due(
@@ -655,7 +664,10 @@ def _extract(
     try:
         planned = _reconciled(store, span, session, scope, settings, out) if span.items else []
     except _Failed as e:
-        out.status, out.detail = FAILED, _fail(store, session, span_state, span, e.detail, clock())
+        out.status, out.detail = (
+            FAILED,
+            _fail(store, session, span_state, span, _last_entry(entries), e.detail, clock()),
+        )
         return out
     except claude.Abort as e:
         if e.status != claude.TIMEOUT:
@@ -667,7 +679,8 @@ def _extract(
         if span_state.timeouts < TIMEOUTS_BEFORE_FAILED:
             state.save_span(root, session, span_state)
             raise
-        out.status, out.detail = FAILED, _fail(store, session, span_state, span, f"{e.status}: {e.detail}", clock())
+        detail = f"{e.status}: {e.detail}"
+        out.status, out.detail = FAILED, _fail(store, session, span_state, span, _last_entry(entries), detail, clock())
         return out
     refused = False
     for draft, plan in planned:

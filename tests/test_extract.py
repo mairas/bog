@@ -901,6 +901,28 @@ def test_an_unparseable_reply_counts_an_attempt_and_parks_the_session_at_the_las
     assert state.load_span(store.root, SESSION) == state.SpanState(through=cast(str, s.entries[-1]["uuid"]))
 
 
+def test_a_parked_capped_span_is_retried_once_the_transcript_grows(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    # The first turn alone is a span: growth never moves its end.
+    for _ in range(extract.MAX_ATTEMPTS):
+        claude_stub.queue("not json", "still not json")
+        run(store, path, now, capped(1))
+    claude_stub.queue()
+    assert run(store, path, now, capped(1)).status == extract.PARKED
+    for n in range(3):
+        s.prompt(f"Next step {n}")
+        s.text(f"Done {n}.")
+    transcript(work, s)
+    claude_stub.queue(drafted())
+    out = run(store, path, now, capped(1))
+    assert (out.status, out.calls) == (extract.NOTHING, 1)
+    assert "bilge relay chatters" in stdin(claude_stub.calls()[0])
+    assert watermark(store) == uuid_of(s, "no flyback diode")
+
+
 def test_an_unparseable_reconcile_counts_an_attempt_and_writes_nothing(
     work: Path, store: Store, now: datetime, claude_stub: StubClaude
 ) -> None:
