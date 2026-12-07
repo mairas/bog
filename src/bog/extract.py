@@ -36,12 +36,12 @@ supersedes nothing.
 
 Every model call is made before anything is written, so a failure that
 stops the run (claude.Abort) writes nothing and leaves the watermark. A
-reply that cannot be parsed counts a failed attempt; the fifth parks the
-session until its transcript grows, with a failure the user sees. Each
-memory records its span (`source.session` and `source.span_end`), so a
-rerun after a crash between the writes and the watermark finds the span
-done and writes nothing new; an entry extracted under any session counts
-as done.
+reply that cannot be parsed counts a failed attempt (an off-shape lesson
+in a draft reply is dropped, not the reply); the fifth parks the session
+until its transcript grows, with a failure the user sees. Each memory
+records its span (`source.session` and `source.span_end`), so a rerun
+after a crash between the writes and the watermark finds the span done and
+writes nothing new; an entry extracted under any session counts as done.
 """
 
 from __future__ import annotations
@@ -184,7 +184,7 @@ class Outcome:
     detail: str = ""
     written: list[Memory] = field(default_factory=list[Memory])
     duplicates: int = 0  # lessons the store or a fuller lesson of the span already holds
-    dropped: int = 0  # lessons citing nothing, or what the span does not hold
+    dropped: int = 0  # lessons off-shape, citing nothing, or citing what the span does not hold
     calls: int = 0
 
 
@@ -340,45 +340,53 @@ def draft_message(scope: tuple[str, ...], known: str, text: str, part: int, part
     )
 
 
-def _strings(value: object, name: str) -> tuple[str, ...]:
+class _OffShape(ValueError):
+    """A lesson the reply holds in a shape it cannot be written in."""
+
+
+def _strings(value: object) -> tuple[str, ...]:
     if not isinstance(value, list) or not all(isinstance(v, str) for v in cast(list[object], value)):
-        raise claude.Invalid(f"a lesson's {name} is not a list of strings")
+        raise _OffShape
     return tuple(v.strip() for v in cast(list[str], value) if v.strip())
 
 
-def _text(value: object, name: str) -> str:
+def _text(value: object) -> str:
     if not isinstance(value, str):
-        raise claude.Invalid(f"a lesson's {name} is not a string")
+        raise _OffShape
     return value.strip()
 
 
-def parse_lessons(reply: str) -> list[Lesson]:
+def _lesson(raw: object) -> Lesson:
+    if not isinstance(raw, dict):
+        raise _OffShape
+    data = cast(dict[str, object], raw)
+    kind, title = data.get("kind"), _text(data.get("title"))
+    if kind not in LESSON_KINDS or not title:
+        raise _OffShape
+    return Lesson(
+        kind=cast(str, kind),
+        title=title,
+        summary=_text(data.get("summary", "")),
+        body=_text(data.get("body", "")),
+        scope=_strings(data.get("scope", [])),
+        tags=_strings(data.get("tags", [])),
+        cites=_strings(data.get("cites", [])),
+    )
+
+
+def parse_lessons(reply: str) -> tuple[list[Lesson], int]:
+    """The reply's lessons, and how many were dropped as off-shape: one
+    malformed lesson does not cost the others."""
     value = claude.reply_object(reply).get("lessons")
     if not isinstance(value, list):
         raise claude.Invalid("no lessons list")
     lessons: list[Lesson] = []
     for raw in cast(list[object], value):
-        if not isinstance(raw, dict):
-            raise claude.Invalid("a lesson is not an object")
-        data = cast(dict[str, object], raw)
-        kind = data.get("kind")
-        if kind not in LESSON_KINDS:
-            raise claude.Invalid(f"a lesson's kind is not one of {', '.join(LESSON_KINDS)}")
-        title = _text(data.get("title"), "title")
-        if not title:
-            raise claude.Invalid("a lesson has no title")
-        lessons.append(
-            Lesson(
-                kind=cast(str, kind),
-                title=title,
-                summary=_text(data.get("summary", ""), "summary"),
-                body=_text(data.get("body", ""), "body"),
-                scope=_strings(data.get("scope", []), "scope"),
-                tags=_strings(data.get("tags", []), "tags"),
-                cites=_strings(data.get("cites", []), "cites"),
-            )
-        )
-    return lessons
+        try:
+            lessons.append(_lesson(raw))
+        except _OffShape:
+            continue
+    return lessons, len(cast(list[object], value)) - len(lessons)
 
 
 # --- the reconcile call -------------------------------------------------------
@@ -625,7 +633,11 @@ def _reconciled(
     chunks = chunk(_turns(span.items), CHUNK_TOKEN_BUDGET)
     lessons: list[Lesson] = []
     for part, text in enumerate(chunks, 1):
-        lessons += _ask(prompt.text, draft_message(scope, known, text, part, len(chunks)), parse_lessons, settings, out)
+        found, off_shape = _ask(
+            prompt.text, draft_message(scope, known, text, part, len(chunks)), parse_lessons, settings, out
+        )
+        lessons += found
+        out.dropped += off_shape
     cited = {item.uuid: item.cited for item in span.items}
     generation = state.generation(store.root)
     # Numbered by the lesson's place in the draft, so a number names one lesson for good.

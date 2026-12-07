@@ -708,13 +708,37 @@ def test_an_unparseable_reconcile_counts_an_attempt_and_writes_nothing(
     assert state.load_span(store.root, SESSION).attempts == 1
 
 
-def test_a_lesson_of_another_kind_is_an_invalid_reply(
+def test_off_shape_lessons_are_dropped_and_the_others_written(
     work: Path, store: Store, now: datetime, claude_stub: StubClaude
 ) -> None:
     s = session()
-    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")], kind="checkpoint")), drafted())
+    cause = uuid_of(s, "bilge relay")
+    claude_stub.queue(
+        json.dumps(
+            {
+                "lessons": [
+                    lesson([cause], kind="insight"),
+                    lesson([cause], title="  "),
+                    lesson([cause], tags="relay"),
+                    lesson([cause], body=3),
+                    "a lesson",
+                    lesson([cause]),
+                ]
+            }
+        )
+    )
     out = run(store, transcript(work, s), now)
-    assert (out.status, out.calls) == (extract.NOTHING, 2)
+    assert (out.status, len(out.written), out.dropped, out.calls) == (extract.EXTRACTED, 1, 5, 1)
+    assert watermark(store) == s.entries[-1]["uuid"]
+
+
+def test_a_reply_without_a_lessons_list_counts_an_attempt(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    claude_stub.queue('{"items": []}', '{"lessons": "none"}')
+    out = run(store, transcript(work, session()), now)
+    assert (out.status, out.calls) == (extract.FAILED, 2)
+    assert state.load_span(store.root, SESSION).attempts == 1
 
 
 def test_a_token_in_a_draft_is_masked_before_the_file_is_written(
