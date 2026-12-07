@@ -1042,6 +1042,20 @@ def test_a_transcript_deleted_during_a_rebuild_is_dropped_and_keeps_its_earlier_
     assert run(store, projects, now, older_file=fixture.older) == 0 and claude_stub.calls() == []
 
 
+def test_a_rebuild_unit_the_store_holds_is_done_without_the_done_file(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    first_generation(fixture, store, projects, now, claude_stub)
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    run(store, projects, now, older_file=fixture.older, rebuild=True, max_units=2)
+    # A stop between a unit's writes and its done line leaves the unit unrecorded.
+    (store.root / "state" / history.REBUILD_DONE_FILE).unlink()
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now, older_file=fixture.older) == 0
+    assert sorted(drafts_made(claude_stub)) == ["alpha-two", "bravo-one"]
+    assert sorted(m.title for m in extracted(store) if m.source["generation"] == "2") == sorted(SECOND.values())
+
+
 def test_bog_extract_refuses_while_a_rebuild_is_in_progress(
     fixture: Fixture,
     work: Path,
