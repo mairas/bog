@@ -77,7 +77,18 @@ def test_a_torn_last_line_is_ignored_and_the_next_record_starts_its_own(work: Pa
     assert lines[1] == '{"name": "qu'
 
 
-@pytest.mark.parametrize("name", ["recall-queries", "recall-pick", "judge-screen", "judge-grade"])
+@pytest.mark.parametrize(
+    "name",
+    [
+        "recall-queries",
+        "recall-pick",
+        "judge-screen",
+        "judge-grade",
+        "extract-draft",
+        "extract-reconcile",
+        "extract-grade",
+    ],
+)
 def test_a_bundled_prompt_is_frozen_when_used(work: Path, name: str) -> None:
     registry = work / "prompts.jsonl"
     prompt = bundled(name, registry)

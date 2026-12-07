@@ -30,7 +30,7 @@ from urllib.parse import urlsplit
 
 from bog.config import Config
 from bog.mask import scrub
-from bog.scopes import DIR_PREFIX, DIR_RE, REPO_IDENTITY_RE, REPO_PREFIX, fold, normalize
+from bog.scopes import DIR_PREFIX, DIR_RE, EVERYWHERE, REPO_IDENTITY_RE, REPO_PREFIX, fold, normalize
 from bog.store.files import Memory
 from bog.store.index import SEARCH_LIMIT, Hit
 from bog.store.store import Store
@@ -98,7 +98,7 @@ class Context:
         current = {fold(self.aliases.get(s, s)) for s in own}
         best = NO_MATCH_BOOST
         for s in scope:
-            if s == "everywhere":
+            if s == EVERYWHERE:
                 best = max(best, EVERYWHERE_BOOST)
             elif s.startswith((REPO_PREFIX, DIR_PREFIX)):
                 if fold(self.aliases.get(fold(s), s)) in current:

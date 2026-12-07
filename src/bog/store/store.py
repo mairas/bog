@@ -63,6 +63,8 @@ class Draft:
     status: str = ""
     created: datetime | None = None  # valid time; None is the save time
     source: Mapping[str, SourceValue] = field(default_factory=lambda: {"type": "explicit"})
+    # Memories it disagrees with that stay current beside it.
+    contradicts: tuple[int, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -308,6 +310,9 @@ class Store:
     def _write(self, draft: Draft, target: int | None, now: datetime) -> Memory:
         """With the lock held and the index reconciled."""
         head = None if target is None else self._head(target)
+        for other in draft.contradicts:
+            if self.index.get(other) is None:
+                raise StoreError(f"no memory bog:{other}")
         created = now if draft.created is None else draft.created
         memory = Memory(
             id=self._next_id(),
@@ -320,6 +325,7 @@ class Store:
             scope=draft.scope,
             tags=draft.tags,
             status=draft.status,
+            contradicts=draft.contradicts,
             body=draft.body,
         )
         if head is not None:

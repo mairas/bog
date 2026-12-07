@@ -1,0 +1,791 @@
+"""The extractor: a transcript span turned into lesson memories.
+
+A span is a session's entries after the last one extracted (the watermark)
+up to the last complete turn: the whole tail when the caller knows the
+last turn ended or the session has been quiet, else the entries before
+the latest prompt. A span also ends at the first turn boundary where its
+text reaches `extract.span_chars`, so a long backlog is extracted span by
+span and an abort costs one span's calls. Entries a rewind abandoned are
+not read. The span is
+condensed into entries the model can cite by uuid, leaving out what memory
+systems wrote into the session and nothing a person did not see:
+
+- attachments, which hold every hook's injected context, and the system
+  reminders Claude Code and hooks add to prompts and tool results;
+- meta entries, compaction summaries, and copies of a compaction's
+  preserved entries;
+- the calls and results of bog's own tools (its MCP tools, a Bash command
+  running `bog`, its plugin agents) and of the tools matching
+  `extract.skip_tools`;
+- any prompt, reply or result carrying a `bog:<id>`.
+
+The memories the span names by `bog:<id>`, explicit saves among them, are
+listed for the model as already held, so they are not drafted again. Agent
+results are kept, cut short; subagent transcripts are not read.
+
+The draft call returns lessons, each citing the entries it rests on; a
+lesson citing none, or an entry outside the span, is dropped. Provenance
+comes from the cited entries (bog.provenance). For each lesson the store is
+searched as of the span's end, and a reconcile call, given the hits and the
+lessons already planned for the span, says whether it is new, a duplicate,
+supersedes or contradicts them. The reply may name only those candidates. A
+duplicate of a planned lesson is dropped; a lesson superseding one replaces
+it in the plan and takes over its target. Extraction supersedes only an extracted memory
+created before the lesson; against any other memory it would replace, it
+records `contradicts` and leaves that memory current. A tool lesson
+supersedes nothing.
+
+Every model call is made before anything is written, so a failure that
+stops the run (claude.Abort) writes nothing and leaves the watermark; a
+timeout does the same once, and every later timeout of a span with the
+same end counts as a failed attempt instead, as the sweep's does. A
+reply that cannot be parsed counts a failed attempt (an off-shape lesson
+in a draft reply is dropped, not the reply); the fifth parks the session
+until its transcript gains an entry, with a failure the user sees. Each memory
+records its span (`source.session` and `source.span_end`), so a rerun
+after a crash between the writes and the watermark finds the span done and
+writes nothing new; an entry extracted under any session counts as done.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import re
+import shlex
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+from datetime import datetime, timedelta
+from pathlib import Path
+from typing import TypeVar, cast
+
+from bog import claude, failures, state
+from bog.config import Config
+from bog.mask import scrub
+from bog.prompts import REGISTRY_FILE, Prompt, bundled
+from bog.provenance import SESSION, TOOL, USER, Cited, Provenance, derive, narrow
+from bog.scopes import DIR_PREFIX, REPO_PREFIX, SCOPE_RE, fold, normalize
+from bog.store.files import KINDS, Memory
+from bog.store.store import STATE_DIR, Draft, Store, StoreError
+from bog.transcripts import (
+    CHARS_PER_TOKEN,
+    CHUNK_TOKEN_BUDGET,
+    Entry,
+    active,
+    blocks,
+    chunk,
+    is_boundary,
+    one_line,
+    parse_time,
+    preserved,
+    prompt_text,
+    read_entries,
+    result_text,
+    strip_reminders,
+    tool_line,
+)
+
+JOB = "extract"
+DRAFT_PROMPT, RECONCILE_PROMPT = "extract-draft", "extract-reconcile"
+EXTRACTED, NOTHING, NO_SPAN, NOT_DUE, CLAIMED, PARKED, FAILED = (
+    "extracted",
+    "nothing",
+    "no-span",
+    "not-due",
+    "claimed",
+    "parked",
+    "failed",
+)
+NEW, DUPLICATE, SUPERSEDES, CONTRADICTS = "new", "duplicate", "supersedes", "contradicts"
+VERDICTS = (NEW, DUPLICATE, SUPERSEDES, CONTRADICTS)
+LESSON_KINDS = ("learning", "decision", "preference")
+# bog's own MCP tools, as a plugin and as a server added by hand.
+BOG_TOOLS = ("mcp__plugin_bog_bog__*", "mcp__bog__*")
+AGENT_TOOLS = ("Agent", "Task")
+# bog's plugin agents, as an Agent call's subagent_type names them.
+BOG_AGENT_PREFIX = "bog:"
+ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# Tool output can be long; a lesson rests on its gist. Starting values for the pilot to tune.
+TOOL_RESULT_CHARS = 2_000
+AGENT_RESULT_CHARS = 4_000
+# Hits the reconcile call sees per lesson.
+CANDIDATES = 8
+# Memories the span names that the draft call is shown.
+KNOWN_LIMIT = 50
+MAX_ATTEMPTS = 5
+# As the sweep's: a span that times out again on the same end counts a failed
+# attempt rather than stopping background work at every run.
+TIMEOUTS_BEFORE_FAILED = 2
+# A span chunk is up to 100k tokens; drafting over one can take minutes.
+MODEL_TIMEOUT_S = 600
+TITLE_CHARS = 120
+SUMMARY_CHARS = 300
+ID_RE = re.compile(r"bog:(\d{1,18})(?!\d)")
+# How the reconcile call names a lesson planned for the span: no store id looks like it.
+PLANNED_PREFIX = "planned:"
+# The message's own tags, as they could appear inside transcript text.
+WRAPPER_TAG_RE = re.compile(r"<(/?(?:entry|span|session|already-in-bog|draft|candidates)\b)", re.I)
+MESSAGE_TYPES = ("user", "assistant")
+EXTRACTED_LAYER = "extracted"
+
+Clock = Callable[[], datetime]
+T = TypeVar("T")
+
+
+@dataclass(frozen=True)
+class Item:
+    """One span entry as the model sees it."""
+
+    uuid: str
+    cited: Cited
+    text: str
+
+
+@dataclass
+class Span:
+    entries: list[Entry]  # the span's message entries, in order
+    items: list[Item]
+    known: set[int]  # ids the span names
+    compacted: bool
+    chars: int = 0  # the items as the model sees them
+
+    @property
+    def end(self) -> str:
+        return cast(str, self.entries[-1]["uuid"])
+
+    @property
+    def end_at(self) -> datetime:
+        return parse_time(cast(str, self.entries[-1]["timestamp"]))
+
+    @property
+    def first_at(self) -> datetime:
+        return parse_time(cast(str, self.entries[0]["timestamp"]))
+
+
+@dataclass(frozen=True)
+class Lesson:
+    kind: str
+    title: str
+    summary: str
+    body: str
+    scope: tuple[str, ...]
+    tags: tuple[str, ...]
+    cites: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class Verdict:
+    name: str
+    ids: tuple[int, ...]
+    planned: tuple[int, ...] = ()  # lessons planned for the span, by their number
+
+
+@dataclass(frozen=True)
+class Plan:
+    """How a lesson is written: the memory it supersedes, those it
+    contradicts, and the lessons planned for the span that it replaces."""
+
+    target: int | None = None
+    contradicts: tuple[int, ...] = ()
+    replaces: tuple[int, ...] = ()
+
+
+@dataclass
+class Outcome:
+    status: str
+    detail: str = ""
+    written: list[Memory] = field(default_factory=list[Memory])
+    duplicates: int = 0  # lessons the store or a fuller lesson of the span already holds
+    dropped: int = 0  # lessons off-shape, citing nothing, or citing what the span does not hold
+    made: list[claude.Call] = field(default_factory=list[claude.Call])  # the span's model calls
+
+    @property
+    def calls(self) -> int:
+        return len(self.made)
+
+
+# --- reading the span ---------------------------------------------------------
+
+
+def _runs_bog(command: str) -> bool:
+    """Whether a shell command's first word, after any variable assignments, is bog."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    program = next((w for w in words if not ENV_ASSIGNMENT_RE.match(w)), "")
+    return program == "bog" or program.endswith("/bog")
+
+
+def _skipped(call: Entry, skip: tuple[str, ...]) -> bool:
+    """A tool call that is never read, nor its result: bog's own, by its MCP
+    tools, a shell command or its plugin agents, and those matching `skip`."""
+    name, inp = str(call.get("name", "")), call.get("input")
+    if any(fnmatch.fnmatchcase(name, pattern) for pattern in (*BOG_TOOLS, *skip)):
+        return True
+    fields = cast(dict[str, object], inp) if isinstance(inp, dict) else {}
+    command, agent = fields.get("command"), fields.get("subagent_type")
+    if name == "Bash" and isinstance(command, str):
+        return _runs_bog(command)
+    return name in AGENT_TOOLS and isinstance(agent, str) and agent.startswith(BOG_AGENT_PREFIX)
+
+
+def _ids(text: str) -> set[int]:
+    return {int(found) for found in ID_RE.findall(text)}
+
+
+def _tool_names(entries: list[Entry], skip: tuple[str, ...]) -> tuple[dict[str, str], set[str]]:
+    """Each tool call's name by its id, and the ids of the calls never read."""
+    names: dict[str, str] = {}
+    skipped: set[str] = set()
+    for e in entries:
+        for b in blocks(e) if e.get("type") == "assistant" else ():
+            tid, name = b.get("id"), b.get("name")
+            if b.get("type") == "tool_use" and isinstance(tid, str) and isinstance(name, str):
+                names[tid] = name
+                if _skipped(b, skip):
+                    skipped.add(tid)
+    return names, skipped
+
+
+def _cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else text[:limit] + "…"
+
+
+def _item(entry: Entry, names: dict[str, str], skipped: set[str]) -> Item | None:
+    """The entry as the model sees it; None for one it does not see."""
+    uuid = entry.get("uuid")
+    if not isinstance(uuid, str):
+        return None
+    if entry.get("type") == "assistant":
+        lines: list[str] = []
+        for b in blocks(entry):
+            text = b.get("text")
+            if b.get("type") == "text" and isinstance(text, str) and text.strip() and not _ids(text):
+                lines.append(text.strip())
+            elif b.get("type") == "tool_use" and b.get("id") not in skipped:
+                lines.append(tool_line(b))
+        return Item(uuid, Cited(SESSION), "\n".join(lines)) if lines else None
+    if entry.get("isMeta") or entry.get("isCompactSummary"):
+        return None
+    prompt = prompt_text(entry)
+    if prompt is not None:
+        text = strip_reminders(prompt).strip()
+        return Item(uuid, Cited(USER), text) if text and not _ids(text) else None
+    tools: list[str] = []
+    parts: list[str] = []
+    for b in blocks(entry):
+        if b.get("type") != "tool_result":
+            continue
+        tid = str(b.get("tool_use_id"))
+        name = names.get(tid, "tool")
+        text = strip_reminders(result_text(b)).strip()
+        if tid in skipped or not text or _ids(text):
+            continue
+        tools.append(name)
+        parts.append(_cut(text, AGENT_RESULT_CHARS if name in AGENT_TOOLS else TOOL_RESULT_CHARS))
+    return Item(uuid, Cited(TOOL, tuple(tools)), "\n".join(parts)) if parts else None
+
+
+def read_span(
+    entries: list[Entry],
+    after: str | None,
+    now: datetime,
+    quiet: timedelta,
+    skip: tuple[str, ...],
+    complete: bool,
+    max_chars: int,
+) -> Span:
+    """The entries after `after` up to the last complete turn, or up to the
+    first turn boundary where the rendered span reaches `max_chars`: a turn
+    is never split between spans. Claude Code sometimes writes an entry twice
+    with one uuid; `after` is found at its last position and later copies are
+    dropped before the span is cut, so a span never ends between an entry's
+    copies and a span ending at such an entry is not read again."""
+    position = {id(e): i for i, e in enumerate(entries)}
+    start = max((i for i, e in enumerate(entries) if after is not None and e.get("uuid") == after), default=-1)
+    seen: set[str] = set()
+    current: list[Entry] = []
+    for e in active(entries):
+        uuid = e.get("uuid")
+        if position[id(e)] <= start or uuid in seen:
+            continue
+        if isinstance(uuid, str):
+            seen.add(uuid)
+        current.append(e)
+    messages = [
+        e
+        for e in current
+        if e.get("type") in MESSAGE_TYPES and isinstance(e.get("uuid"), str) and isinstance(e.get("timestamp"), str)
+    ]
+    if messages and not complete and now - parse_time(cast(str, messages[-1]["timestamp"])) < quiet:
+        last_prompt = max((i for i, e in enumerate(messages) if prompt_text(e) is not None), default=0)
+        messages = messages[:last_prompt]
+    if not messages:
+        return Span([], [], set(), False)
+    end = position[id(messages[-1])]
+    names, skipped = _tool_names(entries, skip)
+    copies: set[str] = set()
+    items: list[Item] = []
+    known: set[int] = set()
+    compacted = False
+    chars = 0
+    for e in (e for e in current if position[id(e)] <= end):
+        if chars >= max_chars and prompt_text(e) is not None:
+            end = position[id(e)] - 1
+            break
+        if is_boundary(e):
+            copies |= preserved(e)
+            compacted = True
+            continue
+        if e.get("uuid") in copies:
+            continue
+        known |= _ids(str(e))
+        item = _item(e, names, skipped)
+        if item is not None:
+            items.append(item)
+            chars += len(_render(item))
+    kept = [m for m in messages if position[id(m)] <= end]
+    return Span(kept, items, known, compacted, chars) if kept else Span([], [], set(), False)
+
+
+# --- the draft call -----------------------------------------------------------
+
+
+def neutralize(text: str) -> str:
+    """Keep text from opening or closing the message's sections."""
+    return WRAPPER_TAG_RE.sub(r"&lt;\1", text)
+
+
+def _render(item: Item, limit: int | None = None) -> str:
+    """The item as an <entry>; with a limit, its text is cut so the entry and
+    the newline a chunk puts after it fit within the limit."""
+    source = item.cited.role if item.cited.role != SESSION else "assistant"
+    tools = f' tool="{", ".join(item.cited.tools)}"' if item.cited.tools else ""
+    head, tail = f'<entry uuid="{item.uuid}" from="{source}"{tools}>\n', "\n</entry>"
+    text = neutralize(item.text)
+    if limit is not None:
+        text = _cut(text, max(limit - len(head) - len(tail) - len("…\n"), 0))
+    return head + text + tail
+
+
+def _turns(items: list[Item]) -> list[list[Item]]:
+    """The items grouped into turns, each opening at a prompt."""
+    turns: list[list[Item]] = []
+    for item in items:
+        if item.cited.role == USER or not turns:
+            turns.append([])
+        turns[-1].append(item)
+    return turns
+
+
+def _pieces(items: list[Item], limit: int) -> list[str]:
+    """What chunking packs: each turn whole when it fits a chunk, else its
+    entries one by one, so a chunk never splits an entry from its uuid; an
+    entry over a chunk on its own is cut."""
+    pieces: list[str] = []
+    for turn in _turns(items):
+        whole = "\n".join(_render(item) for item in turn)
+        pieces += [whole] if len(whole) < limit else [_render(item, limit) for item in turn]
+    return pieces
+
+
+def _known_lines(store: Store, known: set[int]) -> str:
+    lines: list[str] = []
+    for memory_id in sorted(known)[-KNOWN_LIMIT:]:
+        memory = store.get(memory_id)
+        if memory is not None:
+            title, summary = one_line(memory.title, TITLE_CHARS), one_line(memory.summary, SUMMARY_CHARS)
+            lines.append(neutralize(f"bog:{memory.id} {memory.kind}: {title} - {summary}"))
+    return "\n".join(lines)
+
+
+def draft_message(scope: tuple[str, ...], known: str, text: str, part: int, parts: int) -> str:
+    return (
+        f"<session>\nThe session's project: {', '.join(scope) or 'none'}\n</session>\n\n"
+        f"<already-in-bog>\n{known}\n</already-in-bog>\n\n"
+        f'<span part="{part} of {parts}">\n{text}</span>\n'
+    )
+
+
+class _OffShape(ValueError):
+    """A lesson the reply holds in a shape it cannot be written in."""
+
+
+def _strings(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list) or not all(isinstance(v, str) for v in cast(list[object], value)):
+        raise _OffShape
+    return tuple(v.strip() for v in cast(list[str], value) if v.strip())
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str):
+        raise _OffShape
+    return value.strip()
+
+
+def _lesson(raw: object) -> Lesson:
+    if not isinstance(raw, dict):
+        raise _OffShape
+    data = cast(dict[str, object], raw)
+    kind, title = data.get("kind"), _text(data.get("title"))
+    if kind not in LESSON_KINDS or not title:
+        raise _OffShape
+    return Lesson(
+        kind=cast(str, kind),
+        title=title,
+        summary=_text(data.get("summary", "")),
+        body=_text(data.get("body", "")),
+        scope=_strings(data.get("scope", [])),
+        tags=_strings(data.get("tags", [])),
+        cites=_strings(data.get("cites", [])),
+    )
+
+
+def parse_lessons(reply: str) -> tuple[list[Lesson], int]:
+    """The reply's lessons, and how many were dropped as off-shape: one
+    malformed lesson does not cost the others."""
+    value = claude.reply_object(reply).get("lessons")
+    if not isinstance(value, list):
+        raise claude.Invalid("no lessons list")
+    lessons: list[Lesson] = []
+    for raw in cast(list[object], value):
+        try:
+            lessons.append(_lesson(raw))
+        except _OffShape:
+            continue
+    return lessons, len(cast(list[object], value)) - len(lessons)
+
+
+# --- the reconcile call -------------------------------------------------------
+
+
+def parse_verdict(reply: str) -> Verdict:
+    data = claude.reply_object(reply)
+    name, ids = data.get("verdict"), data.get("ids", [])
+    if name not in VERDICTS:
+        raise claude.Invalid(f"the verdict is not one of {', '.join(VERDICTS)}")
+    if not isinstance(ids, list):
+        raise claude.Invalid("no ids list")
+    found: list[int] = []
+    planned: list[int] = []
+    for item in cast(list[object], ids):
+        text = str(item) if isinstance(item, int | str) and not isinstance(item, bool) else ""
+        digits = text.removeprefix(PLANNED_PREFIX) if text.startswith(PLANNED_PREFIX) else text.removeprefix("bog:")
+        if not digits.isascii() or not digits.isdigit() or len(digits) > len("9" * 18):
+            raise claude.Invalid(f"not a memory id: {item!r}")
+        (planned if text.startswith(PLANNED_PREFIX) else found).append(int(digits))
+    # A repeated id names one candidate once: `planned:1` and `planned:01` are one lesson.
+    return Verdict(cast(str, name), tuple(dict.fromkeys(found)), tuple(dict.fromkeys(planned)))
+
+
+def _line(name: str, kind: str, title: str, summary: str) -> str:
+    return f"{name} {kind}: {one_line(title, TITLE_CHARS)} - {one_line(summary, SUMMARY_CHARS)}"
+
+
+def reconcile_message(lesson: Lesson, candidates: list[Memory], planned: dict[int, Draft]) -> str:
+    draft = "\n".join(
+        [f"kind: {lesson.kind}", f"title: {lesson.title}", f"summary: {lesson.summary}", "body:", lesson.body]
+    )
+    lines = "\n".join(
+        [_line(f"bog:{m.id}", m.kind, m.title, m.summary) for m in candidates]
+        + [_line(f"{PLANNED_PREFIX}{n}", d.kind, d.title, d.summary) for n, d in planned.items()]
+    )
+    return f"<draft>\n{neutralize(draft)}\n</draft>\n\n<candidates>\n{neutralize(lines)}\n</candidates>\n"
+
+
+def _plan(
+    verdict: Verdict, candidates: list[Memory], planned: dict[int, Plan], provenance: Provenance, created: datetime
+) -> Plan | None:
+    """What the reconcile rules make of the verdict; None for a duplicate.
+    A lesson replacing planned ones takes over their targets and contradictions."""
+    by_id = {m.id: m for m in candidates}
+    named = verdict.ids or verdict.planned
+    if verdict.name == NEW or not named or any(i not in by_id for i in verdict.ids):
+        return Plan()
+    if any(n not in planned for n in verdict.planned):
+        return Plan()
+    if verdict.name == DUPLICATE:
+        return None
+    if verdict.name == CONTRADICTS:
+        # A planned lesson has no id yet to record against.
+        return Plan(contradicts=verdict.ids)
+    if not provenance.may_supersede:
+        return Plan()
+    replaced = [planned[n] for n in verdict.planned]
+    others = [i for i in verdict.ids if by_id[i].layer != EXTRACTED_LAYER]
+    older = [i for i in verdict.ids if by_id[i].layer == EXTRACTED_LAYER and by_id[i].created < created]
+    targets = list(dict.fromkeys(older + [p.target for p in replaced if p.target is not None]))
+    contradicts = others + targets[1:] + [i for p in replaced for i in p.contradicts]
+    return Plan(targets[0] if targets else None, tuple(dict.fromkeys(contradicts)), verdict.planned)
+
+
+# --- the run ------------------------------------------------------------------
+
+
+def _scope(
+    lesson: Lesson, provenance: Provenance, session_scope: tuple[str, ...], never_store: tuple[re.Pattern[str], ...]
+) -> tuple[str, ...]:
+    """The lesson's scopes that fit a shape, the session's when none does. A
+    repo or dir scope must be the session's own: the draft is told only those,
+    and anything else came from the transcript's text."""
+    own = {fold(s): s for s in session_scope}
+    proposed: list[str] = []
+    for s in (normalize(s) for s in lesson.scope):
+        if not SCOPE_RE.fullmatch(s) or scrub(s, never_store) != s:
+            continue
+        if s.startswith((REPO_PREFIX, DIR_PREFIX)):
+            if fold(s) not in own:
+                continue
+            s = own[fold(s)]
+        if s not in proposed:
+            proposed.append(s)
+    return narrow(tuple(proposed), provenance, session_scope) or session_scope
+
+
+def _draft(
+    lesson: Lesson,
+    provenance: Provenance,
+    scope: tuple[str, ...],
+    span: Span,
+    session: str,
+    generation: int,
+    prompt: Prompt,
+    never_store: tuple[re.Pattern[str], ...],
+) -> Draft:
+    # Masked before the lines are cut, so a cut cannot leave half a credential.
+    title, summary = scrub(lesson.title, never_store), scrub(lesson.summary or lesson.title, never_store)
+    source: dict[str, str | tuple[str, ...]] = {
+        "type": EXTRACTED_LAYER,
+        "session": session,
+        "span_end": span.end,
+        "generation": str(generation),
+        "provenance": provenance.kind,
+        "cites": lesson.cites,
+        "prompt": prompt.version,
+    }
+    if provenance.kind == TOOL:
+        source["tools"] = provenance.tools
+    return Draft(
+        kind=lesson.kind,
+        title=one_line(title, TITLE_CHARS),
+        summary=one_line(summary, SUMMARY_CHARS),
+        body=lesson.body,
+        scope=scope,
+        tags=lesson.tags,
+        created=span.end_at,
+        source=source,
+    )
+
+
+def extracted_ends(store: Store) -> set[str]:
+    """The last entry of every span the store holds extracted memories from, under any session."""
+    ends: set[str] = set()
+    for kind in KINDS:
+        for memory in store.history(kind):
+            end = memory.source.get("span_end")
+            if memory.layer == EXTRACTED_LAYER and isinstance(end, str):
+                ends.add(end)
+    return ends
+
+
+def _done_through(span: Span, ends: set[str]) -> str | None:
+    return next((cast(str, e["uuid"]) for e in reversed(span.entries) if e["uuid"] in ends), None)
+
+
+def _last_entry(entries: list[Entry]) -> str | None:
+    return next((cast(str, e["uuid"]) for e in reversed(entries) if isinstance(e.get("uuid"), str)), None)
+
+
+def _fail(
+    store: Store, session: str, span_state: state.SpanState, span: Span, last: str | None, detail: str, now: datetime
+) -> str:
+    """Count a failed attempt at the span; the last parks the session until its
+    transcript's last entry is another than `last`. Not until the span's end
+    moves: a span capped at `span_chars` ends at the same turn however much
+    the session grows."""
+    detail = scrub(detail, store.never_store)
+    span_state.attempts += 1
+    span_state.failed_through, span_state.error = span.end, detail
+    if span_state.attempts >= MAX_ATTEMPTS:
+        span_state.parked, span_state.parked_at = True, last
+        failures.record(store.root, JOB, session, f"parked after {span_state.attempts} attempts: {detail}", now)
+    state.save_span(store.root, session, span_state)
+    return detail
+
+
+def extract(
+    store: Store,
+    path: Path,
+    scope: tuple[str, ...],
+    settings: Config,
+    clock: Clock,
+    *,
+    complete: bool = False,
+    force: bool = False,
+) -> Outcome:
+    """Extract the session's next span. `scope` is the session's repo and dir
+    scopes; `complete` says its last turn has ended; `force` extracts a span
+    the span rules do not yet call due."""
+    session = path.stem
+    if state.safe_name(session) is None:
+        return Outcome(FAILED, "the transcript's name is not a session id")
+    with state.claim(store.root, session) as held:
+        if not held:
+            return Outcome(CLAIMED)
+        return _extract(store, path, session, scope, settings, clock, complete, force)
+
+
+def _extract(
+    store: Store,
+    path: Path,
+    session: str,
+    scope: tuple[str, ...],
+    settings: Config,
+    clock: Clock,
+    complete: bool,
+    force: bool,
+) -> Outcome:
+    root, rules, now = store.root, settings.extract, clock()
+    try:
+        entries = read_entries(path)
+    except OSError as e:
+        return Outcome(FAILED, f"cannot read the transcript: {e}")
+    span_state = state.load_span(root, session)
+    quiet = timedelta(minutes=rules.quiet_minutes)
+    span = read_span(entries, span_state.through, now, quiet, rules.skip_tools, complete, rules.span_chars)
+    if span.entries and (done := _done_through(span, extracted_ends(store))) is not None:
+        span_state = state.SpanState(through=done)
+        state.save_span(root, session, span_state)
+        span = read_span(entries, done, now, quiet, rules.skip_tools, complete, rules.span_chars)
+    if not span.entries:
+        return Outcome(NO_SPAN)
+    if span_state.parked:
+        if span_state.parked_at == _last_entry(entries):
+            return Outcome(PARKED, span_state.error or "")
+        span_state = state.SpanState(through=span_state.through)
+    due = state.span_due(
+        compacted=span.compacted,
+        chars=span.chars,
+        first=span.first_at,
+        last=span.end_at,
+        now=now,
+        quiet=quiet,
+        max_chars=rules.span_chars,
+        max_age=timedelta(minutes=rules.span_minutes),
+    )
+    if due is None and not force:
+        return Outcome(NOT_DUE)
+
+    out = Outcome(NOTHING)
+    try:
+        planned = _reconciled(store, span, session, scope, settings, out) if span.items else []
+    except _Failed as e:
+        out.status, out.detail = (
+            FAILED,
+            _fail(store, session, span_state, span, _last_entry(entries), e.detail, clock()),
+        )
+        return out
+    except claude.Abort as e:
+        if e.status != claude.TIMEOUT:
+            raise
+        if span_state.failed_through != span.end:
+            span_state.timeouts = 0
+        span_state.timeouts += 1
+        span_state.failed_through = span.end
+        if span_state.timeouts < TIMEOUTS_BEFORE_FAILED:
+            state.save_span(root, session, span_state)
+            raise
+        detail = f"{e.status}: {e.detail}"
+        out.status, out.detail = FAILED, _fail(store, session, span_state, span, _last_entry(entries), detail, clock())
+        return out
+    for draft, plan in planned:
+        try:
+            out.written.append(_write(store, draft, plan, clock()))
+        except StoreError as e:
+            # The span's other lessons still land. This one's failure is the
+            # span's, which no later success of the session clears: it stays
+            # until the user clears it.
+            out.detail = scrub(f"a lesson was refused: {e}", store.never_store)
+            failures.record(root, JOB, f"{session}:{span.end}", out.detail, clock())
+    if out.written or out.duplicates:
+        out.status = EXTRACTED
+    state.save_span(root, session, state.SpanState(through=span.end))
+    failures.succeed(root, JOB, session)
+    return out
+
+
+class _Failed(Exception):
+    """A model call that failed for this span alone: an attempt counts against it."""
+
+    def __init__(self, detail: str) -> None:
+        super().__init__(detail)
+        self.detail = detail
+
+
+def _ask(system: str, message: str, parse: Callable[[str], T], settings: Config, out: Outcome) -> T:
+    answer = claude.ask(system, message, parse, settings.models.extract, MODEL_TIMEOUT_S)
+    out.made += answer.calls
+    if answer.status != claude.OK or answer.value is None:
+        raise _Failed(answer.detail)
+    return answer.value
+
+
+def _reconciled(
+    store: Store, span: Span, session: str, scope: tuple[str, ...], settings: Config, out: Outcome
+) -> list[tuple[Draft, Plan]]:
+    """Every model call for the span, drafts then one reconcile per lesson, before anything is written."""
+    registry = store.root / STATE_DIR / REGISTRY_FILE
+    prompt, reconciler = bundled(DRAFT_PROMPT, registry), bundled(RECONCILE_PROMPT, registry)
+    known = _known_lines(store, span.known)
+    chunks = chunk(_pieces(span.items, int(CHUNK_TOKEN_BUDGET * CHARS_PER_TOKEN)), CHUNK_TOKEN_BUDGET)
+    lessons: list[Lesson] = []
+    for part, text in enumerate(chunks, 1):
+        found, off_shape = _ask(
+            prompt.text, draft_message(scope, known, text, part, len(chunks)), parse_lessons, settings, out
+        )
+        lessons += found
+        out.dropped += off_shape
+    cited = {item.uuid: item.cited for item in span.items}
+    generation = state.generation(store.root)
+    # Numbered by the lesson's place in the draft, so a number names one lesson for good.
+    planned: dict[int, tuple[Draft, Plan]] = {}
+    for number, lesson in enumerate(lessons, 1):
+        provenance = derive([cited[u] for u in lesson.cites]) if all(u in cited for u in lesson.cites) else None
+        if provenance is None:
+            out.dropped += 1
+            continue
+        lesson_scope = _scope(lesson, provenance, scope, store.never_store)
+        draft = _draft(lesson, provenance, lesson_scope, span, session, generation, prompt, store.never_store)
+        query = " ".join([lesson.title, lesson.summary, *lesson.tags])
+        candidates = [hit.memory for hit in store.search(query, at=span.end_at, limit=CANDIDATES)]
+        plan: Plan | None = Plan()
+        if candidates or planned:
+            message = reconcile_message(lesson, candidates, {n: d for n, (d, _) in planned.items()})
+            verdict = _ask(reconciler.text, message, parse_verdict, settings, out)
+            plan = _plan(verdict, candidates, {n: p for n, (_, p) in planned.items()}, provenance, span.end_at)
+        if plan is None:
+            out.duplicates += 1
+            continue
+        for n in plan.replaces:
+            del planned[n]
+            out.duplicates += 1
+        planned[number] = (draft, plan)
+    return list(planned.values())
+
+
+def _write(store: Store, draft: Draft, plan: Plan, now: datetime) -> Memory:
+    """The target is checked again at its chain's head, under which the
+    store writes: the head may have moved on since the search."""
+    if plan.target is None:
+        return store.save(_with(draft, plan.contradicts), now)
+    head = store.head(plan.target)
+    assert draft.created is not None  # a lesson is dated to its span
+    if head.layer != EXTRACTED_LAYER:
+        return store.save(_with(draft, (*plan.contradicts, head.id)), now)
+    if head.created >= draft.created:
+        return store.save(_with(draft, plan.contradicts), now)
+    return store.supersede(head.id, _with(draft, plan.contradicts), now)
+
+
+def _with(draft: Draft, contradicts: tuple[int, ...]) -> Draft:
+    return replace(draft, contradicts=tuple(dict.fromkeys(contradicts)))

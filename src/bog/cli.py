@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import glob
 import os
 import re
 import sys
@@ -10,6 +11,7 @@ import time
 import warnings
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
+from functools import partial
 from pathlib import Path
 
 from bog import config, failures, transcripts
@@ -109,6 +111,12 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("reindex", help="rebuild the index from the files")
     commands.add_parser("status", help="count the memories and list the files that cannot be read")
     commands.add_parser("mcp", help="run the MCP server over stdio, as Claude Code starts it")
+    extracting = commands.add_parser(
+        "extract", help="draft lessons from a session's spans after the last one extracted, due or not"
+    )
+    extracting.add_argument("session", help="a session id, or the path of its transcript")
+    extracting.add_argument("--projects", type=Path, default=PROJECTS_ROOT, help="default: ~/.claude/projects")
+    extracting.add_argument("--complete", action="store_true", help="the session's last turn has ended")
     failing = commands.add_parser("failures", help="list the outstanding failures, or clear them")
     failing.add_argument("action", nargs="?", choices=["clear"])
 
@@ -218,6 +226,53 @@ def transcripts_command(args: argparse.Namespace) -> int:
     return 0
 
 
+def transcript_of(session: str, projects: Path) -> Path | None:
+    given = Path(session)
+    if given.suffix == ".jsonl" and given.is_file():
+        return given
+    return next(iter(sorted(projects.glob(f"*/{glob.escape(session)}.jsonl"))), None)
+
+
+def extract_command(args: argparse.Namespace, settings: config.Config, store: Store) -> int:
+    from bog import claude, extract, state, sweep
+
+    path = transcript_of(args.session, args.projects)
+    if path is None:
+        print(f"bog: no transcript for {args.session}", file=sys.stderr)
+        return 1
+    scope = sweep.scope_of(transcripts.scan(path).cwd, settings)
+    if scope is None:
+        print(f"bog: {sweep.NO_GIT}, so the session's scope is unknown", file=sys.stderr)
+        return 1
+    handled = False
+    through = state.load_span(store.root, path.stem).through
+    # Each span that succeeds moves the watermark, so the next call reads a
+    # later span; one that does not would be read again, so the loop ends.
+    while True:
+        try:
+            out = extract.extract(
+                store, path, scope, settings, partial(datetime.now, UTC), complete=args.complete, force=True
+            )
+        except claude.Abort as e:
+            print(f"bog: stopped: {e.status}: {e.detail}", file=sys.stderr)
+            return 1
+        if handled and out.status == extract.NO_SPAN:
+            return 0
+        calls = "call" if out.calls == 1 else "calls"
+        print(
+            f"{out.status}: {len(out.written)} written, {out.duplicates} duplicates, {out.dropped} dropped,"
+            f" {out.calls} model {calls}" + (f"; {out.detail}" if out.detail else "")
+        )
+        for memory in out.written:
+            print(written(memory))
+        if out.status not in (extract.EXTRACTED, extract.NOTHING):
+            return 1 if out.status == extract.FAILED else 0
+        moved = state.load_span(store.root, path.stem).through
+        if moved == through:
+            return 0
+        handled, through = True, moved
+
+
 def sweep_status(root: Path) -> None:
     from bog import sweep
 
@@ -304,6 +359,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     return 1
             settings = config.load(root / config.CONFIG_FILE)
             with Store(root, settings.never_store) as store:
+                if args.command == "extract":
+                    return extract_command(args, settings, store)
                 return run(args, store)
         except (config.ConfigError, StoreError, ImportFileError) as e:
             print(f"bog: {e}", file=sys.stderr)

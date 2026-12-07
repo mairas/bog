@@ -38,6 +38,14 @@ of the wrong shape, is refused with the file and the key named.
     quiet_minutes = 30                # since a session's last message
     every_minutes = 15                # at most one sweep started per this long
     cap = 20                          # sessions summarized per sweep
+
+    [extract]                         # lessons drafted from transcript spans
+    skip_tools = ["mcp__notes__*"]    # glob patterns: these tools' calls and results
+                                      # are never read; bog's own always are not
+    quiet_minutes = 30                # a span is due once the session is this quiet,
+    span_chars = 200000               # or its text is this long, at which turn
+                                      # boundary it also ends,
+    span_minutes = 240                # or its first entry is this old
 """
 
 from __future__ import annotations
@@ -82,6 +90,9 @@ DEFAULT_FLOOR: float | None = None
 DEFAULT_SWEEP_EVERY_MINUTES = 15
 # Sessions per sweep, so that a backlog drains over several sweeps.
 DEFAULT_SWEEP_CAP = 20
+# Starting values for when a span is due; the extraction pilot tunes them.
+DEFAULT_SPAN_CHARS = 200_000
+DEFAULT_SPAN_MINUTES = 240
 
 
 @dataclass(frozen=True)
@@ -121,6 +132,14 @@ class Sweep:
 
 
 @dataclass(frozen=True)
+class Extract:
+    skip_tools: tuple[str, ...] = ()
+    quiet_minutes: int = DEFAULT_QUIET_MINUTES
+    span_chars: int = DEFAULT_SPAN_CHARS
+    span_minutes: int = DEFAULT_SPAN_MINUTES
+
+
+@dataclass(frozen=True)
 class Config:
     models: Models = Models()
     never_store: tuple[re.Pattern[str], ...] = ()
@@ -129,6 +148,7 @@ class Config:
     remote: str = "origin"
     recall: Recall = Recall()
     sweep: Sweep = Sweep()
+    extract: Extract = Extract()
 
 
 class ConfigError(ValueError):
@@ -162,7 +182,7 @@ def load(path: Path) -> Config:
 
 
 def _config(data: dict[str, object]) -> Config:
-    _known(data, ("never_store", "models", "umbrellas", "aliases", "remote", "recall", "sweep"), "")
+    _known(data, ("never_store", "models", "umbrellas", "aliases", "remote", "recall", "sweep", "extract"), "")
     never_store = _patterns(data.get("never_store", []))
     return Config(
         models=_models(data.get("models", {})),
@@ -172,6 +192,7 @@ def _config(data: dict[str, object]) -> Config:
         remote=_string(data.get("remote", "origin"), "remote"),
         recall=_recall(data.get("recall", {})),
         sweep=_sweep(data.get("sweep", {})),
+        extract=_extract(data.get("extract", {})),
     )
 
 
@@ -346,3 +367,14 @@ def _sweep(value: object) -> Sweep:
         for key in ("quiet_minutes", "every_minutes", "cap")
     }
     return Sweep(since=since, **counts)
+
+
+def _extract(value: object) -> Extract:
+    table = _table(value, "extract")
+    _known(table, (f.name for f in fields(Extract)), "extract.")
+    default = Extract()
+    counts = {
+        key: _positive_int(table.get(key, getattr(default, key)), f"extract.{key}")
+        for key in ("quiet_minutes", "span_chars", "span_minutes")
+    }
+    return Extract(skip_tools=_strings(table.get("skip_tools", []), "extract.skip_tools"), **counts)
