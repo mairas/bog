@@ -161,6 +161,21 @@ bog extract-history --older older-sessions.jsonl --max-units 200
 - **Speed.** Draft calls for the next spans run ahead, `--workers` at once (default 4); checking each lesson against the store and writing it happen one unit at a time, in order.
 - **Dry run.** `--dry-run` makes no model call and writes nothing. It prints, per source, the units pending and done, the sessions, the first and last unit's time and the characters to draft, the excluded sessions by reason, and the prompts in transcripts that the span reader does not read, such as those an older transcript's subagent entries cut off.
 
+### Rebuilding the extracted layer
+
+`bog extract-history --rebuild` re-extracts the whole layer, for example after a better prompt or model, as a new generation that replaces the one before:
+
+```sh
+bog extract-history --rebuild --older older-sessions.jsonl --dry-run
+bog extract-history --rebuild --older older-sessions.jsonl
+```
+
+- **What is re-extracted.** Every span of every transcript, read from the session's start whatever its watermark, and every span of the older sessions, in the same order as a first run. Each lesson is checked against every memory but the earlier generations' lessons of the sessions being re-extracted.
+- **What is replaced.** Once a session's last span is done, its earlier lessons, current or superseded, move unchanged to `~/.bog/retired/<kind>/`. A retired memory leaves search, recall, listings and `bog status`, and `bog reindex` does not read it. Its id is never given again.
+- **What is kept.** Lessons of a session the rebuild does not re-extract, because Claude Code deleted its transcript or it is not in the older-sessions file, keep their generation and stay current. Explicit, imported and summary memories are never moved or changed.
+- **Resuming.** The rebuild stays in progress until every span is done: any later `bog extract-history` run, with `--rebuild` or without, continues it at the same generation. Finished spans are listed in `~/.bog/state/extract-rebuild-done.jsonl`. Stopping, `--max-units` and `--workers` work as in a first run; a span that fails, from either source, is reported and its session waits for the next run. Watermarks only move forward.
+- **Reports.** A run prints how many memories it retired and how many lessons it keeps because their source is gone, and the generation once it is finished. `--rebuild --dry-run` changes nothing and prints the spans and the same two counts as they would be.
+
 ### Moved directories
 
 A transcript's scope is its directory's. When the recorded directory no longer exists, the session is scoped to that path under home, `dir:~/<path>`. An alias maps it to where the project is now, and the run writes the session's lessons under the alias:
