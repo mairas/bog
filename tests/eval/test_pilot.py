@@ -116,6 +116,12 @@ def ids(span: p.SampledSpan, *entries: int) -> list[str]:
     return [f"e{int(span.session[1:]) * UUIDS_PER_SESSION + n}" for n in entries]
 
 
+def first_prompt(span: p.SampledSpan) -> str:
+    """The uuid of the prompt a sampled span starts at."""
+    uuids = [json.loads(line)["uuid"] for line in Path(span.path).read_text().splitlines()]
+    return uuids[0 if span.after is None else uuids.index(span.after) + 1]
+
+
 def lesson(title: str, cites: list[str]) -> dict[str, object]:
     return {"kind": "learning", "title": title, "summary": title, "body": "", "scope": [], "tags": [], "cites": cites}
 
@@ -414,12 +420,50 @@ def test_a_span_extracted_before_its_record_was_lost_is_not_extracted_again(
     assert new(setup, "p1", "--spans", "1", "--buckets", "1", "--models", "sonnet") == EXIT_OK
     pilot = opened(setup)
     (span,) = pilot.manifest.sample
+    with Store(pilot.scratch("sonnet")) as store:
+        source: dict[str, str | tuple[str, ...]] = {
+            "type": "extracted",
+            "session": span.session,
+            "span_end": span.end,
+            "provenance": "user",
+            "cites": tuple(ids(span, 1)),
+        }
+        memory = store.save(Draft("learning", "alpha", "alpha", scope=("everywhere",), source=source), NOW)
     state.save_span(pilot.scratch("sonnet"), span.session, state.SpanState(through=span.end))
-    claude_stub.queue()
+    claude_stub.queue(verdicts())
     assert go(setup) == EXIT_OK
-    assert claude_stub.calls() == []
+    (judged,) = claude_stub.calls()
+    assert f'id="bog:{memory.id}"' in cast(str, judged["stdin"])
     figures = p.build_report(opened(setup), "opus", "high").models["sonnet"]
-    assert (figures.spans, figures.measured, figures.unrecorded) == (1, 0, 1)
+    assert (figures.spans, figures.measured, figures.unrecorded, figures.lessons, figures.graded) == (1, 0, 1, 1, 1)
+
+
+def test_a_span_killed_between_its_writes_and_its_watermark_is_not_extracted_again(
+    setup: Setup, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for k in range(SESSIONS):
+        write_session(setup, k, prompts=2)
+    setup.config.write_text("[extract]\nspan_chars = 1\n")
+    assert new(setup, "p1", "--spans", "1", "--buckets", "1", "--models", "sonnet") == EXIT_OK
+    (span,) = opened(setup).manifest.sample
+    save_span = state.save_span
+
+    def killed(root: Path, session: str, span_state: state.SpanState) -> None:
+        if span_state.through == span.end:
+            raise KeyboardInterrupt
+        save_span(root, session, span_state)
+
+    monkeypatch.setattr(state, "save_span", killed)
+    claude_stub.queue(drafted(lesson("alpha", [first_prompt(span)])))
+    with pytest.raises(KeyboardInterrupt):
+        go(setup)
+    monkeypatch.setattr(state, "save_span", save_span)
+    claude_stub.queue(verdicts())
+    assert go(setup) == EXIT_OK
+    (judged,) = claude_stub.calls()
+    assert "<memory" in cast(str, judged["stdin"])
+    figures = p.build_report(opened(setup), "opus", "high").models["sonnet"]
+    assert (figures.spans, figures.unrecorded, figures.lessons, figures.graded) == (1, 1, 1, 1)
 
 
 # --- the command line -------------------------------------------------------------------

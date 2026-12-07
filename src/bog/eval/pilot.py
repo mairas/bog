@@ -420,15 +420,20 @@ def _span_memories(store: Store, span: SampledSpan) -> list[int]:
         m.id
         for kind in KINDS
         for m in store.history(kind)
-        if m.layer == extract.EXTRACTED_LAYER and m.source.get("span_end") == span.end
+        if m.layer == extract.EXTRACTED_LAYER
+        and m.source.get("session") == span.session
+        and m.source.get("span_end") == span.end
     )
 
 
 def _extract_one(store: Store, span: SampledSpan, model: str, settings: config.Config, clock: Clock) -> ExtractRecord:
     current = state.load_span(store.root, span.session)
     at = clock().astimezone(UTC).strftime(TIME_FORMAT)
-    if current.through == span.end:
-        return ExtractRecord(model, span.session, UNRECORDED, "", _span_memories(store, span), 0, 0, None, at)
+    # A run killed after the span's writes, before or after its watermark:
+    # the extractor would skip to the session's next span.
+    written = _span_memories(store, span)
+    if current.through == span.end or written:
+        return ExtractRecord(model, span.session, UNRECORDED, "", written, 0, 0, None, at)
     if current.through != span.after:
         state.save_span(store.root, span.session, state.SpanState(through=span.after))
     chosen = replace(settings, models=replace(settings.models, extract=model))
