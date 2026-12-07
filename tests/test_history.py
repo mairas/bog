@@ -330,6 +330,10 @@ def test_a_quota_abort_stops_the_run_pauses_and_a_rerun_refuses(
     assert run(store, projects, now, older_file=fixture.older) == 1
     assert claude_stub.calls() == []
     assert f"paused until {until.isoformat()}" in capsys.readouterr().err
+    assert history.RUN_UNIT in [f.unit for f in failures.outstanding(store.root)]
+    claude_stub.queue_keyed(*fixture.replies())
+    assert run(store, projects, until + timedelta(seconds=1), older_file=fixture.older) == 0
+    assert history.RUN_UNIT not in [f.unit for f in failures.outstanding(store.root)]
 
 
 def test_a_failed_unit_is_reported_and_its_session_waits_while_the_run_goes_on(

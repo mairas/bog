@@ -310,6 +310,7 @@ class _Run:
             return self._stopped(e)
         finally:
             pool.shutdown(wait=True, cancel_futures=True)
+        failures.succeed(self.store.root, extract.JOB, RUN_UNIT)
         print(f"{_plural(self.processed, 'unit')}: {self.written} memories written, {self.failed} failed")
         return 1 if self.failed else 0
 
