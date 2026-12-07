@@ -174,6 +174,33 @@ def test_a_lesson_without_a_usable_scope_takes_the_sessions(
     assert run(store, transcript(work, s), now).written[0].scope == SCOPE
 
 
+def test_a_proposed_repo_or_dir_scope_survives_only_when_it_is_the_sessions(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    proposed = ["repo:example-org/other", "dir:~/w/elsewhere", "dir:~/w/Boat-Ops", "tool:relay"]
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")], scope=proposed)))
+    # Matched in any letter case, and kept in the session's own form.
+    assert run(store, transcript(work, s), now).written[0].scope == ("dir:~/w/boat-ops", "tool:relay")
+
+
+def test_a_lesson_proposing_only_another_repo_takes_the_sessions_scope(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")], scope=["repo:example-org/other"])))
+    assert run(store, transcript(work, s), now).written[0].scope == SCOPE
+
+
+def test_a_proposed_scope_holding_never_store_text_is_dropped(
+    work: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")], scope=["umbrella:skunkworks", "tool:relay"])))
+    with Store(work / "store", (re.compile("(?i)skunkworks"),)) as guarded:
+        assert run(guarded, transcript(work, s), now).written[0].scope == ("tool:relay",)
+
+
 def test_a_draft_duplicating_an_extracted_memory_writes_nothing(
     work: Path, store: Store, now: datetime, claude_stub: StubClaude
 ) -> None:

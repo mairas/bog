@@ -61,7 +61,7 @@ from bog.config import Config
 from bog.mask import scrub
 from bog.prompts import REGISTRY_FILE, Prompt, bundled
 from bog.provenance import SESSION, TOOL, USER, Cited, Provenance, derive, narrow
-from bog.scopes import SCOPE_RE, normalize
+from bog.scopes import DIR_PREFIX, REPO_PREFIX, SCOPE_RE, fold, normalize
 from bog.store.files import KINDS, Memory
 from bog.store.store import STATE_DIR, Draft, Store, StoreError
 from bog.transcripts import (
@@ -459,11 +459,22 @@ def _plan(
 # --- the run ------------------------------------------------------------------
 
 
-def _scope(lesson: Lesson, provenance: Provenance, session_scope: tuple[str, ...]) -> tuple[str, ...]:
-    """The lesson's scopes that fit a shape, the session's when none does."""
+def _scope(
+    lesson: Lesson, provenance: Provenance, session_scope: tuple[str, ...], never_store: tuple[re.Pattern[str], ...]
+) -> tuple[str, ...]:
+    """The lesson's scopes that fit a shape, the session's when none does. A
+    repo or dir scope must be the session's own: the draft is told only those,
+    and anything else came from the transcript's text."""
+    own = {fold(s): s for s in session_scope}
     proposed: list[str] = []
     for s in (normalize(s) for s in lesson.scope):
-        if SCOPE_RE.fullmatch(s) and scrub(s, ()) == s and s not in proposed:
+        if not SCOPE_RE.fullmatch(s) or scrub(s, never_store) != s:
+            continue
+        if s.startswith((REPO_PREFIX, DIR_PREFIX)):
+            if fold(s) not in own:
+                continue
+            s = own[fold(s)]
+        if s not in proposed:
             proposed.append(s)
     return narrow(tuple(proposed), provenance, session_scope) or session_scope
 
@@ -664,7 +675,7 @@ def _reconciled(
         if provenance is None:
             out.dropped += 1
             continue
-        lesson_scope = _scope(lesson, provenance, scope)
+        lesson_scope = _scope(lesson, provenance, scope, store.never_store)
         draft = _draft(lesson, provenance, lesson_scope, span, session, generation, prompt, store.never_store)
         query = " ".join([lesson.title, lesson.summary, *lesson.tags])
         candidates = [hit.memory for hit in store.search(query, at=span.end_at, limit=CANDIDATES)]
