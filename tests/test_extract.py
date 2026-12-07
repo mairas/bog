@@ -502,6 +502,40 @@ def test_new_entries_after_an_extracted_span_are_the_next_span(
     assert "log the pump cycles" in message and "bilge relay" not in message
 
 
+def test_a_resumed_session_appends_to_its_file_and_extracts_only_the_new_turns(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    # Claude Code resumes a session by appending to its transcript, after the resume's SessionStart hooks.
+    s = session()
+    claude_stub.queue(drafted())
+    run(store, transcript(work, s), now)
+    s.session_start("RESUMENOTE context injected at resume", hook="SessionStart:resume")
+    s.prompt("Back again: log the pump cycles")
+    s.text("Logging them.")
+    claude_stub.queue(drafted())
+    run(store, transcript(work, s), now)
+    message = stdin(claude_stub.calls()[0])
+    assert "log the pump cycles" in message and "RESUMENOTE" not in message and "bilge relay" not in message
+
+
+def test_a_cleared_session_is_a_new_transcript_with_its_own_watermark(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    # /clear starts a new session file whose entries share no uuid with the old one.
+    s = session()
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")])))
+    run(store, transcript(work, s), now)
+    cleared = T(cwd="/work/boat-ops", session=OTHER_SESSION, start=s.clock)
+    cleared.n = len(s.entries)
+    cleared.prompt("Now the anchor winch")
+    cleared.text("The winch fuse is 80 A.")
+    claude_stub.queue(drafted())
+    out = run(store, transcript(work, cleared, OTHER_SESSION), now)
+    assert out.status == extract.NOTHING and "anchor winch" in stdin(claude_stub.calls()[0])
+    assert state.load_span(store.root, OTHER_SESSION).through == cleared.entries[-1]["uuid"]
+    assert watermark(store) == s.entries[-1]["uuid"]
+
+
 def test_the_generation_comes_from_the_state(work: Path, store: Store, now: datetime, claude_stub: StubClaude) -> None:
     state.write_json(store.root / state.STATE_DIR / state.GENERATION_FILE, {"generation": 2})
     s = session()
