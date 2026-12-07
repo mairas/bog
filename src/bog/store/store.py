@@ -39,7 +39,7 @@ from bog.store.files import (
     parse,
     render,
 )
-from bog.store.index import MEMORIES_DIR, SEARCH_LIMIT, FileError, Hit, Index
+from bog.store.index import MEMORIES_DIR, SEARCH_LIMIT, FileError, Hit, Index, Listed
 
 PRIVATE_DIR, PRIVATE_FILE = 0o700, 0o600
 STATE_DIR = "state"
@@ -84,6 +84,8 @@ class Status:
     memories: int
     current: int
     errors: list[FileError]
+    listed_only: list[Listed]
+    cycles: list[tuple[int, ...]]
 
 
 class StoreError(ValueError):
@@ -175,7 +177,10 @@ class Store:
     def status(self) -> Status:
         self.index.reconcile()
         memories, current = self.index.counts()
-        return Status(memories, current, self.index.errors())
+        cycles = self.index.cycles()
+        in_cycles = {memory_id for cycle in cycles for memory_id in cycle}
+        listed_only = [listed for listed in self.index.listed_only() if listed.memory_id not in in_cycles]
+        return Status(memories, current, self.index.errors(), listed_only, cycles)
 
     # Writing
 
