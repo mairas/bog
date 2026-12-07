@@ -339,22 +339,23 @@ def _claimed(root: Path, session: str) -> bool:
         return not held
 
 
-def start_extractor(root: Path, session: str, transcript: Path, size: int, *, complete: bool, due: bool) -> None:
+def start_extractor(root: Path, session: str, transcript: Path, size: int, *, complete: bool, due: bool) -> bool:
     """Start a detached extractor for the session unless one holds its claim,
     a rebuild is in progress, background work is paused or no person runs
-    the session. The transcript's size is recorded first,
+    the session; whether one started. The transcript's size is recorded first,
     so one that fails to start is tried again after the next span's growth."""
     entrypoint = os.environ.get(ENTRYPOINT_ENV)
     if entrypoint and entrypoint not in INTERACTIVE_ENTRYPOINTS:
-        return
+        return False
     if rebuilding(root) is not None or _paused(root) or _claimed(root, session):
-        return
+        return False
     from bog import spawn
 
     write_json(session_dir(root, session) / CAPTURE_FILE, {"size": size, "since": None})
     argv = [sys.executable, "-m", "bog.cli", "--root", str(root), "extract", str(transcript), "--live"]
     argv += [*(["--complete"] if complete else []), *(["--due"] if due else [])]
     spawn.detach(argv, private_dir(root / STATE_DIR), root / LOG_DIR / EXTRACT_WORKER_LOG)
+    return True
 
 
 def _size(transcript: Path | None) -> int | None:
@@ -364,38 +365,40 @@ def _size(transcript: Path | None) -> int | None:
         return None
 
 
-def capture_if_due(root: Path, payload: Payload, turn: Turn, *, complete: bool) -> None:
+def capture_if_due(root: Path, payload: Payload, turn: Turn, *, complete: bool) -> bool:
     """Start an extractor when the transcript has grown by a span's characters
-    since the last one started, or the growth first seen since is a span's age."""
+    since the last one started, or the growth first seen since is a span's age;
+    whether one started."""
     session = cast(str, payload["session_id"])
     transcript = _transcript(payload)
     size = _size(transcript)
     if not turn.live or transcript is None or size is None:
-        return
+        return False
     path = session_dir(root, session) / CAPTURE_FILE
     record = read_json(path) or {}
     base, since = record.get("size"), record.get("since")
     base = base if isinstance(base, int) else 0
     if size <= base:
-        return
+        return False
     now = time.time()
     if not isinstance(since, (int, float)):
         since = now
         write_json(path, {"size": base, "since": since})
     if size - base < turn.span_chars and now - since < turn.span_minutes * S_PER_MINUTE:
-        return
-    start_extractor(root, session, transcript, size, complete=complete, due=True)
+        return False
+    return start_extractor(root, session, transcript, size, complete=complete, due=True)
 
 
 def _capture(root: Path, payload: Payload, turn: Turn, *, complete: bool) -> None:
     """Live capture for Stop and a batch: an error is recorded, never lost
-    with the hook's other work, and the next capture that runs ends it."""
+    with the hook's other work, and the next capture that starts an
+    extractor ends it, so one that starts none leaves the failures alone."""
     try:
-        capture_if_due(root, payload, turn, complete=complete)
+        started = capture_if_due(root, payload, turn, complete=complete)
     except Exception as e:
         _record_error(root, CAPTURE, e)
         return
-    if (root / STATE_DIR / FAILURES_FILE).exists():
+    if started and (root / STATE_DIR / FAILURES_FILE).exists():
         from bog import failures
 
         failures.succeed(root, "hook", CAPTURE)
