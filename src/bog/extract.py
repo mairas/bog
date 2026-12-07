@@ -459,7 +459,8 @@ def parse_verdict(reply: str) -> Verdict:
         if not digits.isascii() or not digits.isdigit() or len(digits) > len("9" * 18):
             raise claude.Invalid(f"not a memory id: {item!r}")
         (planned if text.startswith(PLANNED_PREFIX) else found).append(int(digits))
-    return Verdict(cast(str, name), tuple(found), tuple(planned))
+    # A repeated id names one candidate once: `planned:1` and `planned:01` are one lesson.
+    return Verdict(cast(str, name), tuple(dict.fromkeys(found)), tuple(dict.fromkeys(planned)))
 
 
 def _line(name: str, kind: str, title: str, summary: str) -> str:

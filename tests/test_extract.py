@@ -396,6 +396,17 @@ def test_a_lesson_superseding_a_planned_one_replaces_it_and_takes_its_target(
     assert [m.id for m in store.memories()] == [out.written[0].id]
 
 
+def test_a_planned_lesson_named_twice_is_replaced_once(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    cause = uuid_of(s, "bilge relay")
+    reply = json.dumps({"verdict": "supersedes", "ids": ["planned:1", "planned:01", "planned:1"]})
+    claude_stub.queue(drafted(lesson([cause]), lesson([cause], title="Fuller")), reply)
+    out = run(store, transcript(work, s), now)
+    assert ([m.title for m in out.written], out.duplicates) == (["Fuller"], 1)
+
+
 def test_a_tool_lesson_cannot_replace_a_planned_one(
     work: Path, store: Store, now: datetime, claude_stub: StubClaude
 ) -> None:
