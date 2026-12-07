@@ -4,15 +4,16 @@ import io
 import os
 import stat
 from collections.abc import Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 import pytest
 
-from bog import state
+from bog import failures, state
 from bog.cli import main
 from bog.store.store import Store
 from tests.conftest import StubClaude
+from tests.eval.builder import T as BuiltT
 from tests.test_extract import QUOTA_REPLY, SESSION, drafted, lesson, session, transcript, twice_written, uuid_of
 from tests.test_mask import GITHUB_TOKEN, tok
 from tests.test_transcripts import MAIN_AFTER_E9, MAIN_CONDENSED, T, build_search_root, main_fixture, write_session
@@ -473,6 +474,88 @@ def test_extract_reports_an_abort_and_records_nothing(
     assert err.startswith("bog: stopped: quota: ")
     code, out, _ = bog(root, capsys, "failures")
     assert out == "no failures outstanding\n"
+
+
+LIVE = "[extract]\nlive = true\n"
+
+
+def live_root(root: Path, text: str = LIVE) -> Path:
+    root.mkdir(exist_ok=True)
+    (root / "config.toml").write_text(text)
+    return root
+
+
+def outstanding(root: Path) -> dict[tuple[str, str], str]:
+    return {(f.job, f.unit): f.detail for f in failures.outstanding(root)}
+
+
+def test_a_live_extract_with_live_capture_off_does_nothing(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
+) -> None:
+    path, _ = extract_fixture(work)
+    claude_stub.queue()
+    assert bog(root, capsys, "extract", str(path), "--live") == (0, "", "")
+    assert claude_stub.calls() == [] and state.load_span(root, SESSION).through is None
+
+
+def test_a_live_extract_writes_the_sessions_lessons(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
+) -> None:
+    path, cause = extract_fixture(work)
+    claude_stub.queue(drafted(lesson([cause])))
+    code, out, _ = bog(live_root(root), capsys, "extract", str(path), "--live")
+    assert (code, out) == (0, "extracted: 1 written, 0 duplicates, 0 dropped, 1 model call\nbog:1\n")
+
+
+@pytest.mark.parametrize("entrypoint", ["sdk-cli", None])
+def test_a_live_extract_leaves_a_session_no_person_ran(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude, entrypoint: str | None
+) -> None:
+    path = transcript(work, session(BuiltT(cwd="/work/boat-ops", session=SESSION, entrypoint=entrypoint)))
+    claude_stub.queue()
+    code, out, err = bog(live_root(root), capsys, "extract", str(path), "--live")
+    assert (code, out) == (0, "") and "not extracted" in err
+    assert claude_stub.calls() == [] and state.load_span(root, SESSION).through is None
+
+
+def test_a_due_extract_leaves_a_span_the_rules_do_not_call_due(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
+) -> None:
+    recent = datetime.now(UTC) - timedelta(minutes=5)
+    path = transcript(work, session(BuiltT(cwd="/work/boat-ops", session=SESSION, start=recent)))
+    claude_stub.queue()
+    code, out, _ = bog(live_root(root), capsys, "extract", str(path), "--live", "--due", "--complete")
+    assert (code, out) == (0, "not-due: 0 written, 0 duplicates, 0 dropped, 0 model calls\n")
+    claude_stub.queue(drafted())
+    code, out, _ = bog(root, capsys, "extract", str(path), "--live", "--complete")
+    assert (code, out) == (0, "nothing: 0 written, 0 duplicates, 0 dropped, 1 model call\n"), "forced, it is extracted"
+
+
+def test_a_live_extract_records_a_failed_span_until_the_session_next_succeeds(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
+) -> None:
+    path, _ = extract_fixture(work)
+    claude_stub.queue("not json", "still not json")
+    code, out, _ = bog(live_root(root), capsys, "extract", str(path), "--live")
+    assert code == 1 and out.startswith("failed: ")
+    assert ("extract", SESSION) in outstanding(root)
+    claude_stub.queue(drafted())
+    assert bog(root, capsys, "extract", str(path), "--live")[0] == 0
+    assert outstanding(root) == {}
+
+
+def test_a_live_extract_records_an_abort_and_pauses_background_work(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
+) -> None:
+    path, _ = extract_fixture(work)
+    claude_stub.queue(QUOTA_REPLY)
+    code, _, err = bog(live_root(root), capsys, "extract", str(path), "--live")
+    assert code == 1 and err.startswith("bog: stopped: quota: ")
+    assert outstanding(root)[("extract", SESSION)].startswith("quota: ")
+    assert failures.paused_until(root, datetime.now(UTC)) is not None
+    claude_stub.queue()
+    assert bog(root, capsys, "extract", str(path), "--live") == (0, "", ""), "a paused live extract does nothing"
+    assert claude_stub.calls() == []
 
 
 def test_rescope_rewrites_and_counts_by_kind(root: Path, capsys: pytest.CaptureFixture[str]) -> None:

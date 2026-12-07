@@ -53,7 +53,7 @@ from __future__ import annotations
 import fnmatch
 import re
 import shlex
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -721,6 +721,50 @@ def _extract(
         clock,
         lambda: draft(span, scope, known, prompt, settings),
     )
+
+
+def extract_all(
+    store: Store,
+    path: Path,
+    scope: tuple[str, ...],
+    settings: Config,
+    clock: Clock,
+    *,
+    complete: bool = False,
+    force: bool = False,
+) -> Iterator[Outcome]:
+    """Extract the session's spans one after another, each outcome as it
+    comes: each span that succeeds moves the watermark, so the next is read
+    after it. It ends at an outcome other than extracted or nothing, at a
+    watermark that does not move, or when no span is left after one."""
+    through = state.load_span(store.root, path.stem).through
+    handled = False
+    while True:
+        out = extract(store, path, scope, settings, clock, complete=complete, force=force)
+        if handled and out.status == NO_SPAN:
+            return
+        yield out
+        if out.status not in (EXTRACTED, NOTHING):
+            return
+        moved = state.load_span(store.root, path.stem).through
+        if moved == through:
+            return
+        handled, through = True, moved
+
+
+def record_failure(store: Store, session: str, out: Outcome, now: datetime) -> None:
+    """Record a failed span for the user to see, unless parking the session
+    already did; the session's next success ends it."""
+    if out.status == FAILED and not state.load_span(store.root, session).parked:
+        failures.record(store.root, JOB, session, out.detail, now, store.never_store)
+
+
+def stopped(store: Store, session: str, error: claude.Abort, now: datetime) -> str:
+    """Record an abort against the session and pause background work; the detail recorded."""
+    detail = scrub(f"{error.status}: {error.detail}", store.never_store)
+    failures.record(store.root, JOB, session, detail, now)
+    failures.pause(store.root, now, error.detail)
+    return detail
 
 
 def settle(
