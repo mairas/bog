@@ -410,6 +410,33 @@ def test_extract_writes_a_sessions_lessons_and_names_them(
     assert (code, out) == (0, "no-span: 0 written, 0 duplicates, 0 dropped, 0 model calls\n")
 
 
+def test_extract_runs_span_after_span_until_none_is_left(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
+) -> None:
+    path, cause = extract_fixture(work)
+    root.mkdir()
+    (root / "config.toml").write_text("[extract]\nspan_chars = 1\n")
+    claude_stub.queue(drafted(lesson([cause])), drafted())
+    code, out, _ = bog(root, capsys, "extract", str(path))
+    assert (code, out) == (
+        0,
+        "extracted: 1 written, 0 duplicates, 0 dropped, 1 model call\nbog:1\n"
+        "nothing: 0 written, 0 duplicates, 0 dropped, 1 model call\n",
+    )
+
+
+def test_extract_stops_at_a_span_that_fails(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
+) -> None:
+    path, _ = extract_fixture(work)
+    root.mkdir()
+    (root / "config.toml").write_text("[extract]\nspan_chars = 1\n")
+    claude_stub.queue("not json", "still not json")
+    code, out, _ = bog(root, capsys, "extract", str(path))
+    assert code == 1 and out.startswith("failed: 0 written") and out.count("\n") == 1
+    assert len(claude_stub.calls()) == 2
+
+
 def test_extract_finds_a_session_by_its_id(
     work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
 ) -> None:

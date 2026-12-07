@@ -3,7 +3,10 @@
 A span is a session's entries after the last one extracted (the watermark)
 up to the last complete turn: the whole tail when the caller knows the
 last turn ended or the session has been quiet, else the entries before
-the latest prompt. Entries a rewind abandoned are not read. The span is
+the latest prompt. A span also ends at the first turn boundary where its
+text reaches `extract.span_chars`, so a long backlog is extracted span by
+span and an abort costs one span's calls. Entries a rewind abandoned are
+not read. The span is
 condensed into entries the model can cite by uuid, leaving out what memory
 systems wrote into the session and nothing a person did not see:
 
@@ -128,6 +131,7 @@ class Span:
     items: list[Item]
     known: set[int]  # ids the span names
     compacted: bool
+    chars: int = 0  # the items as the model sees them
 
     @property
     def end(self) -> str:
@@ -237,9 +241,17 @@ def _item(entry: Entry, names: dict[str, str], skip: tuple[str, ...]) -> Item | 
 
 
 def read_span(
-    entries: list[Entry], after: str | None, now: datetime, quiet: timedelta, skip: tuple[str, ...], complete: bool
+    entries: list[Entry],
+    after: str | None,
+    now: datetime,
+    quiet: timedelta,
+    skip: tuple[str, ...],
+    complete: bool,
+    max_chars: int,
 ) -> Span:
-    """The entries after `after` (by position in the file) up to the last complete turn."""
+    """The entries after `after` (by position in the file) up to the last
+    complete turn, or up to the first turn boundary where the rendered span
+    reaches `max_chars`: a turn is never split between spans."""
     position = {id(e): i for i, e in enumerate(entries)}
     start = next((i for i, e in enumerate(entries) if after is not None and e.get("uuid") == after), -1)
     current = [e for e in active(entries) if position[id(e)] > start]
@@ -254,14 +266,19 @@ def read_span(
     if not messages:
         return Span([], [], set(), False)
     end = position[id(messages[-1])]
-    inside = [e for e in current if position[id(e)] <= end]
     names = _tool_names(entries)
     copies: set[str] = set()
     items: list[Item] = []
     known: set[int] = set()
-    for e in inside:
+    compacted = False
+    chars = 0
+    for e in (e for e in current if position[id(e)] <= end):
+        if chars >= max_chars and prompt_text(e) is not None:
+            end = position[id(e)] - 1
+            break
         if is_boundary(e):
             copies |= preserved(e)
+            compacted = True
             continue
         if e.get("uuid") in copies:
             continue
@@ -269,7 +286,9 @@ def read_span(
         item = _item(e, names, skip)
         if item is not None:
             items.append(item)
-    return Span(messages, items, known, any(is_boundary(e) for e in inside))
+            chars += len(_render(item))
+    kept = [m for m in messages if position[id(m)] <= end]
+    return Span(kept, items, known, compacted, chars) if kept else Span([], [], set(), False)
 
 
 # --- the draft call -----------------------------------------------------------
@@ -514,21 +533,20 @@ def _extract(
         return Outcome(FAILED, f"cannot read the transcript: {e}")
     span_state = state.load_span(root, session)
     quiet = timedelta(minutes=rules.quiet_minutes)
-    span = read_span(entries, span_state.through, now, quiet, rules.skip_tools, complete)
+    span = read_span(entries, span_state.through, now, quiet, rules.skip_tools, complete, rules.span_chars)
     if span.entries and (done := _done_through(span, extracted_ends(store))) is not None:
         span_state = state.SpanState(through=done)
         state.save_span(root, session, span_state)
-        span = read_span(entries, done, now, quiet, rules.skip_tools, complete)
+        span = read_span(entries, done, now, quiet, rules.skip_tools, complete, rules.span_chars)
     if not span.entries:
         return Outcome(NO_SPAN)
     if span_state.parked:
         if span_state.failed_through == span.end:
             return Outcome(PARKED, span_state.error or "")
         span_state = state.SpanState(through=span_state.through)
-    chars = sum(len(item.text) for item in span.items)
     due = state.span_due(
         compacted=span.compacted,
-        chars=chars,
+        chars=span.chars,
         first=span.first_at,
         last=span.end_at,
         now=now,

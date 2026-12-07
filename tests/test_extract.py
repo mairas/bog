@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -427,6 +428,37 @@ def test_an_unfinished_last_turn_waits_for_the_next(
     run(store, transcript(work, s), now, complete=True)
     assert "1N4007" in stdin(claude_stub.calls()[0]) and "bilge relay" not in stdin(claude_stub.calls()[0])
     assert watermark(store) == s.entries[-1]["uuid"]
+
+
+def capped(span_chars: int) -> config.Config:
+    return config.Config(extract=replace(SETTINGS.extract, span_chars=span_chars))
+
+
+def test_a_span_ends_at_the_turn_boundary_where_it_reaches_span_chars(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    claude_stub.queue(drafted())
+    # A cap the first turn alone exceeds: that turn is still one span, whole.
+    assert run(store, path, now, capped(1)).status == extract.NOTHING
+    message = stdin(claude_stub.calls()[0])
+    assert "bilge relay chatters" in message and "no flyback diode" in message and "Fit the diode" not in message
+    assert watermark(store) == uuid_of(s, "no flyback diode")
+    claude_stub.queue(drafted())
+    run(store, path, now, capped(1))
+    message = stdin(claude_stub.calls()[0])
+    assert "Fit the diode" in message and "bilge relay" not in message
+    assert watermark(store) == s.entries[-1]["uuid"]
+
+
+def test_a_span_under_span_chars_runs_to_its_last_complete_turn(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    claude_stub.queue(drafted())
+    run(store, transcript(work, s), now, capped(100_000))
+    assert "bilge relay" in stdin(claude_stub.calls()[0]) and watermark(store) == s.entries[-1]["uuid"]
 
 
 def test_a_second_worker_on_a_session_exits_on_the_claim(

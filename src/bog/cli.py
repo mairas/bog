@@ -112,7 +112,7 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("status", help="count the memories and list the files that cannot be read")
     commands.add_parser("mcp", help="run the MCP server over stdio, as Claude Code starts it")
     extracting = commands.add_parser(
-        "extract", help="draft lessons from a session's span after the last one extracted, due or not"
+        "extract", help="draft lessons from a session's spans after the last one extracted, due or not"
     )
     extracting.add_argument("session", help="a session id, or the path of its transcript")
     extracting.add_argument("--projects", type=Path, default=PROJECTS_ROOT, help="default: ~/.claude/projects")
@@ -244,21 +244,28 @@ def extract_command(args: argparse.Namespace, settings: config.Config, store: St
     if scope is None:
         print(f"bog: {sweep.NO_GIT}, so the session's scope is unknown", file=sys.stderr)
         return 1
-    try:
-        out = extract.extract(
-            store, path, scope, settings, partial(datetime.now, UTC), complete=args.complete, force=True
+    handled = False
+    # Each span that succeeds moves the watermark, so the next call reads a later span.
+    while True:
+        try:
+            out = extract.extract(
+                store, path, scope, settings, partial(datetime.now, UTC), complete=args.complete, force=True
+            )
+        except claude.Abort as e:
+            print(f"bog: stopped: {e.status}: {e.detail}", file=sys.stderr)
+            return 1
+        if handled and out.status == extract.NO_SPAN:
+            return 0
+        calls = "call" if out.calls == 1 else "calls"
+        print(
+            f"{out.status}: {len(out.written)} written, {out.duplicates} duplicates, {out.dropped} dropped,"
+            f" {out.calls} model {calls}" + (f"; {out.detail}" if out.detail else "")
         )
-    except claude.Abort as e:
-        print(f"bog: stopped: {e.status}: {e.detail}", file=sys.stderr)
-        return 1
-    calls = "call" if out.calls == 1 else "calls"
-    print(
-        f"{out.status}: {len(out.written)} written, {out.duplicates} duplicates, {out.dropped} dropped,"
-        f" {out.calls} model {calls}" + (f"; {out.detail}" if out.detail else "")
-    )
-    for memory in out.written:
-        print(written(memory))
-    return 1 if out.status == extract.FAILED else 0
+        for memory in out.written:
+            print(written(memory))
+        if out.status not in (extract.EXTRACTED, extract.NOTHING):
+            return 1 if out.status == extract.FAILED else 0
+        handled = True
 
 
 def sweep_status(root: Path) -> None:

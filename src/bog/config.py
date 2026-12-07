@@ -43,7 +43,8 @@ of the wrong shape, is refused with the file and the key named.
     skip_tools = ["mcp__notes__*"]    # glob patterns: these tools' calls and results
                                       # are never read; bog's own always are not
     quiet_minutes = 30                # a span is due once the session is this quiet,
-    span_chars = 200000               # or its condensed text is this long,
+    span_chars = 200000               # or its text is this long, at which turn
+                                      # boundary it also ends,
     span_minutes = 240                # or its first entry is this old
 """
 

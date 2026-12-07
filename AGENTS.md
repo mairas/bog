@@ -41,7 +41,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/spawn.py` | Starting detached workers, and cancelling a session's older ones |
 | `src/bog/summarize.py` | One session's summary: condensed, private blocks dropped, chunked, folded into the session's current summary, written as a `summary` memory |
 | `src/bog/sweep.py` | The detached sweep SessionStart and Stop start: which sessions are due a summary, attempts, backoff and parking, its state in `state/sweep.json`, and the first run's time, the watermark start when `sweep.since` is unset, in `state/sweep-watermark.json`, written once and never rewritten |
-| `src/bog/extract.py` | The extractor: a session's span after its watermark, filtered and condensed into citable entries, drafted into lessons, each reconciled against the store as of the span's end, then written; `bog extract` runs it on one session |
+| `src/bog/extract.py` | The extractor: a session's span after its watermark, ending at the turn boundary where it reaches `extract.span_chars`, filtered and condensed into citable entries, drafted into lessons, each reconciled against the store as of the span's end, then written; `bog extract` runs it on one session, span after span |
 | `src/bog/provenance.py` | An extracted lesson's provenance from the entries it cites, and what a tool lesson may not do |
 | `src/bog/ledger.py` | A session's ledger: the memory ids its context holds, from deliveries and the transcript |
 | `src/bog/inbox.py` | A session's inbox: what workers found, claimed by an atomic rename |
