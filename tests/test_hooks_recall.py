@@ -305,6 +305,28 @@ def test_a_fork_skips_what_its_parent_was_shown(env: Env) -> None:
     assert ledger.load(env.directory(fork)).held() == {shown.id, other.id}
 
 
+def test_a_fork_whose_transcript_is_not_written_yet_gets_no_start_block(env: Env) -> None:
+    # Claude Code writes a fork's transcript at its first message, after
+    # SessionStart; the fork's context already holds its parent's block.
+    env.save("Commit style", "Write commit subjects in the imperative")
+    fork = "99999999-2222-3333-4444-555555555555"
+    assert not env.transcript(fork).exists()
+    assert env.hook("SessionStart", env.payload("SessionStart", session=fork, source="fork")) is None
+    assert ledger.load(env.directory(fork)).held() == set()
+
+
+def test_after_a_skipped_start_a_fork_learns_its_parents_ids_from_the_copied_history(env: Env) -> None:
+    env.config('[recall]\nmode = "sync"\n')
+    shown = env.save("Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    other = env.save("Pump gasket material", "Use the EPDM pump gasket")
+    fork = "99999999-2222-3333-4444-555555555555"
+    env.hook("SessionStart", env.payload("SessionStart", session=fork, source="fork"))
+    write(env.transcript(fork), tool_result("u1", f"- bog:{shown.id} learning, 2d: from the parent's start"))
+    payload = env.payload("UserPromptSubmit", session=fork, prompt_id="p-1", prompt="pump gasket")
+    assert ids_in(context(env.hook("UserPromptSubmit", payload))) == {other.id}
+    assert ledger.load(env.directory(fork)).held() == {shown.id, other.id}
+
+
 def test_a_resumed_session_rebuilds_its_ledger_from_the_transcript(env: Env) -> None:
     shown = env.save("Commit style", "Write commit subjects in the imperative")
     write(env.transcript(), tool_result("u1", f"bog:{shown.id}"))
