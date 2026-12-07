@@ -544,6 +544,20 @@ def test_a_live_extract_records_a_failed_span_until_the_session_next_succeeds(
     assert outstanding(root) == {}
 
 
+def test_a_live_extract_that_parks_the_session_keeps_parkings_failure(
+    work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
+) -> None:
+    path, _ = extract_fixture(work)
+    live_root(root)
+    for _ in range(5):
+        claude_stub.queue("not json", "still not json")
+        assert bog(root, capsys, "extract", str(path), "--live")[0] == 1
+    assert state.load_span(root, SESSION).parked
+    [failure] = failures.outstanding(root)
+    assert (failure.job, failure.unit) == ("extract", SESSION)
+    assert failure.detail.startswith("parked after 5 attempts: ")
+
+
 def test_a_live_extract_records_an_abort_and_pauses_background_work(
     work: Path, root: Path, capsys: pytest.CaptureFixture[str], claude_stub: StubClaude
 ) -> None:

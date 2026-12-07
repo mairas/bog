@@ -804,3 +804,15 @@ def test_a_session_parked_at_its_last_entry_takes_no_cap_slot(env: Env, claude_s
     report = env.run()
     assert report is not None and report.extracted == 1
     assert extracted(env) == ["s-newer"]
+
+
+def test_the_sweep_extracts_no_session_whose_last_message_is_before_its_watermark_start(
+    env: Env, claude_stub: StubClaude
+) -> None:
+    live(env)
+    env.session("s-before", conversation(env.project, last=2 * 24 * 60, prompts=2))
+    env.session("s-after", conversation(env.project, last=40, prompts=2))
+    claude_stub.queue(LESSONS_NONE)
+    env.run()
+    assert extracted(env) == ["s-after"]
+    assert through(env, "s-before") is None and len(drafts(claude_stub)) == 1
