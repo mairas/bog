@@ -985,8 +985,31 @@ def test_a_lesson_the_store_refuses_is_an_outstanding_failure_and_the_others_lan
     out = run(store, transcript(work, s), now)
     assert [m.title for m in out.written] == ["Relay coils need a flyback diode"]
     assert "refused for the test" in out.detail
-    assert [(f.job, f.unit) for f in failures.outstanding(store.root)] == [(extract.JOB, SESSION)]
+    assert [(f.job, f.unit) for f in failures.outstanding(store.root)] == [
+        (extract.JOB, f"{SESSION}:{s.entries[-1]['uuid']}")
+    ]
     assert watermark(store) == s.entries[-1]["uuid"]
+
+
+def test_a_refused_lessons_failure_outlasts_the_sessions_next_span(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    save = store.save
+
+    def refusing(draft: Draft, at: datetime) -> Memory:
+        if draft.title == "Refused":
+            raise StoreError("refused for the test")
+        return save(draft, at)
+
+    monkeypatch.setattr(store, "save", refusing)
+    s = session()
+    path = transcript(work, s)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay")], title="Refused")))
+    run(store, path, now, capped(1))
+    claude_stub.queue(drafted(lesson([uuid_of(s, "1N4007")])))
+    assert run(store, path, now, capped(1)).status == extract.EXTRACTED
+    end = uuid_of(s, "no flyback diode")
+    assert [f.unit for f in failures.outstanding(store.root)] == [f"{SESSION}:{end}"]
 
 
 def test_a_token_in_a_draft_is_masked_before_the_file_is_written(
