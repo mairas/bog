@@ -506,6 +506,38 @@ def test_a_rewound_branch_is_not_read(work: Path, store: Store, now: datetime, c
     assert "ABANDONEDNOTE" not in message and "Fit a diode instead" in message
 
 
+def span_text(call: dict[str, object]) -> str:
+    return stdin(call).split("<span part=")[1].split(">\n", 1)[1].rsplit("</span>", 1)[0]
+
+
+def test_a_turn_over_the_chunk_budget_is_chunked_between_entries(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    budget = 400
+    monkeypatch.setattr(extract, "CHUNK_TOKEN_BUDGET", budget)
+    limit = int(budget * extract.CHARS_PER_TOKEN)
+    s = T(cwd="/work/boat-ops", session=SESSION)
+    s.prompt("Survey every relay")
+    for n in range(4):
+        s.tool("Bash", f"RESULT{n} " + "r" * 300, command=f"cat /etc/relay{n}.conf")
+    s.tool("Bash", "HUGE " + "h" * 1_500 + " HUGETAIL", command="cat /etc/relays.log")
+    s.text("Surveyed.")
+    claude_stub.queue(*[drafted()] * 10)
+    run(store, transcript(work, s), now)
+    texts = [span_text(call) for call in claude_stub.calls()]
+    assert len(texts) > 1
+    for text in texts:
+        assert len(text) <= limit
+        assert text.count("<entry uuid=") == text.count("</entry>")
+        for piece in text.split("</entry>")[:-1]:
+            assert piece.lstrip().startswith("<entry uuid="), piece[:40]
+    joined = "".join(texts)
+    for n in range(4):
+        assert joined.count(f"RESULT{n}") == 1
+    # The one entry over the budget on its own is cut, not split.
+    assert joined.count("HUGE ") == 1 and "HUGETAIL" not in joined and "Surveyed." in joined
+
+
 # --- spans, claims and reruns -------------------------------------------------
 
 

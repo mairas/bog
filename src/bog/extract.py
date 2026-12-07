@@ -65,6 +65,7 @@ from bog.scopes import DIR_PREFIX, REPO_PREFIX, SCOPE_RE, fold, normalize
 from bog.store.files import KINDS, Memory
 from bog.store.store import STATE_DIR, Draft, Store, StoreError
 from bog.transcripts import (
+    CHARS_PER_TOKEN,
     CHUNK_TOKEN_BUDGET,
     Entry,
     active,
@@ -311,20 +312,37 @@ def neutralize(text: str) -> str:
     return WRAPPER_TAG_RE.sub(r"&lt;\1", text)
 
 
-def _render(item: Item) -> str:
+def _render(item: Item, limit: int | None = None) -> str:
+    """The item as an <entry>; with a limit, its text is cut so the entry and
+    the newline a chunk puts after it fit within the limit."""
     source = item.cited.role if item.cited.role != SESSION else "assistant"
     tools = f' tool="{", ".join(item.cited.tools)}"' if item.cited.tools else ""
-    return f'<entry uuid="{item.uuid}" from="{source}"{tools}>\n{neutralize(item.text)}\n</entry>'
+    head, tail = f'<entry uuid="{item.uuid}" from="{source}"{tools}>\n', "\n</entry>"
+    text = neutralize(item.text)
+    if limit is not None:
+        text = _cut(text, max(limit - len(head) - len(tail) - len("…\n"), 0))
+    return head + text + tail
 
 
-def _turns(items: list[Item]) -> list[str]:
-    """The items grouped into turns, each opening at a prompt, for chunking between them."""
-    turns: list[list[str]] = []
+def _turns(items: list[Item]) -> list[list[Item]]:
+    """The items grouped into turns, each opening at a prompt."""
+    turns: list[list[Item]] = []
     for item in items:
         if item.cited.role == USER or not turns:
             turns.append([])
-        turns[-1].append(_render(item))
-    return ["\n".join(turn) for turn in turns]
+        turns[-1].append(item)
+    return turns
+
+
+def _pieces(items: list[Item], limit: int) -> list[str]:
+    """What chunking packs: each turn whole when it fits a chunk, else its
+    entries one by one, so a chunk never splits an entry from its uuid; an
+    entry over a chunk on its own is cut."""
+    pieces: list[str] = []
+    for turn in _turns(items):
+        whole = "\n".join(_render(item) for item in turn)
+        pieces += [whole] if len(whole) < limit else [_render(item, limit) for item in turn]
+    return pieces
 
 
 def _known_lines(store: Store, known: set[int]) -> str:
@@ -662,7 +680,7 @@ def _reconciled(
     registry = store.root / STATE_DIR / REGISTRY_FILE
     prompt, reconciler = bundled(DRAFT_PROMPT, registry), bundled(RECONCILE_PROMPT, registry)
     known = _known_lines(store, span.known)
-    chunks = chunk(_turns(span.items), CHUNK_TOKEN_BUDGET)
+    chunks = chunk(_pieces(span.items, int(CHUNK_TOKEN_BUDGET * CHARS_PER_TOKEN)), CHUNK_TOKEN_BUDGET)
     lessons: list[Lesson] = []
     for part, text in enumerate(chunks, 1):
         found, off_shape = _ask(
