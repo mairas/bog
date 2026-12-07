@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from bog.config import Config, ConfigError, Models, Recall, Sweep, Umbrella, default_path, load
+from bog.config import Config, ConfigError, Extract, Models, Recall, Sweep, Umbrella, default_path, load
 from bog.mask import scrub
 
 FULL = """
@@ -45,6 +45,12 @@ since = 2026-03-01T11:00:00+02:00
 quiet_minutes = 45
 every_minutes = 10
 cap = 8
+
+[extract]
+skip_tools = ["mcp__notes__*", "WebSearch"]
+quiet_minutes = 20
+span_chars = 50000
+span_minutes = 90
 """
 
 
@@ -71,6 +77,7 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
     assert (config.never_store, config.umbrellas, dict(config.aliases)) == ((), (), {})
     assert config.remote == "origin"
     assert config.sweep == Sweep(since=None, quiet_minutes=30, every_minutes=15, cap=20)
+    assert config.extract == Extract(skip_tools=(), quiet_minutes=30, span_chars=200_000, span_minutes=240)
 
 
 def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -90,6 +97,7 @@ def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert config.recall == Recall("sync", False, True, 3, 4, 7, 600, -1.5)
     assert config.remote == "upstream"
     assert config.sweep == Sweep(datetime(2026, 3, 1, 9, 0, tzinfo=UTC), 45, 10, 8)
+    assert config.extract == Extract(("mcp__notes__*", "WebSearch"), 20, 50_000, 90)
 
 
 def test_a_partial_file_keeps_the_other_defaults(work: Path) -> None:
@@ -202,6 +210,13 @@ def test_a_single_quoted_pattern_keeps_its_backslashes(work: Path) -> None:
         ("[sweep]\nevery_minutes = 1.5\n", "sweep.every_minutes must be a positive integer"),
         ("[sweep]\ncap = -1\n", "sweep.cap must be a positive integer"),
         ("[sweep]\nlimit = 3\n", "unknown key sweep.limit"),
+        ('[extract]\nskip_tools = "WebSearch"\n', "extract.skip_tools must be a list of non-empty strings"),
+        ('[extract]\nskip_tools = [""]\n', "extract.skip_tools must be a list of non-empty strings"),
+        ("[extract]\nquiet_minutes = 0\n", "extract.quiet_minutes must be a positive integer"),
+        ("[extract]\nspan_chars = 1.5\n", "extract.span_chars must be a positive integer"),
+        ("[extract]\nspan_minutes = -1\n", "extract.span_minutes must be a positive integer"),
+        ("[extract]\nskip = []\n", "unknown key extract.skip"),
+        ("extract = 1\n", "extract must be a table"),
     ],
 )
 def test_an_invalid_setting_is_refused_with_its_key(work: Path, text: str, message: str) -> None:
