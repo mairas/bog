@@ -88,6 +88,10 @@ UNAVAILABLE_TEXT_RE = re.compile(
     re.I,
 )
 AUTH_TEXT_RE = re.compile(r"/login|not logged in|invalid api key|oauth token|authentication", re.I)
+# A UTF-16 surrogate alone, as json.loads keeps one from a string cut between
+# its halves: UTF-8 cannot encode it, so the input could not be written.
+LONE_SURROGATE_RE = re.compile("[\ud800-\udfff]")
+REPLACEMENT_CHAR = "\ufffd"
 FENCE_RE = re.compile(r"\A```(?:json)?[ \t]*\n(.*?)\n?```\Z", re.S)
 
 T = TypeVar("T")
@@ -195,8 +199,8 @@ def run_model(system: str, user: str, model: str, timeout_seconds: int, effort: 
     try:
         cwd = t.private_dir(work / "cwd")
         system_path, message_path = work / "system.md", work / "message.md"
-        t.write_private(system_path, system)
-        t.write_private(message_path, user)
+        t.write_private(system_path, LONE_SURROGATE_RE.sub(REPLACEMENT_CHAR, system))
+        t.write_private(message_path, LONE_SURROGATE_RE.sub(REPLACEMENT_CHAR, user))
         try:
             with open(message_path, encoding="utf-8") as stdin:
                 p = subprocess.run(
