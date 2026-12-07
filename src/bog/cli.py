@@ -9,6 +9,7 @@ import re
 import sys
 import time
 import warnings
+from collections import Counter
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
 from functools import partial
@@ -108,6 +109,15 @@ def parser() -> argparse.ArgumentParser:
     imports.add_argument("--id-floor", type=id_floor, metavar="N", help="the lowest id the import may give")
     imports.add_argument("--dry-run", action="store_true", help="count what would be imported; write nothing")
 
+    rescoping = commands.add_parser(
+        "rescope",
+        help="move current memories from an old repo: or dir: scope to the current one, each by a copy that"
+        " supersedes it",
+    )
+    rescoping.add_argument("old", help="the scope as the memories hold it: repo:[<owner>/]<name> or dir:~/<path>")
+    rescoping.add_argument("new", help="the scope to hold instead: repo:[<owner>/]<name> or dir:~/<path>")
+    rescoping.add_argument("--dry-run", action="store_true", help="count what would be rewritten; write nothing")
+
     commands.add_parser("reindex", help="rebuild the index from the files")
     commands.add_parser("status", help="count the memories and list the files that cannot be read")
     commands.add_parser("mcp", help="run the MCP server over stdio, as Claude Code starts it")
@@ -201,6 +211,13 @@ def import_report(result: Result, dry_run: bool) -> None:
         print(f"kind\t{kind}\t{n}")
     for scope, n in sorted(result.by_scope.items()):
         print(f"scope\t{scope}\t{n}")
+
+
+def rescope_report(memories: Sequence[Memory], dry_run: bool) -> None:
+    """Tab-separated counts, the same in a dry run as in the real one."""
+    print(f"{'would rewrite' if dry_run else 'rewrote'}\t{len(memories)}")
+    for kind, n in sorted(Counter(m.kind for m in memories).items()):
+        print(f"kind\t{kind}\t{n}")
 
 
 def failures_command(root: Path, action: str | None) -> int:
@@ -368,6 +385,8 @@ def run(args: argparse.Namespace, store: Store) -> int:
             for cycle in status.cycles:
                 print(f"  {', '.join(f'bog:{i}' for i in cycle)}")
         sweep_status(store.root)
+    elif command == "rescope":
+        rescope_report(store.rescope(args.old, args.new, now, args.dry_run), args.dry_run)
     elif command == "import":
         import_report(import_file(store, args.file, now, args.id_floor, args.dry_run), args.dry_run)
     return 0
@@ -395,8 +414,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except (ValueError, OSError) as e:
                     print(f"bog: {e}", file=sys.stderr)
                     return 1
-            if args.command == "extract" and (rebuilding := state.rebuilding(root)) is not None:
-                # Only the rebuild writes its generation.
+            if args.command in ("extract", "rescope") and (rebuilding := state.rebuilding(root)) is not None:
+                # Only the rebuild writes its generation, and it lists the lessons it retires
+                # when a run starts, which a rescoped copy written meanwhile would escape.
                 print(
                     f"bog: a rebuild of generation {rebuilding.generation} is in progress;"
                     " `bog extract-history` continues it",
