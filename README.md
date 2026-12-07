@@ -175,6 +175,7 @@ bog extract-history --rebuild --older older-sessions.jsonl
 - **What is re-extracted.** Every span of every transcript, read from the session's start whatever its watermark, and every span of the older sessions, in the same order as a first run. The rebuild fixes its sessions when it starts, each transcript through its last entry then, in `~/.bog/state/extract-rebuild-plan.json`: turns added later are left to the next plain run and live extraction. A transcript that is deleted or no longer read partway through is dropped from the rebuild: the run names it and keeps what the rebuild redid. Its new lessons stay; its earlier lessons from the part already redone are retired, and those from the rest stay current. Each lesson is checked against every memory but the earlier generations' lessons of the sessions being re-extracted.
 - **What is replaced.** Once a session's last span is done, its earlier lessons, current or superseded, move unchanged to `~/.bog/retired/<kind>/`. A retired memory leaves search, recall, listings and `bog status`, and `bog reindex` does not read it. Its id is never given again.
 - **What is kept.** Lessons of a session the rebuild does not re-extract, because Claude Code deleted its transcript or it is not in the older-sessions file, keep their generation and stay current. Explicit, imported and summary memories are never moved or changed.
+- **Rescoped lessons.** A rebuild writes a session whose directory is gone under its recorded `dir:~/<path>` again and retires the generation before it, rescoped copies included. Run each `bog rescope` again once the rebuild is finished.
 - **Resuming.** The rebuild stays in progress until every span is done: any later `bog extract-history` run, with `--rebuild` or without, continues it at the same generation. A rebuild started with `--older` needs an older-sessions file holding the same sessions to go on, and refuses without one. `bog extract` and `bog rescope` refuse while a rebuild is in progress. Finished spans are listed in `~/.bog/state/extract-rebuild-done.jsonl`. Stopping, `--max-units` and `--workers` work as in a first run; a span that fails, from either source, is reported and its session waits for the next run. Watermarks only move forward.
 - **Reports.** A run prints how many memories it retired and how many lessons it keeps because their source is gone, and the generation once it is finished. `--rebuild --dry-run` changes nothing and prints the spans and the same two counts as they would be.
 
@@ -185,6 +186,8 @@ A transcript's scope is its directory's. When the recorded directory no longer e
 ```sh
 bog rescope dir:~/old/place repo:owner/name
 ```
+
+bog keeps no record of a rescope, and a rebuild writes these sessions under the old path again: keep the pairs you rescoped, to run them again after a rebuild.
 
 ### The older-sessions file
 
