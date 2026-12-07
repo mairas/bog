@@ -40,7 +40,8 @@ and live extraction. A run continuing a plan with older sessions refuses
 without an older-sessions file holding them. A planned transcript that is
 gone, excluded or no longer holds its planned last entry is dropped from
 the rebuild: the lessons this generation wrote from it are retired, and its
-earlier generations stay current and count as kept. A unit
+earlier generations stay current and count as kept. `bog extract` refuses
+while a rebuild is in progress, so only the rebuild writes its generation. A unit
 is done when `state/extract-rebuild-done.jsonl` holds it under the
 generation, or when the store holds a memory of the generation from that
 span. A rebuild unit of either source fails as an older unit does, and a

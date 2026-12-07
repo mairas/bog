@@ -14,7 +14,7 @@ from datetime import UTC, date, datetime
 from functools import partial
 from pathlib import Path
 
-from bog import config, failures, transcripts
+from bog import config, failures, state, transcripts
 from bog.importer import ImportFileError, Result, import_file
 from bog.mask import mask
 from bog.render import written
@@ -395,6 +395,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 except (ValueError, OSError) as e:
                     print(f"bog: {e}", file=sys.stderr)
                     return 1
+            if args.command == "extract" and (rebuilding := state.rebuilding(root)) is not None:
+                # Only the rebuild writes its generation.
+                print(
+                    f"bog: a rebuild of generation {rebuilding.generation} is in progress;"
+                    " `bog extract-history` continues it",
+                    file=sys.stderr,
+                )
+                return 1
             settings = config.load(root / config.CONFIG_FILE)
             with Store(root, settings.never_store) as store:
                 if args.command == "extract":

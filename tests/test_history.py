@@ -1040,3 +1040,20 @@ def test_a_transcript_deleted_during_a_rebuild_is_dropped_and_keeps_its_earlier_
     assert "rebuild: generation 2 finished" in out
     claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
     assert run(store, projects, now, older_file=fixture.older) == 0 and claude_stub.calls() == []
+
+
+def test_bog_extract_refuses_while_a_rebuild_is_in_progress(
+    fixture: Fixture,
+    work: Path,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    root = work / "store"
+    state.start_rebuild(root, now)
+    before = snapshot(root)
+    argv = ["--root", str(root), "extract", SID_B, "--projects", str(projects), "--complete"]
+    assert cli.main(argv) == 1
+    assert "rebuild of generation 2 is in progress" in capsys.readouterr().err
+    assert claude_stub.calls() == [] and snapshot(root) == before
