@@ -84,15 +84,6 @@ extract = "haiku"
 paths = ["~/work/acme"]
 owners = ["acme-corp"]
 
-# A renamed repo, a moved folder, or one that gained a remote: its old memories
-# still rank as the session's own. Aliases affect ranking only: a session keeps
-# the scopes it finds, except in `bog extract-history`, which writes a session's
-# lessons under its scopes' aliases. Both sides are full scopes, repo: or dir:.
-# A repo renamed twice chains its aliases; a cycle is refused.
-[aliases]
-"repo:acme-corp/old-name" = "repo:acme-corp/new-name"
-"dir:~/work/widget" = "repo:acme-corp/widget"
-
 # Background recall. The defaults come from the evaluation harness's replay of recorded sessions.
 [recall]
 mode = "worker"        # worker: a background worker per prompt; sync: model-free, in the prompt hook
@@ -112,6 +103,17 @@ quiet_minutes = 30             # a session this long without an entry is summari
 every_minutes = 15             # at most one sweep started per this long
 cap = 20                       # sessions summarized per sweep
 ```
+
+## Renamed and moved projects
+
+A memory's scope is fixed when it is written. Once a repo is renamed, a folder moves or a folder gains a remote, sessions there find a new scope, and the memories under the old one no longer rank as the session's own. `bog rescope` moves them to the new scope, once:
+
+```sh
+bog rescope dir:~/work/widget repo:acme-corp/widget --dry-run
+bog rescope dir:~/work/widget repo:acme-corp/widget
+```
+
+Both are full scopes, `repo:[<owner>/]<name>` or `dir:~/<path>`; the old one matches in any letter case. Each current memory holding the old scope is superseded by a copy holding the new one in its place, or only the new one where it already held both, with every other field kept, its `created` time included, so a search as of any earlier time finds the copy too; only a contradicted memory that a rebuild has since retired is dropped from the copy's list. The original stays on disk as a superseded memory; memories already superseded keep their old scope. The command prints how many memories it rewrote, by kind; `--dry-run` prints the same counts and writes nothing. A second run finds nothing to rewrite. It refuses while a rebuild of the extracted layer is in progress.
 
 ## Importing memories
 
@@ -173,17 +175,19 @@ bog extract-history --rebuild --older older-sessions.jsonl
 - **What is re-extracted.** Every span of every transcript, read from the session's start whatever its watermark, and every span of the older sessions, in the same order as a first run. The rebuild fixes its sessions when it starts, each transcript through its last entry then, in `~/.bog/state/extract-rebuild-plan.json`: turns added later are left to the next plain run and live extraction. A transcript that is deleted or no longer read partway through is dropped from the rebuild: the run names it and keeps what the rebuild redid. Its new lessons stay; its earlier lessons from the part already redone are retired, and those from the rest stay current. Each lesson is checked against every memory but the earlier generations' lessons of the sessions being re-extracted.
 - **What is replaced.** Once a session's last span is done, its earlier lessons, current or superseded, move unchanged to `~/.bog/retired/<kind>/`. A retired memory leaves search, recall, listings and `bog status`, and `bog reindex` does not read it. Its id is never given again.
 - **What is kept.** Lessons of a session the rebuild does not re-extract, because Claude Code deleted its transcript or it is not in the older-sessions file, keep their generation and stay current. Explicit, imported and summary memories are never moved or changed.
-- **Resuming.** The rebuild stays in progress until every span is done: any later `bog extract-history` run, with `--rebuild` or without, continues it at the same generation. A rebuild started with `--older` needs an older-sessions file holding the same sessions to go on, and refuses without one. `bog extract` refuses while a rebuild is in progress. Finished spans are listed in `~/.bog/state/extract-rebuild-done.jsonl`. Stopping, `--max-units` and `--workers` work as in a first run; a span that fails, from either source, is reported and its session waits for the next run. Watermarks only move forward.
+- **Rescoped lessons.** A rebuild writes a session whose directory is gone under its recorded `dir:~/<path>` again, and a session from the older-sessions file under the scopes that file records, and retires the generation before it, rescoped copies included. Run each `bog rescope` again once the rebuild is finished, or correct the scopes in the older-sessions file before it.
+- **Resuming.** The rebuild stays in progress until every span is done: any later `bog extract-history` run, with `--rebuild` or without, continues it at the same generation. A rebuild started with `--older` needs an older-sessions file holding the same sessions to go on, and refuses without one. `bog extract` and `bog rescope` refuse while a rebuild is in progress. Finished spans are listed in `~/.bog/state/extract-rebuild-done.jsonl`. Stopping, `--max-units` and `--workers` work as in a first run; a span that fails, from either source, is reported and its session waits for the next run. Watermarks only move forward.
 - **Reports.** A run prints how many memories it retired and how many lessons it keeps because their source is gone, and the generation once it is finished. `--rebuild --dry-run` changes nothing and prints the spans and the same two counts as they would be.
 
 ### Moved directories
 
-A transcript's scope is its directory's. When the recorded directory no longer exists, the session is scoped to that path under home, `dir:~/<path>`. An alias maps it to where the project is now, and the run writes the session's lessons under the alias:
+A transcript's scope is its directory's. When the recorded directory no longer exists, the session is scoped to that path under home, `dir:~/<path>`. After the run, `bog rescope` moves its lessons to where the project is now:
 
-```toml
-[aliases]
-"dir:~/old/place" = "repo:owner/name"
+```sh
+bog rescope dir:~/old/place repo:owner/name
 ```
+
+bog keeps no record of a rescope, and a rebuild writes these sessions under the old path again: keep the pairs you rescoped, to run them again after a rebuild.
 
 ### The older-sessions file
 

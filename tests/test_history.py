@@ -489,15 +489,6 @@ def test_a_moved_directory_gives_its_recorded_dir_scope(
     assert MOVED_SCOPE in cast(str, claude_stub.calls()[0]["stdin"])
 
 
-def test_an_alias_maps_a_moved_directory_to_its_repo(
-    fixture: Fixture, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
-) -> None:
-    settings = config.Config(extract=SETTINGS.extract, aliases={MOVED_SCOPE: "repo:example-org/boat-ops"})
-    claude_stub.queue_keyed(*fixture.replies())
-    run(store, projects, now, settings=settings)
-    assert {m.scope for m in extracted(store)} == {("repo:example-org/boat-ops",)}
-
-
 def test_an_existing_directory_keeps_its_own_scope(
     home: Path, store: Store, projects: Path, now: datetime, claude_stub: StubClaude
 ) -> None:

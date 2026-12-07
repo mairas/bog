@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from bog import state
 from bog.cli import main
 from bog.store.store import Store
 from tests.conftest import StubClaude
@@ -472,3 +473,32 @@ def test_extract_reports_an_abort_and_records_nothing(
     assert err.startswith("bog: stopped: quota: ")
     code, out, _ = bog(root, capsys, "failures")
     assert out == "no failures outstanding\n"
+
+
+def test_rescope_rewrites_and_counts_by_kind(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    for kind, title in (("learning", "One"), ("learning", "Two"), ("decision", "Three")):
+        bog(root, capsys, "save", "--kind", kind, "--title", title, "--scope", "dir:~/w/widget")
+    bog(root, capsys, "save", "--kind", "learning", "--title", "Elsewhere", "--scope", "repo:example-org/other")
+    counts = "kind\tdecision\t1\nkind\tlearning\t2\n"
+    dry = bog(root, capsys, "rescope", "dir:~/w/widget", "repo:example-org/widget", "--dry-run")
+    assert dry == (0, "would rewrite\t3\n" + counts, "")
+    assert bog(root, capsys, "list")[1].count("bog:") == 4
+    done = bog(root, capsys, "rescope", "dir:~/w/widget", "repo:example-org/widget")
+    assert done == (0, "rewrote\t3\n" + counts, "")
+    assert "scope: ['repo:example-org/widget']\n" in bog(root, capsys, "get", "5")[1]
+    assert bog(root, capsys, "rescope", "dir:~/w/widget", "repo:example-org/widget") == (0, "rewrote\t0\n", "")
+
+
+def test_rescope_refuses_an_invalid_scope(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    code, out, err = bog(root, capsys, "rescope", "widget", "repo:example-org/widget")
+    assert (code, out) == (1, "")
+    assert err == "bog: the old scope must be a full scope: write it as repo:widget\n"
+
+
+def test_rescope_refuses_while_a_rebuild_is_in_progress(root: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    bog(root, capsys, "save", "--kind", "learning", "--title", "One", "--scope", "dir:~/w/widget")
+    state.start_rebuild(root, datetime(2026, 3, 10, tzinfo=UTC))
+    code, out, err = bog(root, capsys, "rescope", "dir:~/w/widget", "repo:example-org/widget")
+    assert (code, out) == (1, "")
+    assert "rebuild of generation 2 is in progress" in err
+    assert "dir:~/w/widget" in bog(root, capsys, "get", "1")[1]

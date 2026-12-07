@@ -4,7 +4,10 @@ A memory is immutable once written, except for the two fields that mark it
 superseded (`superseded_by`, `invalidated_at`). An update writes a new
 memory that supersedes the head of the old one's chain; `restore` writes a
 copy of an older memory the same way, so as-of answers never change. A save
-without a target supersedes nothing: it starts a new chain.
+without a target supersedes nothing: it starts a new chain. `rescope` moves
+current memories from one repo: or dir: scope to another the same way, each
+copy keeping its original's `created`, so it replaces the original at every
+time the original was valid.
 
 A rebuild of the extracted layer retires the memories it replaces: their
 files move unchanged from `memories/<kind>/` to `retired/<kind>/`, which
@@ -31,7 +34,7 @@ from pathlib import Path
 from types import TracebackType
 
 from bog.mask import scrub
-from bog.scopes import DIR_PREFIX, SCOPE_RE, normalize, shapes
+from bog.scopes import DIR_PREFIX, SCOPE_RE, ScopeError, fold, normalize, project_scope, shapes
 from bog.store.files import (
     CHECKPOINT_STATUSES,
     KINDS,
@@ -257,6 +260,54 @@ class Store:
                 raise StoreError(f"the invalidation time is earlier than its created: {format_time(at)}")
             self._mark_superseded(memory_id, None, at)
             return self.index.get(memory_id)
+
+    def rescope(self, old: str, new: str, now: datetime, dry_run: bool = False) -> list[Memory]:
+        """Supersede every current memory holding the old scope, in any
+        letter case, with a copy holding the new one in its place; the
+        memories replaced, or in a dry run those that would be. The copy
+        keeps every field but `written_at`, `created` included, so it wins
+        the tie and an as-of read at any past time finds it; of its
+        `contradicts`, only the memories the store still holds, since a
+        rebuild retires some. Every copy is checked before the first is
+        written."""
+        old, new = (self._project_scope(text, side) for text, side in ((old, "old"), (new, "new")))
+        if fold(old) == fold(new):
+            raise StoreError("the old and new scopes are the same scope")
+        if new.startswith(DIR_PREFIX) and (withheld := scrub(new, self.never_store)) != new:
+            raise StoreError(f"the new scope {withheld!r} holds never_store text")
+        with self._lock():
+            self.index.reconcile()
+            found = [m for m in self.index.memories() if fold(old) in (fold(s) for s in m.scope)]
+            drafts = [(m.id, self.checked(self._rescoped(m, old, new), now)) for m in found]
+            if not dry_run:
+                for memory_id, draft in drafts:
+                    self._write(draft, memory_id, now)
+            return found
+
+    @staticmethod
+    def _project_scope(text: str, side: str) -> str:
+        try:
+            return project_scope(text)
+        except ScopeError as e:
+            raise StoreError(f"the {side} scope {e}") from None
+
+    def _rescoped(self, memory: Memory, old: str, new: str) -> Draft:
+        """With the lock held and the index reconciled."""
+        replaced = [new if fold(s) == fold(old) else s for s in memory.scope]
+        first = next(i for i, s in enumerate(replaced) if fold(s) == fold(new))
+        scope = tuple(s for i, s in enumerate(replaced) if i == first or fold(s) != fold(new))
+        return Draft(
+            memory.kind,
+            memory.title,
+            memory.summary,
+            memory.body,
+            scope,
+            memory.tags,
+            memory.status,
+            memory.created,
+            memory.source,
+            tuple(i for i in memory.contradicts if self.index.get(i) is not None),
+        )
 
     def retire(self, memory_ids: Iterable[int]) -> int:
         """Move extracted memories to `retired/<kind>/`, their files unchanged;

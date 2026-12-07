@@ -8,8 +8,7 @@ interactive transcripts count: every other is excluded and counted by
 reason, and so is an older session whose id has a transcript, which the
 transcript covers. A transcript's scope is its directory's, as the sweep
 finds it; when the directory no longer exists, it is the recorded path as
-`dir:~/<path>`. Config aliases are applied to every session's scope, so an
-alias maps a moved directory to its repo.
+`dir:~/<path>`, which `bog rescope` moves to the project's current scope.
 
 Units run in order of their last entry's time, ties broken by session and
 end, because each reconcile searches the store as of its span's end. Draft
@@ -67,7 +66,7 @@ from __future__ import annotations
 import json
 import sys
 from collections import Counter
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Mapping
 from concurrent.futures import Future, ThreadPoolExecutor
 from dataclasses import dataclass, field
 from datetime import datetime
@@ -79,7 +78,6 @@ from bog.config import Config
 from bog.context import home_scope
 from bog.extract import Drafts, Span
 from bog.mask import scrub
-from bog.scopes import fold
 from bog.state import STATE_DIR
 from bog.store.files import KINDS
 from bog.store.store import Store
@@ -155,19 +153,14 @@ class Listing:
 
 
 def session_scope(cwd: str | None, settings: Config) -> tuple[str, ...] | None:
-    """The transcript's repo and dir scopes, a moved directory's recorded
-    path when the directory is gone, each through the config's aliases;
-    None when git could not run to tell."""
+    """The transcript's repo and dir scopes, or a moved directory's recorded
+    path when the directory is gone; None when git could not run to tell."""
     scope = sweep.scope_of(cwd, settings)
     if scope == () and cwd:
         place = Path(effective_cwd(cwd))
         moved = None if place.exists() else home_scope(place, settings.never_store)
         scope = (moved,) if moved else ()
-    return None if scope is None else aliased(scope, settings)
-
-
-def aliased(scope: Iterable[str], settings: Config) -> tuple[str, ...]:
-    return tuple(dict.fromkeys(settings.aliases.get(fold(s), s) for s in scope))
+    return scope
 
 
 def _dropped_prompts(entries: list[Entry]) -> int:
@@ -284,9 +277,8 @@ def _older_units(
         if session.id in with_transcript:
             listing.exclude(OLDER, HAS_TRANSCRIPT)
             continue
-        scope = aliased(session.scope, settings)
         for span in older.spans(session, rules.skip_tools, rules.span_chars):
-            listing.units.append(Unit(OLDER, session.id, span, scope, (session.id, span.end) in done))
+            listing.units.append(Unit(OLDER, session.id, span, session.scope, (session.id, span.end) in done))
 
 
 def units(store: Store, settings: Config, now: datetime, projects: Path, sessions: list[older.Session]) -> Listing:
