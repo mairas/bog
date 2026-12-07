@@ -298,11 +298,20 @@ def read_span(
     """The entries after `after` up to the last complete turn, or up to the
     first turn boundary where the rendered span reaches `max_chars`: a turn
     is never split between spans. Claude Code sometimes writes an entry twice
-    with one uuid; `after` is found at its last position and an entry is read
-    once, so a span ending at such an entry is not read again."""
+    with one uuid; `after` is found at its last position and later copies are
+    dropped before the span is cut, so a span never ends between an entry's
+    copies and a span ending at such an entry is not read again."""
     position = {id(e): i for i, e in enumerate(entries)}
     start = max((i for i, e in enumerate(entries) if after is not None and e.get("uuid") == after), default=-1)
-    current = [e for e in active(entries) if position[id(e)] > start]
+    seen: set[str] = set()
+    current: list[Entry] = []
+    for e in active(entries):
+        uuid = e.get("uuid")
+        if position[id(e)] <= start or uuid in seen:
+            continue
+        if isinstance(uuid, str):
+            seen.add(uuid)
+        current.append(e)
     messages = [
         e
         for e in current
@@ -316,7 +325,6 @@ def read_span(
     end = position[id(messages[-1])]
     names, skipped = _tool_names(entries, skip)
     copies: set[str] = set()
-    seen: set[str] = set()
     items: list[Item] = []
     known: set[int] = set()
     compacted = False
@@ -329,11 +337,8 @@ def read_span(
             copies |= preserved(e)
             compacted = True
             continue
-        uuid = e.get("uuid")
-        if uuid in copies or uuid in seen:
+        if e.get("uuid") in copies:
             continue
-        if isinstance(uuid, str):
-            seen.add(uuid)
         known |= _ids(str(e))
         item = _item(e, names, skipped)
         if item is not None:

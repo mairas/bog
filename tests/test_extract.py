@@ -705,9 +705,21 @@ def twice_written(reply: bool = True) -> T:
     return s
 
 
-def read(s: T, after: str | None, now: datetime) -> extract.Span:
+QUIET = timedelta(minutes=5)
+
+
+def read(s: T, after: str | None, now: datetime, complete: bool = True, max_chars: int | None = None) -> extract.Span:
     rules = SETTINGS.extract
-    return extract.read_span(s.entries, after, now, timedelta(minutes=5), rules.skip_tools, True, rules.span_chars)
+    cap = rules.span_chars if max_chars is None else max_chars
+    return extract.read_span(s.entries, after, now, QUIET, rules.skip_tools, complete, cap)
+
+
+def assert_turn_whole(spans: list[extract.Span], prompt: str, reply: str) -> None:
+    """The span holding the prompt holds its reply, and no other span holds either."""
+    holding = [[e["uuid"] for e in span.entries] for span in spans]
+    with_prompt = [uuids for uuids in holding if prompt in uuids]
+    with_reply = [uuids for uuids in holding if reply in uuids]
+    assert len(with_prompt) == 1 and with_prompt == with_reply
 
 
 def test_a_span_after_an_entry_written_twice_starts_past_its_copies(now: datetime) -> None:
@@ -727,6 +739,31 @@ def test_a_session_ending_in_an_entry_written_twice_has_no_span_after_it(now: da
     span = read(s, None, now)
     assert span.end == uuid_of(s, "Log the bilge cycles")
     assert read(s, span.end, now).entries == []
+
+
+def test_a_cap_crossed_at_the_first_copy_of_a_prompt_ends_the_span_after_its_turn(now: datetime) -> None:
+    s = T(cwd="/work/boat-ops", session=SESSION)
+    s.prompt_twice("Log the bilge cycles too", "HOOKNOTE injected")
+    s.text("Logging every pump start.")
+    s.prompt("Fit the diode then")
+    s.text("Fitted a 1N4007 across the coil.")
+    prompt, reply = uuid_of(s, "Log the bilge cycles"), uuid_of(s, "Logging every pump start")
+    # A cap the prompt's first copy alone crosses.
+    first = read(s, None, now, max_chars=1)
+    second = read(s, first.end, now, max_chars=1)
+    assert first.end != prompt
+    assert_turn_whole([first, second], prompt, reply)
+
+
+def test_a_prompt_written_twice_inside_the_quiet_window_waits_for_its_reply(now: datetime) -> None:
+    s = session(T(cwd="/work/boat-ops", session=SESSION, start=now - timedelta(hours=1)))
+    s.prompt_twice("Log the bilge cycles too", "HOOKNOTE injected")
+    prompt = uuid_of(s, "Log the bilge cycles")
+    first = read(s, None, parse_time(cast(str, s.entries[-1]["timestamp"])) + QUIET / 2, complete=False)
+    s.text("Logging every pump start.")
+    second = read(s, first.end, now, complete=False)
+    assert first.end != prompt
+    assert_turn_whole([first, second], prompt, uuid_of(s, "Logging every pump start"))
 
 
 def test_a_second_worker_on_a_session_exits_on_the_claim(
