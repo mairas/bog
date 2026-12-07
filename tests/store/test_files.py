@@ -43,6 +43,27 @@ def test_the_file_is_frontmatter_then_the_body() -> None:
     assert "superseded_by: ''" in head, "empty optional fields are written"
 
 
+def test_an_ordinary_memory_is_written_exactly() -> None:
+    assert render(memory()) == (
+        "---\nid: 10412\nkind: learning\ntitle: uv run pytest can use another checkout's venv\n"
+        "summary: In a fresh worktree run the project's own interpreter\n"
+        "scope: ['tool:uv', 'lang:python']\ntags: [pytest, worktree]\nstatus: ''\n"
+        "created: '2026-03-10T12:00:00Z'\nwritten_at: '2026-03-13T12:00:00Z'\ninvalidated_at: ''\n"
+        "supersedes: []\nsuperseded_by: ''\ncontradicts: []\nsource: {type: explicit}\n"
+        "---\nThe lesson.\n\nWhy it mattered.\n"
+    )
+
+
+@pytest.mark.parametrize("loader", [files.LOADER, yaml.BaseLoader])
+def test_a_next_line_character_round_trips_in_every_field(loader: type[yaml.BaseLoader]) -> None:
+    # PyYAML folds a raw U+0085 inside a single-quoted scalar to a space.
+    value = "mojibake t\u0085x"
+    m = memory(title=value, summary=value, tags=("a", value), source={"type": "explicit", "note": value})
+    assert parse(render(m)) == m
+    head = yaml.load(render(m).split("---\n")[1], Loader=loader)
+    assert (head["title"], head["summary"], head["tags"], head["source"]["note"]) == (value, value, ["a", value], value)
+
+
 @pytest.mark.parametrize(
     "value", ["no", "0123", "1.10", "12:30:45", "fix: the bug", "yes", "null", "~", "2026-03-10", "a\n---\nb", "---"]
 )
