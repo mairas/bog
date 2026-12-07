@@ -629,3 +629,107 @@ def test_search_skips_a_transcript_removed_since_the_listing(work: Path, monkeyp
 
     monkeypatch.setattr(t, "top_level_transcripts", listing)
     assert [r.session_id for r in t.search_transcripts(root, "widget", resolve=by_dir_name)] == ["sa", "sb"]
+
+
+# --- the active conversation, reminders and tool results ---------------------
+
+
+def linked(uid: str, parent: str | None, kind: str = "user", content: object = "", **extra: object) -> t.Entry:
+    """An entry with Claude Code's parent link; content goes in its message."""
+    e: t.Entry = {"type": kind, "uuid": uid, "parentUuid": parent, "message": {"role": kind, "content": content}}
+    e.update(extra)
+    return e
+
+
+def uuids(entries: list[t.Entry]) -> list[str]:
+    return [str(e.get("uuid")) for e in entries]
+
+
+def test_a_rewound_prompt_and_everything_after_it_are_not_active() -> None:
+    # Rewinding to before p2 makes p3 a second child of a1; p2's branch is abandoned.
+    entries: list[t.Entry] = [
+        linked("p1", None, content="first"),
+        linked("a1", "p1", "assistant", [{"type": "text", "text": "ok"}]),
+        linked("p2", "a1", content="abandoned"),
+        linked("a2", "p2", "assistant", [{"type": "text", "text": "abandoned reply"}]),
+        {"type": "file-history-snapshot", "messageId": "x"},
+        linked("p3", "a1", content="instead"),
+        linked("a3", "p3", "assistant", [{"type": "text", "text": "kept"}]),
+    ]
+    assert uuids(t.active(entries)) == ["p1", "a1", "None", "p3", "a3"]
+
+
+def test_a_rewind_to_the_first_prompt_drops_the_first_branch() -> None:
+    entries = [
+        linked("p1", None, content="abandoned"),
+        linked("a1", "p1", "assistant", [{"type": "text", "text": "x"}]),
+        linked("p2", None, content="instead"),
+    ]
+    assert uuids(t.active(entries)) == ["p2"]
+
+
+def test_parallel_tool_calls_off_the_parent_chain_stay_active() -> None:
+    # Claude Code hangs the next step off the first call's result, so the
+    # second call and its result sit on a side branch that is not a rewind.
+    entries = [
+        linked("p1", None, content="go"),
+        linked(
+            "c1", "p1", "assistant", [{"type": "tool_use", "id": "t1", "name": "Read", "input": dict[str, object]()}]
+        ),
+        linked(
+            "c2", "c1", "assistant", [{"type": "tool_use", "id": "t2", "name": "Read", "input": dict[str, object]()}]
+        ),
+        linked("r2", "c2", content=[{"type": "tool_result", "tool_use_id": "t2", "content": "two"}]),
+        linked("r1", "c1", content=[{"type": "tool_result", "tool_use_id": "t1", "content": "one"}]),
+        linked("a1", "r1", "assistant", [{"type": "text", "text": "done"}]),
+    ]
+    assert uuids(t.active(entries)) == ["p1", "c1", "c2", "r2", "r1", "a1"]
+
+
+def test_the_active_chain_crosses_a_compaction_through_its_logical_parent() -> None:
+    entries = [
+        linked("p1", None, content="early"),
+        linked("p1x", "p1", content="abandoned"),
+        linked("p2", "p1", content="kept"),
+        linked("b", None, "system", subtype="compact_boundary", logicalParentUuid="p2"),
+        linked("s", "b", content="summary", isCompactSummary=True),
+        linked("p3", "s", content="later"),
+    ]
+    assert uuids(t.active(entries)) == ["p1", "p2", "b", "s", "p3"]
+
+
+def test_entries_without_parent_links_are_all_active() -> None:
+    s = main_fixture()
+    assert t.active(s.entries) == s.entries
+
+
+def test_system_reminders_are_stripped_and_the_rest_kept() -> None:
+    text = "Fix it<system-reminder>\nInjected by a hook\n</system-reminder> please\n<system-reminder>unclosed"
+    assert t.strip_reminders(text) == "Fix it please\n"
+
+
+def test_a_tool_results_text_joins_its_text_parts() -> None:
+    assert t.result_text({"type": "tool_result", "content": "plain"}) == "plain"
+    parts: list[object] = [
+        {"type": "text", "text": "one"},
+        {"type": "image", "source": {}},
+        {"type": "text", "text": "two"},
+    ]
+    assert t.result_text({"type": "tool_result", "content": parts}) == "one\ntwo"
+    assert t.result_text({"type": "tool_result"}) == ""
+
+
+def test_a_compaction_names_the_entries_it_preserves() -> None:
+    boundary = linked(
+        "b",
+        None,
+        "system",
+        subtype="compact_boundary",
+        compactMetadata={
+            "preservedSegment": {"headUuid": "h", "anchorUuid": "s", "tailUuid": "z"},
+            "preservedMessages": {"uuids": ["h", "m"], "allUuids": ["h", "m", "z"]},
+        },
+    )
+    assert t.is_boundary(boundary) and not t.is_boundary(linked("x", None))
+    assert t.preserved(boundary) == {"h", "m", "z"}
+    assert t.preserved(linked("b2", None, "system", subtype="compact_boundary")) == set()

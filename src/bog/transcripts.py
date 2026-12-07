@@ -60,6 +60,8 @@ SESSION_COMMANDS = (
 )
 COMMAND_NAME_RE = re.compile(r"<command-name>(.*?)</command-name>", re.S)
 COMMAND_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.S)
+# An unclosed reminder runs to the end of the text.
+REMINDER_RE = re.compile(r"<system-reminder>.*?(?:</system-reminder>|\Z)", re.S)
 # Input fields that best name a tool call's target, in order of preference.
 TARGET_KEYS = ("file_path", "notebook_path", "command", "pattern", "url", "query", "skill", "description")
 
@@ -190,6 +192,86 @@ def assistant_text(entry: Entry) -> str:
     if entry.get("type") != "assistant":
         return ""
     return "\n".join(_block_text(b) for b in blocks(entry) if b.get("type") == "text")
+
+
+def strip_reminders(text: str) -> str:
+    """The text without the system reminders Claude Code and hooks add to it."""
+    return REMINDER_RE.sub("", text)
+
+
+def result_text(block: Entry) -> str:
+    """A tool result's text; images and other parts are left out."""
+    content = block.get("content")
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = (_mapping(p) for p in cast(list[object], content))
+        return "\n".join(_block_text(p) for p in parts if p.get("type") == "text")
+    return ""
+
+
+def is_boundary(entry: Entry) -> bool:
+    return entry.get("type") == "system" and entry.get("subtype") == "compact_boundary"
+
+
+def preserved(boundary: Entry) -> set[str]:
+    """The entries a compaction keeps in context: its preserved segment's
+    ends and its preserved messages. The segment's anchor, which it hangs
+    from, is the compaction's summary."""
+    metadata = _mapping(boundary.get("compactMetadata"))
+    segment = _mapping(metadata.get("preservedSegment"))
+    found = {u for u in (_text(segment.get("headUuid")), _text(segment.get("tailUuid"))) if u is not None}
+    messages = _mapping(metadata.get("preservedMessages"))
+    for key in ("uuids", "allUuids"):
+        listed = messages.get(key)
+        if isinstance(listed, list):
+            found.update(u for u in cast(list[object], listed) if isinstance(u, str))
+    return found
+
+
+def _typed(entry: Entry) -> bool:
+    """A user entry a person wrote: text, not a tool result, meta or compaction summary."""
+    if entry.get("type") != "user" or entry.get("isMeta") or entry.get("isCompactSummary"):
+        return False
+    kinds = {b.get("type") for b in blocks(entry)}
+    return "text" in kinds and "tool_result" not in kinds
+
+
+def active(entries: list[Entry]) -> list[Entry]:
+    """The entries without those a rewind abandoned. A rewind writes the new
+    prompt as a sibling of the old one, under the same parent; the sibling on
+    the chain from the last entry back is kept and the others' branches are
+    dropped. Other side branches stay: Claude Code hangs the next step off
+    one of several parallel tool calls' results, leaving the rest beside the
+    chain. Entries without parent links are all kept."""
+    by_uuid: dict[str, Entry] = {}
+    for e in entries:
+        uuid = _text(e.get("uuid"))
+        if uuid is not None and "parentUuid" in e:
+            by_uuid.setdefault(uuid, e)
+    if not by_uuid:
+        return entries
+    chain: set[str] = set()
+    uuid: str | None = next(reversed(by_uuid))
+    while uuid is not None and uuid in by_uuid and uuid not in chain:
+        chain.add(uuid)
+        e = by_uuid[uuid]
+        uuid = _text(e.get("parentUuid")) or _text(e.get("logicalParentUuid"))
+    children: dict[str | None, list[str]] = {}
+    for uuid, e in by_uuid.items():
+        children.setdefault(_text(e.get("parentUuid")), []).append(uuid)
+    dropped: set[str] = set()
+    for siblings in children.values():
+        prompts = [u for u in siblings if _typed(by_uuid[u])]
+        if any(u in chain for u in prompts):
+            dropped.update(u for u in prompts if u not in chain)
+    stack = list(dropped)
+    while stack:
+        for child in children.get(stack.pop(), []):
+            if child not in dropped:
+                dropped.add(child)
+                stack.append(child)
+    return [e for e in entries if _text(e.get("uuid")) not in dropped]
 
 
 # --- condensing and chunking --------------------------------------------------
