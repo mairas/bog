@@ -215,7 +215,7 @@ def _runs_bog(command: str) -> bool:
     return program == "bog" or program.endswith("/bog")
 
 
-def _skipped(call: Entry, skip: tuple[str, ...]) -> bool:
+def skipped_call(call: Entry, skip: tuple[str, ...]) -> bool:
     """A tool call that is never read, nor its result: bog's own, by its MCP
     tools, a shell command or its plugin agents, and those matching `skip`."""
     name, inp = str(call.get("name", "")), call.get("input")
@@ -241,12 +241,12 @@ def _tool_names(entries: list[Entry], skip: tuple[str, ...]) -> tuple[dict[str, 
             tid, name = b.get("id"), b.get("name")
             if b.get("type") == "tool_use" and isinstance(tid, str) and isinstance(name, str):
                 names[tid] = name
-                if _skipped(b, skip):
+                if skipped_call(b, skip):
                     skipped.add(tid)
     return names, skipped
 
 
-def _cut(text: str, limit: int) -> str:
+def cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
@@ -281,7 +281,7 @@ def _item(entry: Entry, names: dict[str, str], skipped: set[str]) -> Item | None
         if tid in skipped or not text or _ids(text):
             continue
         tools.append(name)
-        parts.append(_cut(text, AGENT_RESULT_CHARS if name in AGENT_TOOLS else TOOL_RESULT_CHARS))
+        parts.append(cut(text, AGENT_RESULT_CHARS if name in AGENT_TOOLS else TOOL_RESULT_CHARS))
     return Item(uuid, Cited(TOOL, tuple(tools)), "\n".join(parts)) if parts else None
 
 
@@ -342,7 +342,7 @@ def read_span(
         item = _item(e, names, skipped)
         if item is not None:
             items.append(item)
-            chars += len(_render(item))
+            chars += len(render_item(item))
     kept = [m for m in messages if position[id(m)] <= end]
     return Span(kept, items, known, compacted, chars) if kept else Span([], [], set(), False)
 
@@ -369,7 +369,7 @@ def neutralize(text: str) -> str:
     return WRAPPER_TAG_RE.sub(r"&lt;\1", text)
 
 
-def _render(item: Item, limit: int | None = None) -> str:
+def render_item(item: Item, limit: int | None = None) -> str:
     """The item as an <entry>; with a limit, its text is cut so the entry and
     the newline a chunk puts after it fit within the limit."""
     source = item.cited.role if item.cited.role != SESSION else "assistant"
@@ -377,7 +377,7 @@ def _render(item: Item, limit: int | None = None) -> str:
     head, tail = f'<entry uuid="{item.uuid}" from="{source}"{tools}>\n', "\n</entry>"
     text = neutralize(item.text)
     if limit is not None:
-        text = _cut(text, max(limit - len(head) - len(tail) - len("…\n"), 0))
+        text = cut(text, max(limit - len(head) - len(tail) - len("…\n"), 0))
     return head + text + tail
 
 
@@ -397,8 +397,8 @@ def _pieces(items: list[Item], limit: int) -> list[str]:
     entry over a chunk on its own is cut."""
     pieces: list[str] = []
     for turn in _turns(items):
-        whole = "\n".join(_render(item) for item in turn)
-        pieces += [whole] if len(whole) < limit else [_render(item, limit) for item in turn]
+        whole = "\n".join(render_item(item) for item in turn)
+        pieces += [whole] if len(whole) < limit else [render_item(item, limit) for item in turn]
     return pieces
 
 
