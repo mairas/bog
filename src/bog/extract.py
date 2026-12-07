@@ -14,7 +14,8 @@ systems wrote into the session and nothing a person did not see:
   reminders Claude Code and hooks add to prompts and tool results;
 - meta entries, compaction summaries, and copies of a compaction's
   preserved entries;
-- the calls and results of bog's own tools and of the tools matching
+- the calls and results of bog's own tools (its MCP tools, a Bash command
+  running `bog`, its plugin agents) and of the tools matching
   `extract.skip_tools`;
 - any prompt, reply or result carrying a `bog:<id>`.
 
@@ -50,6 +51,7 @@ from __future__ import annotations
 
 import fnmatch
 import re
+import shlex
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -99,6 +101,9 @@ LESSON_KINDS = ("learning", "decision", "preference")
 # bog's own MCP tools, as a plugin and as a server added by hand.
 BOG_TOOLS = ("mcp__plugin_bog_bog__*", "mcp__bog__*")
 AGENT_TOOLS = ("Agent", "Task")
+# bog's plugin agents, as an Agent call's subagent_type names them.
+BOG_AGENT_PREFIX = "bog:"
+ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # Tool output can be long; a lesson rests on its gist. Starting values for the pilot to tune.
 TOOL_RESULT_CHARS = 2_000
 AGENT_RESULT_CHARS = 4_000
@@ -197,29 +202,52 @@ class Outcome:
 # --- reading the span ---------------------------------------------------------
 
 
-def _skipped(name: str, skip: tuple[str, ...]) -> bool:
-    return any(fnmatch.fnmatchcase(name, pattern) for pattern in (*BOG_TOOLS, *skip))
+def _runs_bog(command: str) -> bool:
+    """Whether a shell command's first word, after any variable assignments, is bog."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    program = next((w for w in words if not ENV_ASSIGNMENT_RE.match(w)), "")
+    return program == "bog" or program.endswith("/bog")
+
+
+def _skipped(call: Entry, skip: tuple[str, ...]) -> bool:
+    """A tool call that is never read, nor its result: bog's own, by its MCP
+    tools, a shell command or its plugin agents, and those matching `skip`."""
+    name, inp = str(call.get("name", "")), call.get("input")
+    if any(fnmatch.fnmatchcase(name, pattern) for pattern in (*BOG_TOOLS, *skip)):
+        return True
+    fields = cast(dict[str, object], inp) if isinstance(inp, dict) else {}
+    command, agent = fields.get("command"), fields.get("subagent_type")
+    if name == "Bash" and isinstance(command, str):
+        return _runs_bog(command)
+    return name in AGENT_TOOLS and isinstance(agent, str) and agent.startswith(BOG_AGENT_PREFIX)
 
 
 def _ids(text: str) -> set[int]:
     return {int(found) for found in ID_RE.findall(text)}
 
 
-def _tool_names(entries: list[Entry]) -> dict[str, str]:
+def _tool_names(entries: list[Entry], skip: tuple[str, ...]) -> tuple[dict[str, str], set[str]]:
+    """Each tool call's name by its id, and the ids of the calls never read."""
     names: dict[str, str] = {}
+    skipped: set[str] = set()
     for e in entries:
         for b in blocks(e) if e.get("type") == "assistant" else ():
             tid, name = b.get("id"), b.get("name")
             if b.get("type") == "tool_use" and isinstance(tid, str) and isinstance(name, str):
                 names[tid] = name
-    return names
+                if _skipped(b, skip):
+                    skipped.add(tid)
+    return names, skipped
 
 
 def _cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def _item(entry: Entry, names: dict[str, str], skip: tuple[str, ...]) -> Item | None:
+def _item(entry: Entry, names: dict[str, str], skipped: set[str]) -> Item | None:
     """The entry as the model sees it; None for one it does not see."""
     uuid = entry.get("uuid")
     if not isinstance(uuid, str):
@@ -230,7 +258,7 @@ def _item(entry: Entry, names: dict[str, str], skip: tuple[str, ...]) -> Item | 
             text = b.get("text")
             if b.get("type") == "text" and isinstance(text, str) and text.strip() and not _ids(text):
                 lines.append(text.strip())
-            elif b.get("type") == "tool_use" and not _skipped(str(b.get("name", "")), skip):
+            elif b.get("type") == "tool_use" and b.get("id") not in skipped:
                 lines.append(tool_line(b))
         return Item(uuid, Cited(SESSION), "\n".join(lines)) if lines else None
     if entry.get("isMeta") or entry.get("isCompactSummary"):
@@ -244,9 +272,10 @@ def _item(entry: Entry, names: dict[str, str], skip: tuple[str, ...]) -> Item | 
     for b in blocks(entry):
         if b.get("type") != "tool_result":
             continue
-        name = names.get(str(b.get("tool_use_id")), "tool")
+        tid = str(b.get("tool_use_id"))
+        name = names.get(tid, "tool")
         text = strip_reminders(result_text(b)).strip()
-        if _skipped(name, skip) or not text or _ids(text):
+        if tid in skipped or not text or _ids(text):
             continue
         tools.append(name)
         parts.append(_cut(text, AGENT_RESULT_CHARS if name in AGENT_TOOLS else TOOL_RESULT_CHARS))
@@ -279,7 +308,7 @@ def read_span(
     if not messages:
         return Span([], [], set(), False)
     end = position[id(messages[-1])]
-    names = _tool_names(entries)
+    names, skipped = _tool_names(entries, skip)
     copies: set[str] = set()
     items: list[Item] = []
     known: set[int] = set()
@@ -296,7 +325,7 @@ def read_span(
         if e.get("uuid") in copies:
             continue
         known |= _ids(str(e))
-        item = _item(e, names, skip)
+        item = _item(e, names, skipped)
         if item is not None:
             items.append(item)
             chars += len(_render(item))

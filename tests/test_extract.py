@@ -459,6 +459,29 @@ def test_injected_context_skipped_tools_and_bogs_own_output_are_never_read(
     assert f"bog:{saved.id} decision: Use the spare relay" in known
 
 
+def test_bog_run_through_bash_or_its_plugin_agents_is_never_read(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = T(cwd="/work/boat-ops", session=SESSION)
+    s.prompt("What did we find about the relay last time?")
+    s.tool("Bash", "BASHNOTE an old session", command='bog transcripts search "relay"')
+    s.tool("Bash", "PATHNOTE an old turn", command="/home/me/.local/bin/bog transcripts condense x.jsonl")
+    s.tool("Bash", "ENVNOTE an old turn", command="BOG_ROOT=/tmp/b bog search relay")
+    s.tool("Agent", "RECALLNOTE an earlier decision", subagent_type="bog:bog-recall", description="recall")
+    s.tool("Bash", "KEPTBASH the relay log", command="cat bog.log")
+    s.tool("Bash", "KEPTPREFIX the relay", command="bogus-tool relay")
+    s.tool("Agent", "KEPTAGENT the wiring", subagent_type="Explore", description="survey")
+    s.text("Found it.")
+    claude_stub.queue(drafted())
+    run(store, transcript(work, s), now)
+    message = stdin(claude_stub.calls()[0])
+    for marker in ("BASHNOTE", "PATHNOTE", "ENVNOTE", "RECALLNOTE", "transcripts search", "transcripts condense"):
+        assert marker not in message, marker
+    assert "bog search relay" not in message and "bog:bog-recall" not in message
+    for marker in ("KEPTBASH", "KEPTPREFIX", "KEPTAGENT"):
+        assert marker in message, marker
+
+
 def test_an_agent_result_is_kept_but_cut(work: Path, store: Store, now: datetime, claude_stub: StubClaude) -> None:
     s = T(cwd="/work/boat-ops", session=SESSION)
     s.prompt("Survey the wiring")
