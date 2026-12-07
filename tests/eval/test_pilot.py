@@ -368,6 +368,41 @@ def test_the_extrapolation_is_the_per_span_figures_times_the_history_span_count(
     assert report.extrapolated(report.models["sonnet"], p.TRANSCRIPTS)[0] == pytest.approx(1.5 * spans)
 
 
+def test_a_span_starting_mid_session_is_extracted_and_graded_from_its_own_turn(
+    setup: Setup, claude_stub: StubClaude
+) -> None:
+    for k in range(SESSIONS):
+        write_session(setup, k, prompts=3)
+    setup.config.write_text("[extract]\nspan_chars = 1\n")
+    run = next(
+        f"p{seed}"
+        for seed in range(1, 50)
+        if new(setup, f"p{seed}", "--seed", str(seed), "--spans", "1", "--buckets", "1", "--models", "sonnet")
+        == EXIT_OK
+        and opened(setup, f"p{seed}").manifest.sample[0].after is not None
+    )
+    (span,) = opened(setup, run).manifest.sample
+    entries = {e["uuid"]: e for e in map(json.loads, Path(span.path).read_text().splitlines())}
+    prompt = first_prompt(span)
+    asked = cast(str, entries[prompt]["message"]["content"])
+    others = [
+        e["message"]["content"]
+        for e in entries.values()
+        if isinstance(e["message"]["content"], str) and e["uuid"] != prompt
+    ]
+    claude_stub.queue(drafted(lesson("alpha", [prompt])), verdicts())
+    assert go(setup, run) == EXIT_OK
+    draft, judge = (cast(str, c["stdin"]) for c in claude_stub.calls())
+    assert asked in draft and not any(other in draft for other in others)
+    assert asked in judge.split("<cited>")[1].split("</cited>")[0]
+    pilot = opened(setup, run)
+    with Store(pilot.scratch("sonnet")) as store:
+        (memory,) = [m for m in store.memories() if m.layer == "extracted"]
+    assert memory.source["span_end"] == span.end
+    figures = p.build_report(pilot, "opus", "high").models["sonnet"]
+    assert (figures.spans, figures.lessons, figures.graded, figures.all_passed) == (1, 1, 1, 1)
+
+
 def test_an_abort_mid_pilot_resumes_without_re_extracting_or_regrading(setup: Setup, claude_stub: StubClaude) -> None:
     assert new(setup, "p1", "--spans", "2", "--buckets", "2", "--models", "sonnet") == EXIT_OK
     first, second = opened(setup).manifest.sample
@@ -395,6 +430,30 @@ def test_a_failed_reply_is_recorded_and_the_run_goes_on(setup: Setup, claude_stu
     assert go(setup) == EXIT_FAILED
     figures = p.build_report(opened(setup), "opus", "high").models["sonnet"]
     assert (figures.spans, figures.failed, figures.lessons, figures.graded) == (2, 1, 1, 1)
+    claude_stub.queue()
+    assert go(setup) == EXIT_FAILED
+    assert claude_stub.calls() == []
+
+
+def test_a_failed_grade_is_counted_apart_from_the_rates_and_fails_the_run(
+    setup: Setup, claude_stub: StubClaude, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert new(setup, "p1", "--spans", "1", "--buckets", "1", "--models", "sonnet") == EXIT_OK
+    (span,) = opened(setup).manifest.sample
+    claude_stub.queue(
+        drafted(lesson("alpha", ids(span, 1)), lesson("bravo", ids(span, 2))),
+        NEW,
+        "not json",
+        "still not json",
+        verdicts("lesson"),
+    )
+    assert go(setup) == EXIT_FAILED
+    assert "0 spans and 1 grades failed" in capsys.readouterr().out
+    figures = p.build_report(opened(setup), "opus", "high").models["sonnet"]
+    assert (figures.lessons, figures.graded, figures.grade_failed, figures.failed) == (2, 1, 1, 0)
+    assert (figures.rate("correct"), figures.rate("lesson"), figures.overall) == (1, 0, 0)
+    text = (opened(setup).dir / p.REPORT_FILE).read_text()
+    assert "| grades failed | 1 |" in text and "| all four | 0/1 (0%) |" in text
     claude_stub.queue()
     assert go(setup) == EXIT_FAILED
     assert claude_stub.calls() == []
