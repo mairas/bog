@@ -14,12 +14,13 @@ error row instead.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import sqlite3
 import stat
 import time
-from collections.abc import Generator, Iterable, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -236,6 +237,11 @@ class Index:
         with self._transaction():
             self._index(path.relative_to(self.memories_dir).as_posix())
 
+    def remove(self, path: Path) -> None:
+        """Forget one file a writer has just moved away."""
+        with self._transaction():
+            self._forget(path.relative_to(self.memories_dir).as_posix())
+
     def _scan(self) -> dict[str, tuple[int, int]]:
         found: dict[str, tuple[int, int]] = {}
         for path in self.memories_dir.rglob("*.md"):
@@ -335,24 +341,34 @@ class Index:
         row = self.db.execute("SELECT text FROM memories WHERE id = ?", (memory_id,)).fetchone()
         return None if row is None else parse(row[0])
 
-    def search(self, query: str, at: datetime | None = None, limit: int = SEARCH_LIMIT) -> list[Hit]:
-        """Current memories, or those valid at a time, best first."""
-        return [Hit(parse(text), rank) for text, rank in self._search("m.text", query, at, limit)]
+    def search(
+        self, query: str, at: datetime | None = None, limit: int = SEARCH_LIMIT, hide: Collection[int] = ()
+    ) -> list[Hit]:
+        """Current memories, or those valid at a time, best first, but those in `hide`."""
+        return [Hit(parse(text), rank) for text, rank in self._search("m.text", query, at, limit, hide)]
 
     def ranks(self, query: str, at: datetime | None = None, limit: int = SEARCH_LIMIT) -> dict[int, float]:
         """The search's ids and ranks, without reading the memories."""
         return {memory_id: rank for memory_id, rank in self._search("m.id", query, at, limit)}
 
-    def _search(self, column: str, query: str, at: datetime | None, limit: int) -> Iterable[sqlite3.Row]:
+    def _search(
+        self, column: str, query: str, at: datetime | None, limit: int, hide: Collection[int] = ()
+    ) -> Iterable[sqlite3.Row]:
         match = fts_query(query)
         if not match:
             return ()
         weights = ", ".join(str(w) for w in BM25_WEIGHTS)
+        hidden = " AND m.id NOT IN (SELECT value FROM json_each(:hide))" if hide else ""
         return self.db.execute(
             f"SELECT {column}, bm25(fts, {weights}) AS rank FROM fts JOIN memories m ON m.id = fts.rowid"
-            f" WHERE fts MATCH :match AND {CURRENT if at is None else AS_OF}"
+            f" WHERE fts MATCH :match AND {CURRENT if at is None else AS_OF}{hidden}"
             " ORDER BY rank, m.created DESC LIMIT :limit",
-            {"match": match, "limit": limit, "t": None if at is None else index_time(at)},
+            {
+                "match": match,
+                "limit": limit,
+                "t": None if at is None else index_time(at),
+                "hide": json.dumps(sorted(hide)),
+            },
         )
 
     def memories(self, at: datetime | None = None, kind: str | None = None) -> list[Memory]:

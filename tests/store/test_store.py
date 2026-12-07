@@ -13,7 +13,7 @@ import pytest
 
 from bog.mask import REDACTED, WITHHELD
 from bog.store import store as store_module
-from bog.store.files import Memory, parse, render
+from bog.store.files import Memory, filename, parse, render
 from bog.store.index import MAX_QUERY_PHRASES, Listed, fts_query
 from bog.store.store import Changes, Draft, Store, StoreError, StoreWarning
 
@@ -752,3 +752,93 @@ def test_a_nul_in_a_query_separates_words(store: Store, now: datetime) -> None:
     assert current_ids(store, "gasket\0torque") == [memory.id]
     assert current_ids(store, '"gasket\0torque"') == [memory.id]
     assert list(store.ranks("valve\0gasket")) == [memory.id]
+
+
+# --- retiring and hiding ------------------------------------------------------
+
+
+def extracted(summary: str, session: str = "s-1", created: datetime | None = None) -> Draft:
+    source = {"type": "extracted", "session": session, "span_end": "u-1", "generation": "1"}
+    return Draft("learning", "An extracted lesson", summary, created=created, source=source)
+
+
+def test_a_retired_memory_moves_unchanged_and_leaves_every_read(store: Store, root: Path, now: datetime) -> None:
+    old = store.save(extracted("Windlass slips"), now)
+    head = store.supersede(old.id, extracted("Windlass slips when wet"), now + timedelta(hours=1))
+    kept = store.save(learning("Windlass manual"), now)
+    files = {m.id: root / "memories" / "learning" / filename(m) for m in (old, head)}
+    raw = {i: p.read_bytes() for i, p in files.items()}
+    assert store.retire([old.id, head.id]) == 2
+    for memory_id, path in files.items():
+        assert not path.exists()
+        assert (root / "retired" / "learning" / path.name).read_bytes() == raw[memory_id]
+        assert store.get(memory_id) is None
+    assert current_ids(store, "windlass") == [kept.id]
+    assert ids_at(store, "windlass", now + timedelta(minutes=30)) == [kept.id]
+    assert [m.id for m in store.memories()] == [kept.id]
+    assert [m.id for m in store.history("learning")] == [kept.id]
+    assert (store.status().memories, store.status().current) == (1, 1)
+    assert store.reindex() == 1
+    assert current_ids(store, "windlass") == [kept.id]
+
+
+def test_retiring_again_moves_nothing(store: Store, now: datetime) -> None:
+    memory = store.save(extracted("Windlass slips"), now)
+    assert store.retire([memory.id]) == 1
+    assert store.retire([memory.id]) == 0
+
+
+def test_only_an_extracted_memory_can_be_retired(store: Store, root: Path, now: datetime) -> None:
+    lesson = store.save(extracted("Windlass slips"), now)
+    explicit = store.save(learning("Windlass manual"), now)
+    with pytest.raises(StoreError, match=f"bog:{explicit.id} is not extracted"):
+        store.retire([lesson.id, explicit.id])
+    assert sorted(m.id for m in store.memories()) == [lesson.id, explicit.id]
+    assert not (root / "retired").exists()
+
+
+def test_a_retired_id_is_never_given_again(store: Store, now: datetime) -> None:
+    memory = store.save(extracted("Windlass slips"), now)
+    store.retire([memory.id])
+    assert store.save(learning(), now).id == memory.id + 1
+
+
+def test_retired_directories_are_0700_under_a_permissive_umask(
+    root: Path, now: datetime, permissive_umask: None
+) -> None:
+    with Store(root) as store:
+        store.retire([store.save(extracted("Windlass slips"), now).id])
+    paths = [root / "retired", *(root / "retired").rglob("*")]
+    assert {stat.S_IMODE(p.stat().st_mode) for p in paths if p.is_dir()} == {0o700}
+    assert {stat.S_IMODE(p.stat().st_mode) for p in paths if p.is_file()} == {0o600}
+
+
+def test_a_search_can_hide_memories(store: Store, now: datetime) -> None:
+    hidden = store.save(extracted("Windlass slips"), now)
+    shown = store.save(learning("Windlass manual"), now)
+    assert current_ids(store, "windlass") == [hidden.id, shown.id]
+    assert [h.memory.id for h in store.search("windlass", hide=frozenset({hidden.id}))] == [shown.id]
+    at = now + timedelta(minutes=1)
+    assert [h.memory.id for h in store.search("windlass", at=at, hide=frozenset({hidden.id}))] == [shown.id]
+
+
+def test_a_memory_whose_successor_was_retired_is_its_own_head(store: Store, now: datetime) -> None:
+    kept = store.save(extracted("Windlass slips", session="gone", created=now - timedelta(days=2)), now)
+    successor = store.supersede(
+        kept.id, extracted("Windlass slips when wet", session="rebuilt", created=now - timedelta(days=1)), now
+    )
+    store.retire([successor.id])
+    assert store.head(kept.id) == reread(store, kept)
+    assert store.memories() == []
+    restored = store.restore(kept.id, now)
+    assert restored.supersedes == (kept.id,)
+    assert store.head(kept.id).id == restored.id
+    assert reread(store, kept).superseded_by == restored.id
+
+
+def test_a_successor_neither_indexed_nor_retired_is_still_an_error(store: Store, root: Path, now: datetime) -> None:
+    kept = store.save(extracted("Windlass slips", created=now - timedelta(days=2)), now)
+    successor = store.supersede(kept.id, extracted("Windlass slips when wet", created=now - timedelta(days=1)), now)
+    (root / "memories" / "learning" / filename(successor)).unlink()
+    with pytest.raises(StoreError, match=f"superseded by bog:{successor.id}, which does not exist"):
+        store.head(kept.id)
