@@ -84,6 +84,8 @@ ELIGIBLE = "eligible"
 # memories count, its calls are unknown.
 UNRECORDED = "unrecorded"
 PROVENANCES = (USER, SESSION, TOOL)
+# The criterion a memory can fail while every statement in it is true.
+CITED = "cited"
 SECONDS_PER_HOUR = 3600
 
 Clock = Callable[[], datetime]
@@ -532,6 +534,7 @@ class ModelFigures:
     graded: int = 0
     grade_failed: int = 0
     passed: dict[str, int] = field(default_factory=lambda: dict.fromkeys(g.CRITERIA, 0))
+    all_but_cited: int = 0
     all_passed: int = 0
 
     @property
@@ -622,6 +625,7 @@ def _count_grade(f: ModelFigures, grade: g.GradeRecord | None) -> None:
     f.graded += 1
     for criterion, verdict in grade.criteria.items():
         f.passed[criterion] += verdict.passed
+    f.all_but_cited += all(v.passed for c, v in grade.criteria.items() if c != CITED)
     f.all_passed += all(v.passed for v in grade.criteria.values())
 
 
@@ -658,7 +662,8 @@ def _text(report: Report) -> str:
         *_table(
             ["criterion", *names],
             [[c, *(_share(f.passed[c], f.graded) for f in figures)] for c in g.CRITERIA]
-            + [["all four", *(_share(f.all_passed, f.graded) for f in figures)]]
+            + [["all but cited", *(_share(f.all_but_cited, f.graded) for f in figures)]]
+            + [["all five", *(_share(f.all_passed, f.graded) for f in figures)]]
             + [["grades failed", *(str(f.grade_failed) for f in figures)]],
         ),
         "",

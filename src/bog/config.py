@@ -9,7 +9,7 @@ of the wrong shape, is refused with the file and the key named.
     [models]                          # the model each background job runs on
     summary = "haiku"
     recall = "haiku"
-    extract = "sonnet"
+    extract = "haiku"
 
     [umbrellas.acme]                  # scope umbrella:acme
     paths = ["~/work/acme"]           # repos under these directories
@@ -99,7 +99,7 @@ DEFAULT_SPAN_MINUTES = 240
 class Models:
     summary: str = "haiku"
     recall: str = DEFAULT_RECALL_MODEL
-    extract: str = "sonnet"
+    extract: str = "haiku"
 
 
 @dataclass(frozen=True)

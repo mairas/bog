@@ -1,17 +1,20 @@
-"""The extraction quality pass: a judge grades each extracted memory on four
+"""The extraction quality pass: a judge grades each extracted memory on five
 criteria, each pass or fail with a one-line reason:
 
-- correct: what it says is supported by the entries it cites;
+- true: what it says is supported by the span it came from;
+- cited: what it says is supported by the entries it cites alone;
 - lesson: its summary states the lesson, not a topic or a narration;
 - novel: the store did not already say it;
 - scope: its scopes fit where a later session would need it.
 
-One call per memory. The judge sees the memory, the session's project
-scopes, the cited entries as the extractor rendered them to the draft call
-(cut at ENTRY_CHARS), and what the store held on the subject when the memory
-was written: the search the extractor runs, as of the span's end, without
-the memory itself and the other lessons written from its span, plus any
-memory it superseded, which that search no longer finds current.
+One call per memory. The system prompt holds the instructions, the session's
+project scopes and the whole span as the extractor rendered it to the draft
+call (each entry cut at ENTRY_CHARS); the CLI caches it across calls, so a
+span's memories after the first read the span from the cache. The message
+holds the memory, the uuids it cites, and what the store held on the subject
+when the memory was written: the search the extractor runs, as of the span's
+end, without the memory itself and the other lessons written from its span,
+plus any memory it superseded, which that search no longer finds current.
 
 Results: one record per (extraction model, memory id, prompt version, judge
 model, effort); a key already there is returned without a call. A reply off
@@ -39,14 +42,14 @@ from bog.store.store import Store
 from bog.transcripts import one_line
 
 PROMPT_NAME = "extract-grade"
-CRITERIA = ("correct", "lesson", "novel", "scope")
-# A cited entry is usually a prompt, a reply or a tool result the extractor
-# already cut; a long reply is cut here so one entry cannot crowd out the rest.
+CRITERIA = ("true", "cited", "lesson", "novel", "scope")
+# An entry is usually a prompt, a reply or a tool result the extractor already
+# cut; a long reply is cut here so one entry cannot crowd out the rest.
 ENTRY_CHARS = 8_000
 TIMEOUT_SECONDS = 600
 SUPERSEDED_MARK = "(the memory supersedes it)"
 CONTRADICTED_MARK = "(the memory records a contradiction with it)"
-ELEMENTS = ("session", "memory", "cited", "entry", "existing")
+ELEMENTS = ("session", "span", "entry", "memory", "cited", "existing")
 ELEMENT_TAG_RE = re.compile(r"<(/?(?:" + "|".join(ELEMENTS) + r")\b)", re.I)
 
 
@@ -171,7 +174,22 @@ def _existing_line(memory: Memory, other: Memory) -> str:
     return f"bog:{other.id} {other.kind}: {neutralize(title)} - {neutralize(summary)}{mark}"
 
 
-def message(memory: Memory, scope: Sequence[str], cited: Sequence[Item], found: Sequence[Memory]) -> str:
+def _cites(memory: Memory) -> tuple[str, ...]:
+    cites = memory.source.get("cites", ())
+    return (cites,) if isinstance(cites, str) else cites
+
+
+def context(prompt: str, scope: Sequence[str], items: Sequence[Item]) -> str:
+    """The system prompt: the instructions, then the session and span. The CLI
+    caches the system prompt across calls, so a span's memories after the first
+    read the span from the cache."""
+    return (
+        f"{prompt}\n\n<session>\nThe session's project: {', '.join(scope) or 'none'}\n</session>\n\n"
+        f"<span>\n{chr(10).join(_entry(item) for item in items)}\n</span>\n"
+    )
+
+
+def message(memory: Memory, found: Sequence[Memory]) -> str:
     provenance = memory.source.get("provenance", "")
     head = (
         f'<memory id="bog:{memory.id}" kind="{memory.kind}" scope="{", ".join(memory.scope)}"'
@@ -180,9 +198,8 @@ def message(memory: Memory, scope: Sequence[str], cited: Sequence[Item], found: 
     text = "\n".join([f"title: {memory.title}", f"summary: {memory.summary}", "body:", memory.body])
     lines = "\n".join(_existing_line(memory, m) for m in found)
     return (
-        f"<session>\nThe session's project: {', '.join(scope) or 'none'}\n</session>\n\n"
         f"{head}\n{neutralize(text)}\n</memory>\n\n"
-        f"<cited>\n{chr(10).join(_entry(item) for item in cited)}\n</cited>\n\n"
+        f"<cited>\n{neutralize(chr(10).join(_cites(memory)))}\n</cited>\n\n"
         f"<existing>\n{lines}\n</existing>\n"
     )
 
@@ -210,16 +227,13 @@ class Grader:
     def grade(
         self, model: str, store: Store, memory: Memory, scope: Sequence[str], items: Sequence[Item]
     ) -> GradeRecord:
-        """`items` are the span's entries as the extractor read them; the
-        judge sees those the memory cites."""
+        """`items` are the span's entries as the extractor read them."""
         recorded = self.done(model, memory.id)
         if recorded is not None:
             return recorded
-        cites = memory.source.get("cites", ())
-        cited = [item for item in items if item.uuid in ((cites,) if isinstance(cites, str) else cites)]
         answer = claude.ask(
-            self.prompt.text,
-            message(memory, scope, cited, existing(store, memory)),
+            context(self.prompt.text, scope, items),
+            message(memory, existing(store, memory)),
             parse_grade,
             self.model,
             TIMEOUT_SECONDS,
