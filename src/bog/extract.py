@@ -23,6 +23,8 @@ The memories the span names by `bog:<id>`, explicit saves among them, are
 listed for the model as already held, so they are not drafted again. Agent
 results are kept, cut short; subagent transcripts are not read.
 
+The draft calls read no store, so a history run (bog.history) makes them
+for several spans at once and reconciles the spans one at a time.
 The draft call returns lessons, each citing the entries it rests on; a
 lesson citing none, or an entry outside the span, is dropped. Provenance
 comes from the cited entries (bog.provenance). For each lesson the store is
@@ -215,7 +217,7 @@ def _runs_bog(command: str) -> bool:
     return program == "bog" or program.endswith("/bog")
 
 
-def _skipped(call: Entry, skip: tuple[str, ...]) -> bool:
+def skipped_call(call: Entry, skip: tuple[str, ...]) -> bool:
     """A tool call that is never read, nor its result: bog's own, by its MCP
     tools, a shell command or its plugin agents, and those matching `skip`."""
     name, inp = str(call.get("name", "")), call.get("input")
@@ -241,12 +243,12 @@ def _tool_names(entries: list[Entry], skip: tuple[str, ...]) -> tuple[dict[str, 
             tid, name = b.get("id"), b.get("name")
             if b.get("type") == "tool_use" and isinstance(tid, str) and isinstance(name, str):
                 names[tid] = name
-                if _skipped(b, skip):
+                if skipped_call(b, skip):
                     skipped.add(tid)
     return names, skipped
 
 
-def _cut(text: str, limit: int) -> str:
+def cut(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
@@ -281,7 +283,7 @@ def _item(entry: Entry, names: dict[str, str], skipped: set[str]) -> Item | None
         if tid in skipped or not text or _ids(text):
             continue
         tools.append(name)
-        parts.append(_cut(text, AGENT_RESULT_CHARS if name in AGENT_TOOLS else TOOL_RESULT_CHARS))
+        parts.append(cut(text, AGENT_RESULT_CHARS if name in AGENT_TOOLS else TOOL_RESULT_CHARS))
     return Item(uuid, Cited(TOOL, tuple(tools)), "\n".join(parts)) if parts else None
 
 
@@ -342,9 +344,28 @@ def read_span(
         item = _item(e, names, skipped)
         if item is not None:
             items.append(item)
-            chars += len(_render(item))
+            chars += len(render_item(item))
     kept = [m for m in messages if position[id(m)] <= end]
     return Span(kept, items, known, compacted, chars) if kept else Span([], [], set(), False)
+
+
+def finished_span(entries: list[Entry], after: str | None, now: datetime, settings: Config) -> Span:
+    """The span after `after` of a session whose last turn has ended."""
+    rules = settings.extract
+    quiet = timedelta(minutes=rules.quiet_minutes)
+    return read_span(entries, after, now, quiet, rules.skip_tools, True, rules.span_chars)
+
+
+def spans(entries: list[Entry], after: str | None, now: datetime, settings: Config) -> list[Span]:
+    """The spans a finished session holds after `after`, each read from the
+    end of the one before, until none is left or a span's end does not advance."""
+    found: list[Span] = []
+    while (span := finished_span(entries, after, now, settings)).entries:
+        if span.end == after:
+            break
+        found.append(span)
+        after = span.end
+    return found
 
 
 # --- the draft call -----------------------------------------------------------
@@ -355,7 +376,7 @@ def neutralize(text: str) -> str:
     return WRAPPER_TAG_RE.sub(r"&lt;\1", text)
 
 
-def _render(item: Item, limit: int | None = None) -> str:
+def render_item(item: Item, limit: int | None = None) -> str:
     """The item as an <entry>; with a limit, its text is cut so the entry and
     the newline a chunk puts after it fit within the limit."""
     source = item.cited.role if item.cited.role != SESSION else "assistant"
@@ -363,7 +384,7 @@ def _render(item: Item, limit: int | None = None) -> str:
     head, tail = f'<entry uuid="{item.uuid}" from="{source}"{tools}>\n', "\n</entry>"
     text = neutralize(item.text)
     if limit is not None:
-        text = _cut(text, max(limit - len(head) - len(tail) - len("…\n"), 0))
+        text = cut(text, max(limit - len(head) - len(tail) - len("…\n"), 0))
     return head + text + tail
 
 
@@ -383,14 +404,15 @@ def _pieces(items: list[Item], limit: int) -> list[str]:
     entry over a chunk on its own is cut."""
     pieces: list[str] = []
     for turn in _turns(items):
-        whole = "\n".join(_render(item) for item in turn)
-        pieces += [whole] if len(whole) < limit else [_render(item, limit) for item in turn]
+        whole = "\n".join(render_item(item) for item in turn)
+        pieces += [whole] if len(whole) < limit else [render_item(item, limit) for item in turn]
     return pieces
 
 
-def _known_lines(store: Store, known: set[int]) -> str:
+def known_lines(store: Store, span: Span) -> str:
+    """The memories the span names, as the draft call is shown them."""
     lines: list[str] = []
-    for memory_id in sorted(known)[-KNOWN_LIMIT:]:
+    for memory_id in sorted(span.known)[-KNOWN_LIMIT:]:
         memory = store.get(memory_id)
         if memory is not None:
             title, summary = one_line(memory.title, TITLE_CHARS), one_line(memory.summary, SUMMARY_CHARS)
@@ -582,18 +604,23 @@ def _draft(
     )
 
 
-def extracted_ends(store: Store) -> set[str]:
-    """The last entry of every span the store holds extracted memories from, under any session."""
-    ends: set[str] = set()
+def extracted_spans(store: Store) -> set[tuple[str | None, str]]:
+    """The session and last entry of every span the store holds extracted memories from."""
+    spans: set[tuple[str | None, str]] = set()
     for kind in KINDS:
         for memory in store.history(kind):
-            end = memory.source.get("span_end")
+            session, end = memory.source.get("session"), memory.source.get("span_end")
             if memory.layer == EXTRACTED_LAYER and isinstance(end, str):
-                ends.add(end)
-    return ends
+                spans.add((session if isinstance(session, str) else None, end))
+    return spans
 
 
-def _done_through(span: Span, ends: set[str]) -> str | None:
+def extracted_ends(store: Store) -> set[str]:
+    """The last entry of every span the store holds extracted memories from, under any session."""
+    return {end for _, end in extracted_spans(store)}
+
+
+def done_through(span: Span, ends: set[str]) -> str | None:
     return next((cast(str, e["uuid"]) for e in reversed(span.entries) if e["uuid"] in ends), None)
 
 
@@ -658,14 +685,15 @@ def _extract(
     span_state = state.load_span(root, session)
     quiet = timedelta(minutes=rules.quiet_minutes)
     span = read_span(entries, span_state.through, now, quiet, rules.skip_tools, complete, rules.span_chars)
-    if span.entries and (done := _done_through(span, extracted_ends(store))) is not None:
+    if span.entries and (done := done_through(span, extracted_ends(store))) is not None:
         span_state = state.SpanState(through=done)
         state.save_span(root, session, span_state)
         span = read_span(entries, done, now, quiet, rules.skip_tools, complete, rules.span_chars)
     if not span.entries:
         return Outcome(NO_SPAN)
+    last = _last_entry(entries)
     if span_state.parked:
-        if span_state.parked_at == _last_entry(entries):
+        if span_state.parked_at == last:
             return Outcome(PARKED, span_state.error or "")
         span_state = state.SpanState(through=span_state.through)
     due = state.span_due(
@@ -680,15 +708,44 @@ def _extract(
     )
     if due is None and not force:
         return Outcome(NOT_DUE)
+    prompt = draft_prompt(store)
+    known = known_lines(store, span)
+    return settle(
+        store,
+        session,
+        span,
+        last,
+        span_state,
+        scope,
+        settings,
+        clock,
+        lambda: draft(span, scope, known, prompt, settings),
+    )
 
+
+def settle(
+    store: Store,
+    session: str,
+    span: Span,
+    last: str | None,
+    span_state: state.SpanState,
+    scope: tuple[str, ...],
+    settings: Config,
+    clock: Clock,
+    drafts: Callable[[], Drafts],
+) -> Outcome:
+    """Reconcile and write a transcript span whose draft calls `drafts`
+    makes or has made, then move the session's watermark past it. A failed
+    call counts an attempt; a timeout, the first time, and every other
+    abort are raised with nothing written. `last` is the transcript's last
+    entry, which a parked session waits for to change."""
+    root = store.root
     out = Outcome(NOTHING)
     try:
-        planned = _reconciled(store, span, session, scope, settings, out) if span.items else []
-    except _Failed as e:
-        out.status, out.detail = (
-            FAILED,
-            _fail(store, session, span_state, span, _last_entry(entries), e.detail, clock()),
-        )
+        planned = reconciled(store, span, session, scope, settings, drafts, out)
+    except Failed as e:
+        out.made = e.made + out.made
+        out.status, out.detail = FAILED, _fail(store, session, span_state, span, last, e.detail, clock())
         return out
     except claude.Abort as e:
         if e.status != claude.TIMEOUT:
@@ -701,55 +758,107 @@ def _extract(
             state.save_span(root, session, span_state)
             raise
         detail = f"{e.status}: {e.detail}"
-        out.status, out.detail = FAILED, _fail(store, session, span_state, span, _last_entry(entries), detail, clock())
+        out.status, out.detail = FAILED, _fail(store, session, span_state, span, last, detail, clock())
         return out
-    for draft, plan in planned:
-        try:
-            out.written.append(_write(store, draft, plan, clock()))
-        except StoreError as e:
-            # The span's other lessons still land. This one's failure is the
-            # span's, which no later success of the session clears: it stays
-            # until the user clears it.
-            out.detail = scrub(f"a lesson was refused: {e}", store.never_store)
-            failures.record(root, JOB, f"{session}:{span.end}", out.detail, clock())
-    if out.written or out.duplicates:
-        out.status = EXTRACTED
+    write(store, f"{session}:{span.end}", planned, out, clock)
     state.save_span(root, session, state.SpanState(through=span.end))
     failures.succeed(root, JOB, session)
     return out
 
 
-class _Failed(Exception):
+def write(store: Store, unit: str, planned: list[tuple[Draft, Plan]], out: Outcome, clock: Clock) -> None:
+    """Write the span's planned lessons. A refused lesson is recorded as the
+    span's failure, which no later success of the session clears: it stays
+    until the user clears it. The span's other lessons still land."""
+    for draft_, plan in planned:
+        try:
+            out.written.append(_write(store, draft_, plan, clock()))
+        except StoreError as e:
+            out.detail = scrub(f"a lesson was refused: {e}", store.never_store)
+            failures.record(store.root, JOB, unit, out.detail, clock())
+    if out.written or out.duplicates:
+        out.status = EXTRACTED
+
+
+class Failed(Exception):
     """A model call that failed for this span alone: an attempt counts against it."""
 
     def __init__(self, detail: str) -> None:
         super().__init__(detail)
         self.detail = detail
+        self.made: list[claude.Call] = []  # the draft calls made before it, which the span's outcome counts
 
 
-def _ask(system: str, message: str, parse: Callable[[str], T], settings: Config, out: Outcome) -> T:
+@dataclass
+class Drafts:
+    """What a span's draft calls returned: its lessons, how many were dropped as off-shape, and the calls."""
+
+    lessons: list[Lesson] = field(default_factory=list[Lesson])
+    dropped: int = 0
+    made: list[claude.Call] = field(default_factory=list[claude.Call])
+
+
+def reconciled(
+    store: Store,
+    span: Span,
+    session: str,
+    scope: tuple[str, ...],
+    settings: Config,
+    drafts: Callable[[], Drafts],
+    out: Outcome,
+) -> list[tuple[Draft, Plan]]:
+    """The span's lessons, drafted by `drafts` unless the span has no items, then reconciled."""
+    if not span.items:
+        return []
+    found = drafts()
+    out.made += found.made
+    out.dropped += found.dropped
+    return reconcile(store, span, session, scope, settings, found.lessons, out)
+
+
+def _ask(system: str, message: str, parse: Callable[[str], T], settings: Config, made: list[claude.Call]) -> T:
     answer = claude.ask(system, message, parse, settings.models.extract, MODEL_TIMEOUT_S)
-    out.made += answer.calls
+    made += answer.calls
     if answer.status != claude.OK or answer.value is None:
-        raise _Failed(answer.detail)
+        raise Failed(answer.detail)
     return answer.value
 
 
-def _reconciled(
-    store: Store, span: Span, session: str, scope: tuple[str, ...], settings: Config, out: Outcome
+def draft_prompt(store: Store) -> Prompt:
+    return bundled(DRAFT_PROMPT, store.root / STATE_DIR / REGISTRY_FILE)
+
+
+def draft(span: Span, scope: tuple[str, ...], known: str, prompt: Prompt, settings: Config) -> Drafts:
+    """The span's draft calls. They read no store, so drafts of several
+    spans can run at once while reconciles run one at a time."""
+    chunks = chunk(_pieces(span.items, int(CHUNK_TOKEN_BUDGET * CHARS_PER_TOKEN)), CHUNK_TOKEN_BUDGET)
+    found = Drafts()
+    try:
+        for part, text in enumerate(chunks, 1):
+            message = draft_message(scope, known, text, part, len(chunks))
+            lessons, off_shape = _ask(prompt.text, message, parse_lessons, settings, found.made)
+            found.lessons += lessons
+            found.dropped += off_shape
+    except Failed as e:
+        e.made = found.made
+        raise
+    return found
+
+
+def reconcile(
+    store: Store,
+    span: Span,
+    session: str,
+    scope: tuple[str, ...],
+    settings: Config,
+    lessons: list[Lesson],
+    out: Outcome,
 ) -> list[tuple[Draft, Plan]]:
-    """Every model call for the span, drafts then one reconcile per lesson, before anything is written."""
+    """One reconcile call per lesson, each against the store as of the span's
+    end and the lessons already planned for the span, before anything is
+    written."""
     registry = store.root / STATE_DIR / REGISTRY_FILE
     prompt, reconciler = bundled(DRAFT_PROMPT, registry), bundled(RECONCILE_PROMPT, registry)
-    known = _known_lines(store, span.known)
-    chunks = chunk(_pieces(span.items, int(CHUNK_TOKEN_BUDGET * CHARS_PER_TOKEN)), CHUNK_TOKEN_BUDGET)
-    lessons: list[Lesson] = []
-    for part, text in enumerate(chunks, 1):
-        found, off_shape = _ask(
-            prompt.text, draft_message(scope, known, text, part, len(chunks)), parse_lessons, settings, out
-        )
-        lessons += found
-        out.dropped += off_shape
     cited = {item.uuid: item.cited for item in span.items}
     generation = state.generation(store.root)
     # Numbered by the lesson's place in the draft, so a number names one lesson for good.
@@ -760,13 +869,13 @@ def _reconciled(
             out.dropped += 1
             continue
         lesson_scope = _scope(lesson, provenance, scope, store.never_store)
-        draft = _draft(lesson, provenance, lesson_scope, span, session, generation, prompt, store.never_store)
+        drafted = _draft(lesson, provenance, lesson_scope, span, session, generation, prompt, store.never_store)
         query = " ".join([lesson.title, lesson.summary, *lesson.tags])
         candidates = [hit.memory for hit in store.search(query, at=span.end_at, limit=CANDIDATES)]
         plan: Plan | None = Plan()
         if candidates or planned:
             message = reconcile_message(lesson, candidates, {n: d for n, (d, _) in planned.items()})
-            verdict = _ask(reconciler.text, message, parse_verdict, settings, out)
+            verdict = _ask(reconciler.text, message, parse_verdict, settings, out.made)
             # A replaced planned lesson is never written, so no supersession shows it:
             # a lesson on tool output must not drop one resting on the session alone.
             kept = frozenset(
@@ -779,7 +888,7 @@ def _reconciled(
         for n in plan.replaces:
             del planned[n]
             out.duplicates += 1
-        planned[number] = (draft, plan)
+        planned[number] = (drafted, plan)
     return list(planned.values())
 
 

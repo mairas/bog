@@ -276,12 +276,7 @@ def _read(entries: list[Entry], after: str | None, settings: config.Config, now:
 def history_spans(entries: list[Entry], settings: config.Config, now: datetime) -> list[extract.Span]:
     """The spans a history run reads from the session, watermark after
     watermark, until none is left or a span's end does not advance."""
-    spans: list[extract.Span] = []
-    after: str | None = None
-    while (span := _read(entries, after, settings, now)).entries and span.end != after:
-        spans.append(span)
-        after = span.end
-    return spans
+    return extract.spans(entries, None, now, settings)
 
 
 def draw(candidates: list[Start], spans: int, buckets: int, seed: int) -> list[tuple[int, Start]]:

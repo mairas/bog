@@ -47,16 +47,24 @@ def now() -> datetime:
 
 # The stub records its argv, cwd, the worker marker, whether an API key
 # reached it, its stdin and system prompt with their modes, and the private
-# temp tree, then replies from reply-NNN.json: "result" for a successful
-# reply, or "raw" stdout; "is_error", "exit", "stderr", "sleep" and "extra"
+# temp tree, then replies from reply-NNN.json, or with keyed.json from the
+# first reply whose key its stdin holds: "result" for a successful reply, or
+# "raw" stdout; "is_error", "exit", "stderr", "sleep" and "extra"
 # (merged into the JSON envelope) shape it.
 STUB_SOURCE = r"""
 import json, os, sys, time
 from pathlib import Path
 d = Path(os.environ["FAKE_CLAUDE_DIR"])
-n = len(list(d.glob("call-*.json"))) + 1
 tmp = Path(os.environ["TMPDIR"])
 mode = lambda st: oct(st.st_mode & 0o777)
+def tree():  # calls made at once remove their own temp files mid-walk
+    found = {}
+    for p in sorted(tmp.rglob("*")):
+        try:
+            found[str(p.relative_to(tmp))] = mode(p.stat())
+        except FileNotFoundError:
+            pass
+    return found
 system = None
 if "--system-prompt-file" in sys.argv:
     system = Path(sys.argv[sys.argv.index("--system-prompt-file") + 1])
@@ -64,10 +72,21 @@ record = {"argv": sys.argv[1:], "cwd": os.getcwd(), "cwd_entries": os.listdir(".
           "marker": os.environ.get("BOG_WORKER"), "api_key": "ANTHROPIC_API_KEY" in os.environ,
           "stdin_mode": mode(os.fstat(0)), "stdin": sys.stdin.read(),
           "system": system.read_text() if system else None, "system_mode": mode(system.stat()) if system else None,
-          "tmp_tree": {str(p.relative_to(tmp)): mode(p.stat()) for p in sorted(tmp.rglob("*"))}, "pid": os.getpid()}
-(d / f"call-{n:03d}.json").write_text(json.dumps(record))
-reply = d / f"reply-{n:03d}.json"
+          "tmp_tree": tree(), "pid": os.getpid()}
+n = len(list(d.glob("call-*.json")))
+while True:  # calls made at once each take a number of their own
+    n += 1
+    try:
+        with open(d / f"call-{n:03d}.json", "x") as f:
+            f.write(json.dumps(record))
+        break
+    except FileExistsError:
+        pass
+reply, keyed = d / f"reply-{n:03d}.json", d / "keyed.json"
 spec = json.loads(reply.read_text()) if reply.exists() else {"raw": "no reply queued", "exit": 1}
+if keyed.exists():
+    found = [s for needle, s in json.loads(keyed.read_text()) if needle in record["stdin"]]
+    spec = found[0] if found else {"raw": "no reply matches", "exit": 1}
 if spec.get("sleep"):
     time.sleep(spec["sleep"])
 if "raw" in spec:
@@ -103,6 +122,13 @@ class StubClaude:
         for i, reply in enumerate(replies, 1):
             spec = {"result": reply} if isinstance(reply, str) else reply
             (self.dir / f"reply-{i:03d}.json").write_text(json.dumps(spec))
+
+    def queue_keyed(self, *replies: tuple[str, str | dict[str, object]]) -> None:
+        """Clear the recorded calls and answer each call with the first reply
+        whose text its stdin holds, whatever order calls made at once come in."""
+        self.queue()
+        specs = [(needle, {"result": r} if isinstance(r, str) else r) for needle, r in replies]
+        (self.dir / "keyed.json").write_text(json.dumps(specs))
 
     def calls(self) -> list[dict[str, object]]:
         return [cast(dict[str, object], json.loads(p.read_text())) for p in sorted(self.dir.glob("call-*.json"))]

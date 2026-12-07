@@ -117,6 +117,19 @@ def parser() -> argparse.ArgumentParser:
     extracting.add_argument("session", help="a session id, or the path of its transcript")
     extracting.add_argument("--projects", type=Path, default=PROJECTS_ROOT, help="default: ~/.claude/projects")
     extracting.add_argument("--complete", action="store_true", help="the session's last turn has ended")
+    historic = commands.add_parser(
+        "extract-history",
+        help="draft lessons from every interactive transcript and the older sessions, oldest span first, resumably",
+    )
+    historic.add_argument("--projects", type=Path, default=PROJECTS_ROOT, help="default: ~/.claude/projects")
+    historic.add_argument("--older", type=Path, help="an older-sessions file, JSON Lines, as the README describes")
+    historic.add_argument(
+        "--workers", type=transcripts.positive_int, default=4, help="draft calls run at once (default: 4)"
+    )
+    historic.add_argument("--max-units", type=transcripts.positive_int, metavar="N", help="stop after N spans")
+    historic.add_argument(
+        "--dry-run", action="store_true", help="count the spans by source; make no model call and write nothing"
+    )
     failing = commands.add_parser("failures", help="list the outstanding failures, or clear them")
     failing.add_argument("action", nargs="?", choices=["clear"])
 
@@ -273,6 +286,25 @@ def extract_command(args: argparse.Namespace, settings: config.Config, store: St
         handled, through = True, moved
 
 
+def history_command(args: argparse.Namespace, settings: config.Config, store: Store) -> int:
+    from bog import history, older
+
+    try:
+        return history.run(
+            store,
+            settings,
+            partial(datetime.now, UTC),
+            projects=args.projects,
+            older_file=args.older,
+            workers=args.workers,
+            max_units=args.max_units,
+            dry_run=args.dry_run,
+        )
+    except older.OlderFileError as e:
+        print(f"bog: {e}", file=sys.stderr)
+        return 1
+
+
 def sweep_status(root: Path) -> None:
     from bog import sweep
 
@@ -361,6 +393,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             with Store(root, settings.never_store) as store:
                 if args.command == "extract":
                     return extract_command(args, settings, store)
+                if args.command == "extract-history":
+                    return history_command(args, settings, store)
                 return run(args, store)
         except (config.ConfigError, StoreError, ImportFileError) as e:
             print(f"bog: {e}", file=sys.stderr)
