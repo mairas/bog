@@ -1,6 +1,6 @@
 [project]
 name = "bog"
-version = "0.2.0"
+version = "0.3.0"
 authors = [{ name = "Matti Airas" }]
 description = "Local memory service for Claude Code"
 readme = "README.md"
