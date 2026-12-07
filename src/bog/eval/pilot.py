@@ -239,7 +239,8 @@ def report_half(turns: Path, seed: int) -> set[str]:
 
 
 def starts(path: Path, entries: list[Entry]) -> list[Start]:
-    """The session's prompts on its active branch, each with the entry before it."""
+    """The session's prompts on its active branch, each with the entry before
+    it; a prompt written twice is one start, at its first copy."""
     before: dict[int, str | None] = {}
     last: str | None = None
     for e in entries:
@@ -248,10 +249,12 @@ def starts(path: Path, entries: list[Entry]) -> list[Start]:
         if isinstance(uuid, str):
             last = uuid
     found: list[Start] = []
+    seen: set[str] = set()
     for e in active(entries):
         uuid, at = e.get("uuid"), e.get("timestamp")
         message = e.get("type") in MESSAGE_TYPES and isinstance(uuid, str) and isinstance(at, str)
-        if message and prompt_text(e) is not None:
+        if message and prompt_text(e) is not None and uuid not in seen:
+            seen.add(cast(str, uuid))
             found.append(Start(path.stem, str(path), cast(str, at), cast(str, uuid), before[id(e)]))
     return found
 
@@ -263,10 +266,11 @@ def _read(entries: list[Entry], after: str | None, settings: config.Config, now:
 
 
 def history_spans(entries: list[Entry], settings: config.Config, now: datetime) -> list[extract.Span]:
-    """The spans a history run reads from the session, watermark after watermark."""
+    """The spans a history run reads from the session, watermark after
+    watermark, until none is left or a span's end does not advance."""
     spans: list[extract.Span] = []
     after: str | None = None
-    while (span := _read(entries, after, settings, now)).entries:
+    while (span := _read(entries, after, settings, now)).entries and span.end != after:
         spans.append(span)
         after = span.end
     return spans

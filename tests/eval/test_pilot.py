@@ -5,8 +5,10 @@ judge, and reported with the history run's extrapolation."""
 from __future__ import annotations
 
 import json
+import signal
 import stat
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,7 +16,7 @@ from typing import cast
 
 import pytest
 
-from bog import state
+from bog import config, state
 from bog.eval import pilot as p
 from bog.eval import replay as r
 from bog.eval.__main__ import EXIT_ABORT, EXIT_FAILED, EXIT_OK, EXIT_USAGE, main
@@ -221,6 +223,45 @@ def test_the_history_counts_every_eligible_span_report_half_included(setup: Setu
     assert new(setup, "p1") == EXIT_OK
     history = opened(setup).manifest.history[p.TRANSCRIPTS]
     assert (history.transcripts, history.spans) == (SESSIONS + 1, SESSIONS + 3)
+
+
+@contextmanager
+def within(seconds: int) -> Generator[None]:
+    """Fail rather than hang: a loop that never ends raises here."""
+
+    def expired(signum: int, frame: object) -> None:
+        raise TimeoutError(f"still running after {seconds} s")
+
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, previous)
+
+
+def twice_written() -> tuple[T, str, str]:
+    """A session whose last prompt and its hook context are each written
+    twice; with that prompt's uuid and the uuid of the entry before it."""
+    t = T(cwd="/work/alpha", session="dup")
+    t.prompt("first question")
+    before = cast(str, t.text("first answer")["uuid"])
+    prompt = cast(str, t.prompt_twice("second question", "injected context")["uuid"])
+    return t, prompt, before
+
+
+def test_the_history_count_ends_on_a_session_ending_in_an_entry_written_twice() -> None:
+    t, prompt, _ = twice_written()
+    with within(5):
+        spans = p.history_spans(t.entries, config.Config(), NOW)
+    assert [span.end for span in spans] == [prompt]
+
+
+def test_a_prompt_written_twice_is_one_start_after_the_entry_before_it() -> None:
+    t, prompt, before = twice_written()
+    found = p.starts(Path("dup.jsonl"), t.entries)
+    assert [(start.uuid, start.after) for start in found if start.uuid == prompt] == [(prompt, before)]
 
 
 # --- extraction, grading and the report -------------------------------------------------
