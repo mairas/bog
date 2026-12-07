@@ -804,7 +804,7 @@ def settle(
     root = store.root
     out = Outcome(NOTHING)
     try:
-        planned = reconciled(store, span, session, scope, settings, drafts, out)
+        planned = reconciled(store, span, session, scope, settings, drafts, out, generation=generation)
     except Failed as e:
         out.made = e.made + out.made
         out.status, out.detail = FAILED, _fail(store, session, span_state, span, last, e.detail, clock())
@@ -871,6 +871,7 @@ def reconciled(
     drafts: Callable[[], Drafts],
     out: Outcome,
     hide: Collection[int] = (),
+    generation: int | None = None,
 ) -> list[tuple[Draft, Plan]]:
     """The span's lessons, drafted by `drafts` unless the span has no items,
     then reconciled against the store but the memories in `hide`."""
@@ -879,7 +880,7 @@ def reconciled(
     found = drafts()
     out.made += found.made
     out.dropped += found.dropped
-    return reconcile(store, span, session, scope, settings, found.lessons, out, hide)
+    return reconcile(store, span, session, scope, settings, found.lessons, out, hide, generation)
 
 
 def _ask(system: str, message: str, parse: Callable[[str], T], settings: Config, made: list[claude.Call]) -> T:
@@ -920,14 +921,16 @@ def reconcile(
     lessons: list[Lesson],
     out: Outcome,
     hide: Collection[int] = (),
+    generation: int | None = None,
 ) -> list[tuple[Draft, Plan]]:
     """One reconcile call per lesson, each against the store as of the span's
     end, but the memories in `hide`, and the lessons already planned for the
-    span, before anything is written."""
+    span, before anything is written. Each lesson is stamped with
+    `generation`, the one its span started at; unset, the current one."""
     registry = store.root / STATE_DIR / REGISTRY_FILE
     prompt, reconciler = bundled(DRAFT_PROMPT, registry), bundled(RECONCILE_PROMPT, registry)
     cited = {item.uuid: item.cited for item in span.items}
-    generation = state.generation(store.root)
+    generation = state.generation(store.root) if generation is None else generation
     # Numbered by the lesson's place in the draft, so a number names one lesson for good.
     planned: dict[int, tuple[Draft, Plan]] = {}
     for number, lesson in enumerate(lessons, 1):

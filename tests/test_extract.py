@@ -1205,11 +1205,42 @@ def test_a_rebuild_started_during_a_spans_model_calls_leaves_it_unwritten(
         lessons: list[extract.Lesson],
         out: extract.Outcome,
         hide: Collection[int] = (),
+        generation: int | None = None,
     ) -> list[tuple[Draft, extract.Plan]]:
         state.start_rebuild(store.root, now)
-        return reconcile(store_, span, session_, scope, settings, lessons, out, hide)
+        return reconcile(store_, span, session_, scope, settings, lessons, out, hide, generation)
 
     monkeypatch.setattr(extract, "reconcile", rebuild_then_reconcile)
     out = run(store, path, now)
     assert (out.status, out.written) == (extract.REBUILDING, [])
     assert memory_files(store) == {} and watermark(store) is None
+
+
+def test_a_write_stamps_the_generation_its_span_started_with(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay chatters")])))
+    started_with = state.generation(store.root)
+    real = extract.reconcile
+
+    def generation_moves_after_reconciling(
+        store_: Store,
+        span: extract.Span,
+        session_: str,
+        scope: tuple[str, ...],
+        settings: config.Config,
+        lessons: list[extract.Lesson],
+        out: extract.Outcome,
+        hide: Collection[int] = (),
+        generation: int | None = None,
+    ) -> list[tuple[Draft, extract.Plan]]:
+        state.write_json(store.root / "state" / state.GENERATION_FILE, {"generation": started_with + 1})
+        planned = real(store_, span, session_, scope, settings, lessons, out, hide, generation)
+        state.write_json(store.root / "state" / state.GENERATION_FILE, {"generation": started_with})
+        return planned
+
+    monkeypatch.setattr(extract, "reconcile", generation_moves_after_reconciling)
+    [memory] = run(store, path, now).written
+    assert memory.source["generation"] == str(started_with)
