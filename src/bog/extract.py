@@ -47,6 +47,10 @@ records its span (`source.session` and `source.span_end`), so a rerun
 after a crash between the writes and the watermark finds the span done and
 writes nothing new; an entry extracted under any session counts as done.
 
+While a rebuild of the extracted layer is in progress, the extractor
+extracts nothing: it checks under the session's claim before each span, and
+a span whose generation changed during its model calls writes nothing.
+
 `bog extract`, live capture and the sweep run a session's spans one after
 another (`extract_all`); live capture and the sweep record a failed span
 for the user until the session's next success, and an abort against the
@@ -92,7 +96,7 @@ from bog.transcripts import (
 
 JOB = "extract"
 DRAFT_PROMPT, RECONCILE_PROMPT = "extract-draft", "extract-reconcile"
-EXTRACTED, NOTHING, NO_SPAN, NOT_DUE, CLAIMED, PARKED, FAILED = (
+EXTRACTED, NOTHING, NO_SPAN, NOT_DUE, CLAIMED, PARKED, FAILED, REBUILDING = (
     "extracted",
     "nothing",
     "no-span",
@@ -100,6 +104,7 @@ EXTRACTED, NOTHING, NO_SPAN, NOT_DUE, CLAIMED, PARKED, FAILED = (
     "claimed",
     "parked",
     "failed",
+    "rebuilding",
 )
 NEW, DUPLICATE, SUPERSEDES, CONTRADICTS = "new", "duplicate", "supersedes", "contradicts"
 VERDICTS = (NEW, DUPLICATE, SUPERSEDES, CONTRADICTS)
@@ -669,6 +674,9 @@ def extract(
     with state.claim(store.root, session) as held:
         if not held:
             return Outcome(CLAIMED)
+        # Only the rebuild writes its generation.
+        if state.rebuilding(store.root) is not None:
+            return Outcome(REBUILDING)
         return _extract(store, path, session, scope, settings, clock, complete, force)
 
 
@@ -683,6 +691,7 @@ def _extract(
     force: bool,
 ) -> Outcome:
     root, rules, now = store.root, settings.extract, clock()
+    generation = state.generation(root)
     try:
         entries = read_entries(path)
     except OSError as e:
@@ -725,6 +734,7 @@ def _extract(
         settings,
         clock,
         lambda: draft(span, scope, known, prompt, settings),
+        generation,
     )
 
 
@@ -782,12 +792,15 @@ def settle(
     settings: Config,
     clock: Clock,
     drafts: Callable[[], Drafts],
+    generation: int | None = None,
 ) -> Outcome:
     """Reconcile and write a transcript span whose draft calls `drafts`
     makes or has made, then move the session's watermark past it. A failed
     call counts an attempt; a timeout, the first time, and every other
     abort are raised with nothing written. `last` is the transcript's last
-    entry, which a parked session waits for to change."""
+    entry, which a parked session waits for to change. Given the generation
+    the span started at, a span finding another by its write, a rebuild
+    started meanwhile, writes nothing and leaves the watermark."""
     root = store.root
     out = Outcome(NOTHING)
     try:
@@ -809,6 +822,8 @@ def settle(
         detail = f"{e.status}: {e.detail}"
         out.status, out.detail = FAILED, _fail(store, session, span_state, span, last, detail, clock())
         return out
+    if generation is not None and state.generation(root) != generation:
+        return Outcome(REBUILDING, made=out.made)
     write(store, f"{session}:{span.end}", planned, out, clock)
     state.save_span(root, session, state.SpanState(through=span.end))
     failures.succeed(root, JOB, session)

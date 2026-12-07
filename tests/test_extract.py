@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -1167,3 +1167,49 @@ def test_a_token_in_a_draft_is_masked_before_the_file_is_written(
     text = "\n".join(memory_files(store).values())
     assert TOKEN not in text and "[REDACTED]" in text and "[withheld]" in text
     assert TOKEN not in memory.summary
+
+
+# --- a rebuild started meanwhile ------------------------------------------------
+
+
+def test_a_rebuild_started_after_a_span_stops_the_next(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    settings = replace(SETTINGS, extract=replace(SETTINGS.extract, span_chars=1))
+    claude_stub.queue(drafted(), drafted())
+    outcomes = extract.extract_all(store, path, SCOPE, settings, lambda: now, force=True)
+    first = next(outcomes)
+    assert first.status == extract.NOTHING
+    moved = watermark(store)
+    state.start_rebuild(store.root, now)
+    assert [o.status for o in outcomes] == [extract.REBUILDING]
+    assert len(claude_stub.calls()) == 1 and watermark(store) == moved
+
+
+def test_a_rebuild_started_during_a_spans_model_calls_leaves_it_unwritten(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay chatters")])))
+    reconcile = extract.reconcile
+
+    def rebuild_then_reconcile(
+        store_: Store,
+        span: extract.Span,
+        session_: str,
+        scope: tuple[str, ...],
+        settings: config.Config,
+        lessons: list[extract.Lesson],
+        out: extract.Outcome,
+        hide: Collection[int] = (),
+    ) -> list[tuple[Draft, extract.Plan]]:
+        state.start_rebuild(store.root, now)
+        return reconcile(store_, span, session_, scope, settings, lessons, out, hide)
+
+    monkeypatch.setattr(extract, "reconcile", rebuild_then_reconcile)
+    out = run(store, path, now)
+    assert (out.status, out.written) == (extract.REBUILDING, [])
+    assert memory_files(store) == {} and watermark(store) is None
