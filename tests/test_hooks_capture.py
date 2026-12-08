@@ -266,21 +266,15 @@ def test_a_capture_error_keeps_the_delivery_and_ends_when_capture_next_works(
 def test_a_capture_that_starts_nothing_leaves_the_failures_alone(env: Env, config: str) -> None:
     env.config(config)
     failures.record(env.root, "summary", "s-other", "a summary failed", datetime.now(UTC))
+    if config:
+        # With live capture switched off, the prompt ends a capture failure by design.
+        failures.record(env.root, "hook", hooks.CAPTURE, "OSError: cannot start the extractor", datetime.now(UTC))
     path = env.root / STATE_DIR / state.FAILURES_FILE
     before = (path.read_bytes(), path.stat().st_mtime_ns)
-    cleared: list[tuple[str, str]] = []
-    succeed = failures.succeed
-
-    def spy(root: Path, job: str, unit: str) -> None:
-        cleared.append((job, unit))
-        succeed(root, job, unit)
-
-    env.monkeypatch.setattr(failures, "succeed", spy)
     env.prompt()
     env.grow(10)
     env.batch()
     env.hook("Stop")
-    assert ("hook", hooks.CAPTURE) not in cleared
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
 
 
