@@ -4,7 +4,7 @@ import os
 import re
 import stat
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -14,8 +14,8 @@ import pytest
 from bog.mask import REDACTED, WITHHELD
 from bog.store import store as store_module
 from bog.store.files import Memory, filename, parse, render
-from bog.store.index import MAX_QUERY_PHRASES, Listed, fts_query
-from bog.store.store import Changes, Draft, Store, StoreError, StoreWarning
+from bog.store.index import MAX_QUERY_PHRASES, Index, Listed, fts_query
+from bog.store.store import Changes, Draft, Store, Stored, StoreError, StoreWarning
 
 
 @pytest.fixture
@@ -842,3 +842,212 @@ def test_a_successor_neither_indexed_nor_retired_is_still_an_error(store: Store,
     (root / "memories" / "learning" / filename(successor)).unlink()
     with pytest.raises(StoreError, match=f"superseded by bog:{successor.id}, which does not exist"):
         store.head(kept.id)
+
+
+# --- reads for the web view -----------------------------------------------------
+
+
+@pytest.fixture
+def reconciles(monkeypatch: pytest.MonkeyPatch) -> list[None]:
+    calls: list[None] = []
+    reconcile = Index.reconcile
+
+    def counted(self: Index) -> None:
+        calls.append(None)
+        reconcile(self)
+
+    monkeypatch.setattr(Index, "reconcile", counted)
+    return calls
+
+
+def statuses(found: Iterable[Stored]) -> list[tuple[int, str]]:
+    return [(s.memory.id, s.status) for s in found]
+
+
+def test_a_retired_memory_is_read_by_id(store: Store, now: datetime) -> None:
+    memory = store.save(extracted("Windlass slips"), now)
+    store.retire([memory.id])
+    assert store.retired_memory(memory.id) == memory
+    assert store.many([memory.id]) == {memory.id: Stored(memory, "retired")}
+    assert store.retired_memories() == [memory]
+
+
+def test_an_id_neither_indexed_nor_retired_is_none(store: Store, now: datetime) -> None:
+    memory = store.save(extracted("Windlass slips"), now)
+    store.retire([memory.id])
+    other = store.save(learning(), now)
+    for missing in (other.id + 1, memory.id * 10, memory.id * 10 + memory.id):
+        assert store.retired_memory(missing) is None
+        assert store.many([missing]) == {}
+        assert store.chain(missing) == []
+    assert store.retired_memory(other.id) is None, "an indexed memory is not retired"
+
+
+def test_a_store_with_no_retired_directory_has_no_retired_memories(store: Store, root: Path) -> None:
+    assert not (root / "retired").exists()
+    assert store.retired_memories() == []
+    assert store.retired_memory(1) is None
+
+
+def test_many_marks_each_memory_current_superseded_or_retired(store: Store, now: datetime) -> None:
+    a = store.save(learning("alpha"), now)
+    b = store.supersede(a.id, learning("alpha"), now + timedelta(hours=1))
+    gone = store.save(extracted("Windlass slips"), now)
+    store.retire([gone.id])
+    found = store.many([a.id, b.id, gone.id, b.id + 100])
+    assert {i: s.status for i, s in found.items()} == {a.id: "superseded", b.id: "current", gone.id: "retired"}
+    assert found[b.id].memory == b
+
+
+def test_reading_five_ids_reconciles_once(store: Store, now: datetime, reconciles: list[None]) -> None:
+    ids = [store.save(learning(), now).id for _ in range(5)]
+    reconciles.clear()
+    assert sorted(store.many(ids)) == ids
+    assert len(reconciles) == 1
+
+
+def test_reads_after_one_reconcile_reconcile_no_more(store: Store, now: datetime, reconciles: list[None]) -> None:
+    memory = store.save(extracted("Windlass slips"), now)
+    reconciles.clear()
+    store.reconcile()
+    store.many([memory.id], reconcile=False)
+    store.chain(memory.id, reconcile=False)
+    store.captured("s-1", reconcile=False)
+    store.version(reconcile=False)
+    store.search("windlass", reconcile=False)
+    assert len(reconciles) == 1
+
+
+def test_the_middle_of_a_three_memory_chain_gives_all_three_in_order(store: Store, now: datetime) -> None:
+    a = store.save(learning("alpha"), now)
+    b = store.supersede(a.id, learning("alpha"), now + timedelta(hours=1))
+    c = store.supersede(b.id, learning("alpha"), now + timedelta(hours=2))
+    expected = [(a.id, "superseded"), (b.id, "superseded"), (c.id, "current")]
+    for memory in (a, b, c):
+        assert statuses(store.chain(memory.id)) == expected
+
+
+def test_a_memory_listed_only_in_another_s_supersedes_finds_its_successor(store: Store, now: datetime) -> None:
+    a = store.save(learning(), now)
+    b = store.save(learning(), now + timedelta(minutes=1))
+    edit_supersedes(store, b.id, (a.id,))
+    assert statuses(store.chain(a.id)) == [(a.id, "superseded"), (b.id, "current")]
+    assert statuses(store.chain(b.id)) == [(a.id, "superseded"), (b.id, "current")]
+
+
+def test_a_write_that_lost_the_race_is_in_its_head_s_chain(store: Store, now: datetime) -> None:
+    a = store.save(learning("alpha"), now)
+    late = store.supersede(a.id, learning("alpha"), now + timedelta(hours=2))
+    lost = store.supersede(a.id, learning("alpha", created=now + timedelta(hours=1)), now + timedelta(hours=3))
+    assert lost.superseded_by == late.id
+    expected = [(a.id, "superseded"), (lost.id, "superseded"), (late.id, "current")]
+    for memory in (a, lost, late):
+        assert statuses(store.chain(memory.id)) == expected
+
+
+def test_a_chain_holds_its_retired_memories_marked(store: Store, now: datetime) -> None:
+    kept = store.save(extracted("Windlass slips", session="gone", created=now - timedelta(days=2)), now)
+    successor = store.supersede(
+        kept.id, extracted("Windlass slips when wet", session="rebuilt", created=now - timedelta(days=1)), now
+    )
+    store.retire([successor.id])
+    assert statuses(store.chain(kept.id)) == [(kept.id, "superseded"), (successor.id, "retired")]
+    assert statuses(store.chain(successor.id)) == [(kept.id, "superseded"), (successor.id, "retired")]
+
+
+def test_a_chain_loop_is_an_error(store: Store, now: datetime) -> None:
+    a, b = (store.save(learning(), now + timedelta(minutes=i)) for i in range(2))
+    edit_supersedes(store, a.id, (b.id,))
+    edit_supersedes(store, b.id, (a.id,))
+    for memory in (a, b):
+        with pytest.raises(StoreError, match="loops"):
+            store.chain(memory.id)
+
+
+def test_a_loop_behind_a_memory_is_an_error(store: Store, now: datetime) -> None:
+    a, b, c = (store.save(learning(), now + timedelta(minutes=i)) for i in range(3))
+    edit_supersedes(store, a.id, (b.id,))
+    edit_supersedes(store, b.id, (c.id,))
+    edit_supersedes(store, c.id, (a.id,))
+    with pytest.raises(StoreError, match="loops"):
+        store.chain(c.id)
+
+
+def test_a_chain_stops_at_a_successor_that_does_not_exist(store: Store, root: Path, now: datetime) -> None:
+    kept = store.save(learning(), now - timedelta(days=2))
+    successor = store.supersede(kept.id, learning(), now)
+    (root / "memories" / "learning" / filename(successor)).unlink()
+    assert statuses(store.chain(kept.id)) == [(kept.id, "superseded")]
+
+
+def test_a_session_s_captured_memories_are_its_extracted_and_summary(store: Store, now: datetime) -> None:
+    session = "5f0c1a2e-0000-4000-8000-000000000001"
+    lesson = store.save(extracted("Windlass slips", session=session, created=now - timedelta(hours=1)), now)
+    summary = store.save(
+        Draft("summary", "A session", "What the session did", source={"type": "summary", "session": session}), now
+    )
+    store.save(extracted("Anchor drags", session="another-session"), now)
+    store.save(learning(body=f"Seen in session: {session} earlier."), now)
+    assert statuses(store.captured(session)) == [(lesson.id, "current"), (summary.id, "current")]
+
+
+def test_a_session_s_retired_captures_are_returned_marked(store: Store, now: datetime) -> None:
+    session = "5f0c1a2e-0000-4000-8000-000000000001"
+    gone = store.save(extracted("Windlass slips", session=session, created=now - timedelta(hours=2)), now)
+    kept = store.save(extracted("Anchor drags", session=session, created=now - timedelta(hours=1)), now)
+    other = store.save(extracted("Chain jumps", session="another-session"), now)
+    store.retire([gone.id, other.id])
+    assert statuses(store.captured(session)) == [(gone.id, "retired"), (kept.id, "current")]
+
+
+def test_a_superseded_memory_changes_the_version(store: Store, now: datetime) -> None:
+    a = store.save(learning("alpha"), now)
+    before = store.version()
+    assert store.version() == before
+    store.supersede(a.id, learning("alpha"), now + timedelta(hours=1))
+    assert store.version() != before
+
+
+def test_retiring_changes_the_version(store: Store, now: datetime) -> None:
+    store.save(learning(), now)
+    first, second = (store.save(extracted("Windlass slips"), now) for _ in range(2))
+    before = store.version()
+    store.retire([first.id])
+    after = store.version()
+    assert after != before
+    assert after.retired_ns > 0
+    time.sleep(0.01)
+    store.retire([second.id])
+    assert store.version().retired_ns > after.retired_ns, "a move into an existing kind directory counts"
+
+
+def test_the_new_reads_write_no_file_and_take_no_lock(
+    store: Store, root: Path, now: datetime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    session = "5f0c1a2e-0000-4000-8000-000000000001"
+    a = store.save(extracted("Windlass slips", session=session, created=now - timedelta(hours=1)), now)
+    b = store.supersede(a.id, extracted("Windlass slips when wet", session=session), now)
+    gone = store.save(extracted("Anchor drags", session=session), now)
+    store.retire([gone.id])
+    store.reconcile()
+
+    def snapshot() -> dict[Path, tuple[int, bytes]]:
+        return {
+            p: (p.stat().st_mtime_ns, p.read_bytes())
+            for p in root.rglob("*")
+            if p.is_file() and not p.name.startswith("index.sqlite")
+        }
+
+    before = snapshot()
+
+    def no_lock(_: Store) -> None:
+        raise AssertionError("a read took the store lock")
+
+    monkeypatch.setattr(Store, "_lock", no_lock)
+    store.many([a.id, b.id, gone.id])
+    store.chain(a.id)
+    store.captured(session)
+    store.version()
+    store.retired_memory(gone.id)
+    store.retired_memories()
+    assert snapshot() == before
