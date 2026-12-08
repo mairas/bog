@@ -18,7 +18,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 
 | Path | What it holds |
 |---|---|
-| `src/bog/transcripts.py` | Reading Claude Code transcripts: prompts, condensing, chunking, eligibility, keyword search, private files, the entries a rewind left active, system reminders, tool results and what a compaction preserves |
+| `src/bog/transcripts.py` | Reading Claude Code transcripts: prompts, condensing, chunking, eligibility, keyword search, private files, the entries a rewind left active, system reminders, tool results and what a compaction preserves; a session's transcript by id, a transcript's opening lines, and bog's own calls and subagent runs, read from where the last read stopped |
 | `src/bog/claude.py` | The one wrapper for background `claude -p` calls |
 | `src/bog/mask.py` | The write-path filters: credential masking and never-store withholding |
 | `src/bog/prompts/` | Frozen, versioned prompt files, and in `__init__.py` the registry that holds them to one text per version |
@@ -26,7 +26,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/scopes.py` | The scope shapes, the NFC and casefolded forms scopes are held and matched in, and the check for a full repo or dir scope given as an argument |
 | `src/bog/store/files.py` | Memory files: the frontmatter schema, reading and writing |
 | `src/bog/store/index.py` | The derived SQLite and FTS5 index, reconciled from the files |
-| `src/bog/store/store.py` | Writes under the store lock (ids, supersession, restore, rescope, retiring extracted memories to `retired/`) and reads, current or as of a time, a search optionally hiding given ids, many ids at once, a memory's whole chain, the memories captured from a session, retired memories, and the store's version; a caller that reconciled once can skip each read's own reconcile |
+| `src/bog/store/store.py` | Writes under the store lock (ids, supersession, restore, rescope, retiring extracted memories to `retired/`) and reads, current or as of a time, a search optionally hiding given ids, many ids at once, a memory's whole chain, the memories captured from a session and how many each session has, retired memories, and the store's version; a caller that reconciled once can skip each read's own reconcile |
 | `src/bog/context.py` | A session's context: the scopes its directory implies (repo or dir from git and the path, umbrellas from config, languages and tools from build files), and search reranked by scope match |
 | `src/bog/recall.py` | The recall pipeline: optional queries call, scoped search, floor, optional pick call, cap, and what the session already holds |
 | `src/bog/session_start.py` | What a session gets at its start: the repo's open checkpoints, scope-matched memories tier by tier, recent session summaries, within 9,000 characters |
@@ -47,6 +47,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/provenance.py` | An extracted lesson's provenance from the entries it cites, and what a tool lesson may not do |
 | `src/bog/ledger.py` | A session's ledger: the memory ids its context holds, from deliveries and the transcript |
 | `src/bog/inbox.py` | A session's inbox: what workers found, claimed by an atomic rename |
+| `src/bog/observe.py` | The read model behind `bog serve`: the interactive sessions with their counts, one session's feed of auto-recall, explicit recall, captures and subagent runs, a memory's view and a search, each with the version an ETag needs; keeps opening lines, parsed transcripts and the log per process, and reconciles the index at most every 2 s |
 | `src/bog/injection_log.py` | `log/injections.jsonl`: every block a hook injected, and every session start or prompt that injected nothing, with no ids |
 | `src/bog/failures.py` | Outstanding failures, their log, and the pause after a run-stopping one |
 | `src/bog/state.py` | bog's own state and log files beside the store: private, written atomically; the extractor's span rules, per-session claim, watermark and attempts, and the extracted layer's generation, the mark of a rebuild in progress, and the rebuild lock a rebuild's start and a live span's write take |
