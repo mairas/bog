@@ -65,7 +65,6 @@ from __future__ import annotations
 
 import fnmatch
 import re
-import shlex
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
@@ -81,11 +80,13 @@ from bog.scopes import DIR_PREFIX, REPO_PREFIX, SCOPE_RE, fold, normalize
 from bog.store.files import KINDS, Memory
 from bog.store.store import STATE_DIR, Draft, Store, StoreError
 from bog.transcripts import (
+    AGENT_TOOLS,
     CHARS_PER_TOKEN,
     CHUNK_TOKEN_BUDGET,
     Entry,
     active,
     blocks,
+    bog_call,
     chunk,
     is_boundary,
     one_line,
@@ -113,12 +114,6 @@ EXTRACTED, NOTHING, NO_SPAN, NOT_DUE, CLAIMED, PARKED, FAILED, REBUILDING = (
 NEW, DUPLICATE, SUPERSEDES, CONTRADICTS = "new", "duplicate", "supersedes", "contradicts"
 VERDICTS = (NEW, DUPLICATE, SUPERSEDES, CONTRADICTS)
 LESSON_KINDS = ("learning", "decision", "preference")
-# bog's own MCP tools, as a plugin and as a server added by hand.
-BOG_TOOLS = ("mcp__plugin_bog_bog__*", "mcp__bog__*")
-AGENT_TOOLS = ("Agent", "Task")
-# bog's plugin agents, as an Agent call's subagent_type names them.
-BOG_AGENT_PREFIX = "bog:"
-ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 # Tool output can be long; a lesson rests on its gist. Starting values for the pilot to tune.
 TOOL_RESULT_CHARS = 2_000
 AGENT_RESULT_CHARS = 4_000
@@ -221,27 +216,11 @@ class Outcome:
 # --- reading the span ---------------------------------------------------------
 
 
-def _runs_bog(command: str) -> bool:
-    """Whether a shell command's first word, after any variable assignments, is bog."""
-    try:
-        words = shlex.split(command)
-    except ValueError:
-        words = command.split()
-    program = next((w for w in words if not ENV_ASSIGNMENT_RE.match(w)), "")
-    return program == "bog" or program.endswith("/bog")
-
-
 def skipped_call(call: Entry, skip: tuple[str, ...]) -> bool:
     """A tool call that is never read, nor its result: bog's own, by its MCP
     tools, a shell command or its plugin agents, and those matching `skip`."""
-    name, inp = str(call.get("name", "")), call.get("input")
-    if any(fnmatch.fnmatchcase(name, pattern) for pattern in (*BOG_TOOLS, *skip)):
-        return True
-    fields = cast(dict[str, object], inp) if isinstance(inp, dict) else {}
-    command, agent = fields.get("command"), fields.get("subagent_type")
-    if name == "Bash" and isinstance(command, str):
-        return _runs_bog(command)
-    return name in AGENT_TOOLS and isinstance(agent, str) and agent.startswith(BOG_AGENT_PREFIX)
+    name = str(call.get("name", ""))
+    return bog_call(call) or any(fnmatch.fnmatchcase(name, pattern) for pattern in skip)
 
 
 def _ids(text: str) -> set[int]:

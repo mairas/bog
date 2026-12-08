@@ -7,9 +7,11 @@ Transcripts are only ever read.
 from __future__ import annotations
 
 import argparse
+import fnmatch
 import json
 import os
 import re
+import shlex
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
@@ -64,6 +66,12 @@ COMMAND_ARGS_RE = re.compile(r"<command-args>(.*?)</command-args>", re.S)
 REMINDER_RE = re.compile(r"<system-reminder>.*?(?:</system-reminder>|\Z)", re.S)
 # Input fields that best name a tool call's target, in order of preference.
 TARGET_KEYS = ("file_path", "notebook_path", "command", "pattern", "url", "query", "skill", "description")
+# bog's own MCP tools, as a plugin and as a server added by hand.
+BOG_TOOLS = ("mcp__plugin_bog_bog__*", "mcp__bog__*")
+AGENT_TOOLS = ("Agent", "Task")
+# bog's plugin agents, as an Agent call's subagent_type names them.
+BOG_AGENT_PREFIX = "bog:"
+ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 Entry = dict[str, object]
 Resolver = Callable[[str, str], str | None]
@@ -208,6 +216,51 @@ def result_text(block: Entry) -> str:
         parts = (_mapping(p) for p in cast(list[object], content))
         return "\n".join(_block_text(p) for p in parts if p.get("type") == "text")
     return ""
+
+
+def tool_results(entry: Entry) -> Iterator[tuple[str, Entry]]:
+    """A user entry's tool_result blocks, each with the id of the call it answers."""
+    if entry.get("type") != "user":
+        return
+    for b in blocks(entry):
+        tool_use_id = _text(b.get("tool_use_id"))
+        if b.get("type") == "tool_result" and tool_use_id is not None:
+            yield tool_use_id, b
+
+
+def results_by_call(entries: list[Entry]) -> dict[str, tuple[int, Entry, Entry]]:
+    """Every tool_result by the id of its call: position, entry and block; the first wins."""
+    found: dict[str, tuple[int, Entry, Entry]] = {}
+    for i, e in enumerate(entries):
+        for tool_use_id, b in tool_results(e):
+            found.setdefault(tool_use_id, (i, e, b))
+    return found
+
+
+def runs_bog(command: str) -> bool:
+    """Whether a shell command's first word, after any variable assignments, is bog."""
+    try:
+        words = shlex.split(command)
+    except ValueError:
+        words = command.split()
+    program = next((w for w in words if not ENV_ASSIGNMENT_RE.match(w)), "")
+    return program == "bog" or program.endswith("/bog")
+
+
+def is_bog_tool(name: str) -> bool:
+    return any(fnmatch.fnmatchcase(name, pattern) for pattern in BOG_TOOLS)
+
+
+def bog_call(call: Entry) -> bool:
+    """A tool call of bog's own: one of its MCP tools, a shell command that
+    runs it, or one of its plugin agents."""
+    name, fields = str(call.get("name", "")), _mapping(call.get("input"))
+    if is_bog_tool(name):
+        return True
+    command, agent = fields.get("command"), fields.get("subagent_type")
+    if name == "Bash" and isinstance(command, str):
+        return runs_bog(command)
+    return name in AGENT_TOOLS and isinstance(agent, str) and agent.startswith(BOG_AGENT_PREFIX)
 
 
 def is_boundary(entry: Entry) -> bool:
