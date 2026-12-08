@@ -4,6 +4,7 @@ stub `claude` on PATH that records each call and replies from a queue."""
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -17,6 +18,53 @@ import pytest
 from bog.context import GIT_LOCAL_ENV_VARS
 
 NOW = datetime(2026, 3, 10, 12, 0, tzinfo=UTC)
+
+GUARD = pytest.StashKey[Path]()
+GUARD_LOG = "calls.log"
+GUARD_SOURCE = rf"""
+import os, sys
+with open(os.path.join(os.path.dirname(__file__), "{GUARD_LOG}"), "a") as f:
+    f.write(f"{{os.environ.get('PYTEST_CURRENT_TEST')}}: {{sys.argv[1:]}} in {{os.getcwd()}}\n")
+sys.exit("claude ran outside claude_stub: the suite must not reach a real model")
+"""
+
+
+def make_guard(directory: Path) -> Path:
+    """A `claude` that logs each call into its directory and fails."""
+    script = directory / "claude"
+    script.write_text(f"#!{sys.executable}\n{GUARD_SOURCE}")
+    script.chmod(0o755)
+    return script
+
+
+def guard_calls(directory: Path) -> list[str]:
+    log = directory / GUARD_LOG
+    return log.read_text().splitlines() if log.exists() else []
+
+
+def pytest_configure(config: pytest.Config) -> None:
+    # Set on os.environ, not through monkeypatch: monkeypatch.undo() restores
+    # this PATH, so the guard stays ahead of any real `claude`.
+    guard = Path(tempfile.mkdtemp(prefix="bog-guard-"))
+    make_guard(guard)
+    os.environ["PATH"] = f"{guard}{os.pathsep}{os.environ['PATH']}"
+    config.stash[GUARD] = guard
+
+
+def pytest_sessionfinish(session: pytest.Session) -> None:
+    # bog's hooks and workers record or ignore a failed call, so a guard hit
+    # can leave every test passing; fail the run instead.
+    calls = guard_calls(session.config.stash[GUARD])
+    if calls:
+        session.exitstatus = pytest.ExitCode.TESTS_FAILED
+        writer = session.config.get_terminal_writer()
+        writer.line("claude ran outside claude_stub:", red=True)
+        for call in calls:
+            writer.line(f"  {call}")
+
+
+def pytest_unconfigure(config: pytest.Config) -> None:
+    shutil.rmtree(config.stash[GUARD], ignore_errors=True)
 
 
 @pytest.fixture(autouse=True)
