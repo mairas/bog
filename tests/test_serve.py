@@ -119,6 +119,7 @@ def test_the_api_answers_json_with_the_token(running: Running, path: str) -> Non
 
 def test_the_api_returns_the_read_model(running: Running) -> None:
     assert dig(running.request("/api/sessions").json(), "rows", 0, "session") == SESSION_A
+    assert str(dig(running.request("/api/sessions").json(), "projects")).endswith("/projects")
     assert dig(running.request(f"/api/sessions/{SESSION_A}").json(), "header", "session") == SESSION_A
     assert running.request(f"/api/memories/{running.memory_id}").json()["title"] == "Parser"
     assert dig(running.request("/api/search?q=parser").json(), "hits", 0, "id") == running.memory_id

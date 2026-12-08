@@ -263,6 +263,15 @@ def test_a_non_interactive_transcript_with_a_prompt_stays_unlisted_and_is_read_o
     assert o.feed(SESSION_A, NOW) is None
 
 
+def test_the_page_names_the_projects_directory_with_home_shortened(
+    root: Path, projects: Path, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(work))
+    assert observer(root, projects).sessions(NOW).projects == "~/projects"
+    monkeypatch.setenv("HOME", str(work / "elsewhere"))
+    assert observer(root, projects).sessions(NOW).projects == str(projects)
+
+
 def test_a_first_prompt_is_masked_and_never_store_text_withheld(root: Path, projects: Path) -> None:
     s = session(SESSION_A, cwd="/work/acme-portal")
     s.prompt(f"deploy with {GITHUB_TOKEN} for Acme")

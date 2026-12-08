@@ -231,7 +231,7 @@
 
   // --- the session list -----------------------------------------------------------------
 
-  const list = { rows: [], total: 0, etag: null, q: "", status: "loading", error: "", filter: "" };
+  const list = { rows: [], total: 0, etag: null, q: "", status: "loading", error: "", filter: "", projects: "" };
   const rowEls = new Map();
   let filterTimer = 0;
 
@@ -250,7 +250,7 @@
           rows = rows.concat(more.data.rows);
         }
         if (q !== list.filter) return;
-        Object.assign(list, { rows, total: first.data.total, etag: first.etag, q, status: "ok" });
+        Object.assign(list, { rows, total: first.data.total, etag: first.etag, q, status: "ok", projects: first.data.projects });
         renderSessions();
         renderFeedNames();
       }
@@ -327,7 +327,15 @@
     if (list.status === "filtering") return box.replaceChildren(h("div", { class: "msg" }, "Filtering…"));
     if (list.status === "error") {
       return box.replaceChildren(
-        h("div", { class: "msg" }, h("strong", { text: "Could not read the sessions." }), list.error, retryButton(retrySessions))
+        h(
+          "div",
+          { class: "msg" },
+          list.projects
+            ? h("strong", {}, "Could not read ", h("span", { class: "mono", text: list.projects }), ":")
+            : h("strong", { text: "Could not read the sessions." }),
+          list.error,
+          retryButton(retrySessions)
+        )
       );
     }
     if (!list.rows.length) {
@@ -338,9 +346,9 @@
           "div",
           { class: "msg" },
           h("strong", { text: "No sessions found." }),
-          "Claude Code transcripts are read from the projects directory, ",
-          h("span", { class: "mono", text: "~/.claude/projects" }),
-          " unless bog serve was given --projects."
+          "Claude Code transcripts are read from ",
+          h("span", { class: "mono", text: list.projects }),
+          "."
         )
       );
     }

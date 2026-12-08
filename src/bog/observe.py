@@ -168,6 +168,7 @@ class SessionPage:
     rows: tuple[SessionRow, ...]
     total: int
     offset: int
+    projects: str  # the directory read, home shortened to ~
 
 
 @dataclass(frozen=True)
@@ -371,6 +372,7 @@ class Observer:
     ) -> None:
         self.root = root
         self.projects = projects
+        self._shown_projects = _home_shortened(projects)
         self.never_store = tuple(never_store)
         self._monotonic = monotonic
         self._names: dict[str, _Named] = {}  # by path: strings, since 11,000 Paths cost tens of ms
@@ -420,7 +422,7 @@ class Observer:
         for row in page:
             if (listed := listing.get(row.session)) is not None and self._stale(listed):
                 self._counter.submit(listed.session, lambda listed=listed: self._count(listed))
-        return SessionPage(page, len(rows), offset)
+        return SessionPage(page, len(rows), offset, self._shown_projects)
 
     def sessions_version(self, now: datetime) -> str:
         listing = self._list(fresh=True)
@@ -843,6 +845,11 @@ def load(root: Path, projects: Path) -> Observer:
     from bog import config
 
     return Observer(root, projects, config.load(root / config.CONFIG_FILE).never_store)
+
+
+def _home_shortened(path: Path) -> str:
+    home = Path.home()
+    return f"~/{path.relative_to(home)}" if path.is_relative_to(home) and path != home else str(path)
 
 
 def _top_level(projects: Path) -> Iterator[tuple[str, str]]:
