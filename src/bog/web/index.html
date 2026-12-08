@@ -1,0 +1,28 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bog recall</title>
+<link rel="stylesheet" href="app.css">
+<script src="app.js" defer></script>
+</head>
+<body>
+<header>
+  <h1>bog recall</h1>
+  <input id="search" type="search" placeholder="Search memories  /" aria-label="Search memories" autocomplete="off">
+  <div class="live" id="live" role="status" hidden><span class="dot"></span><span id="livetxt"></span></div>
+</header>
+<div class="banner alert" id="alert" role="status" hidden></div>
+<main>
+  <aside class="sessions" aria-label="Sessions">
+    <div class="filter"><input id="filter" type="search" placeholder="Filter sessions" aria-label="Filter sessions" autocomplete="off"></div>
+    <div id="slist" class="scroll"></div>
+  </aside>
+  <section class="feed" id="feed" aria-label="Recall feed"></section>
+  <section class="feed" id="results" aria-label="Search results" hidden></section>
+  <aside class="panel" id="panel" aria-label="Memory" hidden></aside>
+</main>
+<div class="token" id="token" hidden><div><h2>This page needs the link bog serve printed in its terminal.</h2><p>The link carries a key that changes each time bog serve starts. Open the link from its terminal, or start it again:</p><code>bog serve</code></div></div>
+</body>
+</html>

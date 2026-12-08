@@ -163,7 +163,8 @@ def test_a_worker_done_before_the_first_batch_is_injected_there(env: Env, claude
     assert f"- bog:{gasket.id} learning, 2d: Torque the pump gasket to 12 Nm" in text
     assert ids_in(text) == {gasket.id}
     assert ledger.load(env.directory()).held() == {gasket.id}
-    [line] = env.log()
+    [ran, line] = env.log()
+    assert (ran["event"], ran["ids"]) == ("UserPromptSubmit", [])
     assert (line["event"], line["prompt_id"], line["ids"], line["session"]) == (
         "PostToolBatch",
         "p-1",
@@ -459,6 +460,50 @@ def test_a_hung_detection_leaves_the_sync_search_its_whole_budget(
 
 
 # --- the injection log --------------------------------------------------------
+
+
+def test_a_prompt_whose_recall_finds_nothing_logs_a_line_with_no_ids(env: Env) -> None:
+    env.config('[recall]\nmode = "sync"\n')
+    env.save("Log rotation", "Rotate the logs weekly")
+    assert env.hook("UserPromptSubmit", env.payload("UserPromptSubmit", prompt_id="p-1", prompt="pump gasket")) is None
+    [line] = env.log()
+    assert (line["event"], line["prompt_id"], line["ids"], line["session"]) == ("UserPromptSubmit", "p-1", [], SESSION)
+    assert isinstance(line["since_prompt_ms"], int) and isinstance(line["hook_ms"], int)
+
+
+def test_an_async_prompt_logs_that_it_ran(env: Env, spawned: list[list[str]]) -> None:
+    assert env.hook("UserPromptSubmit", env.payload("UserPromptSubmit", prompt_id="p-1", prompt="gasket")) is None
+    assert [(e["event"], e["ids"]) for e in env.log()] == [("UserPromptSubmit", [])]
+
+
+def test_a_prompt_whose_late_items_the_ledger_holds_logs_a_line_with_no_ids(env: Env, spawned: list[list[str]]) -> None:
+    gasket = env.save("Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    write(env.transcript(), tool_result("u1", f"bog:{gasket.id} learning, 2d: from a search"))
+    inbox.put(env.directory(), item(gasket, "p-1"))
+    assert env.hook("UserPromptSubmit", env.payload("UserPromptSubmit", prompt_id="p-2", prompt="next")) is None
+    assert [(e["event"], e["prompt_id"], e["ids"]) for e in env.log()] == [("UserPromptSubmit", "p-2", [])]
+
+
+def test_a_session_start_with_nothing_to_show_logs_a_line_with_no_ids(env: Env) -> None:
+    assert env.hook("SessionStart", env.payload("SessionStart", source="startup")) is None
+    [line] = env.log()
+    assert (line["event"], line["ids"], line["session"]) == ("SessionStart", [], SESSION)
+    assert isinstance(line["hook_ms"], int) and line["since_prompt_ms"] is None
+
+
+def test_a_batch_with_nothing_ready_logs_nothing(env: Env, spawned: list[list[str]]) -> None:
+    env.hook("UserPromptSubmit", env.payload("UserPromptSubmit", prompt_id="p-1", prompt="gasket"))
+    env.hook("PostToolBatch", env.payload("PostToolBatch", prompt_id="p-1"))
+    assert [e["event"] for e in env.log()] == ["UserPromptSubmit"], "only the prompt, not every batch"
+
+
+def test_a_batch_whose_items_the_ledger_holds_logs_a_line_with_no_ids(env: Env, spawned: list[list[str]]) -> None:
+    gasket = env.save("Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    write(env.transcript(), tool_result("u1", f"bog:{gasket.id}"))
+    env.hook("UserPromptSubmit", env.payload("UserPromptSubmit", prompt_id="p-1", prompt="gasket"))
+    inbox.put(env.directory(), item(gasket, "p-1"))
+    assert env.hook("PostToolBatch", env.payload("PostToolBatch", prompt_id="p-1")) is None
+    assert [(e["event"], e["ids"]) for e in env.log()] == [("UserPromptSubmit", []), ("PostToolBatch", [])]
 
 
 def test_a_failed_log_write_keeps_the_delivery(env: Env, spawned: list[list[str]]) -> None:

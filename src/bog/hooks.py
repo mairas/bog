@@ -242,13 +242,24 @@ def _deliver(
         turn.used_chars += len(text)
         _save_turn(directory, turn)
     ledger.save(directory, book)
-    if not shown:
-        return None
-    now = datetime.now(UTC)
+    _log(root, payload, event, turn, shown, started, batch)
+    return text or None
+
+
+def _log(
+    root: Path,
+    payload: Payload,
+    event: str,
+    turn: Turn,
+    shown: Sequence[int],
+    started: float,
+    batch: int | None = None,
+) -> None:
+    """An injection-log line for a recall hook's run; one that showed nothing
+    has no ids, so a run that delivered nothing differs from one that never ran."""
     since = round((time.time() - turn.submitted) * MS_PER_S)
     session = cast(str, payload["session_id"])
-    injection_log.append(root, now, session, turn.prompt_id, event, shown, _ms(started), since, batch)
-    return text
+    injection_log.append(root, datetime.now(UTC), session, turn.prompt_id, event, shown, _ms(started), since, batch)
 
 
 def _load_settings(root: Path) -> Config:
@@ -479,11 +490,11 @@ def session_start(root: Path, payload: Payload, plugin_root: Path | None) -> dic
     if not unwritten_fork:
         with Store(root, settings.never_store) as store:
             text = starting(store, context, now, held=book.held())
-    if text:
-        ids = [int(m) for m in ledger.ID_RE.findall(text.encode())]
+    ids = [int(m) for m in ledger.ID_RE.findall(text.encode())]
+    if ids:
         book.deliver(ids, ledger.size(transcript))
         ledger.save(directory, book)
-        injection_log.append(root, now, session, _text(payload, "prompt_id"), SESSION_START, ids, _ms(started))
+    injection_log.append(root, now, session, _text(payload, "prompt_id"), SESSION_START, ids, _ms(started))
 
     if plugin_root is not None:
         # The ledger already records the delivery, so a failed write must not cost the output.
@@ -570,6 +581,7 @@ def user_prompt_submit(root: Path, payload: Payload) -> dict[str, object] | None
             if item is not None:
                 candidates += item.memories
     if not candidates:
+        _log(root, payload, USER_PROMPT_SUBMIT, turn, (), started)
         return None
     text = _deliver(root, directory, payload, USER_PROMPT_SUBMIT, turn, candidates, started)
     return _output(USER_PROMPT_SUBMIT, text)

@@ -34,7 +34,6 @@ from typing import cast
 
 from bog.extract import (
     AGENT_RESULT_CHARS,
-    AGENT_TOOLS,
     ID_RE,
     TOOL_RESULT_CHARS,
     Item,
@@ -47,7 +46,7 @@ from bog.mask import scrub
 from bog.provenance import SESSION, TOOL, USER, Cited
 from bog.scopes import DIR_PREFIX, SCOPE_RE, normalize, shapes
 from bog.state import safe_name
-from bog.transcripts import parse_time, strip_reminders
+from bog.transcripts import AGENT_TOOLS, parse_time, strip_reminders
 
 ROLES = {"user": Cited(USER), "assistant": Cited(SESSION), "tool": Cited(TOOL)}
 SESSION_KEYS = ("session", "scope", "entries")

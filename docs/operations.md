@@ -70,7 +70,7 @@ Everything is under one root, `~/.bog` (`Path.home() / ".bog"`, so it follows `$
 | `state/pause.json` | When set, the time until which background work is paused after a quota, auth, unavailable or timeout abort. | `failures.py` |
 | `state/prompts.jsonl` | The hash of each prompt version the first time it was used. | `prompts/__init__.py` |
 | `state/sessions/<session id>/` | Per-session working state: the ledger of memory ids the session holds (`ledger.json`), the current turn, the detected scopes, the recall inbox (`ready/`, `claimed/`), registered workers (`workers/`). Nothing in bog removes these directories. | `state.py`, `ledger.py`, `hooks.py`, `inbox.py`, `spawn.py` |
-| `log/injections.jsonl` | Every block a hook injected, with the memory ids. | `injection_log.py` |
+| `log/injections.jsonl` | Every block a hook injected, with the memory ids; a session start or prompt that injected nothing, with none. | `injection_log.py` |
 | `log/failures.jsonl` | Every failure recorded, outstanding or not. | `failures.py` |
 | `log/sweep.jsonl` | Each session the sweep handled and the outcome. | `sweep.py` |
 | `log/worker.log`, `log/sweep.log` | The stderr of the detached recall workers and sweeps. | `hooks.py`, `spawn.py` |
@@ -114,6 +114,8 @@ tail -n 20 ~/.bog/log/failures.jsonl
 A quota, auth, unavailable or timeout abort pauses the background recall workers and the sweep until `until` in `~/.bog/state/pause.json`; injection at session start goes on. A detached worker's crash output, if any, is in `log/worker.log` or `log/sweep.log`.
 
 A session the sweep failed on five times is parked until its transcript grows; `bog status` lists it with its last error.
+
+To watch recall and capture as they happen, `bog serve` prints a link to a read-only page on `127.0.0.1` (port 26400 unless `--port` says otherwise) and opens it. The page needs that link: its key changes each time the server starts, so after a restart an open tab asks for the new one. A port already in use is an error, not a fallback; `--port 0` takes any free port. The first load of the session list reads the opening lines of every transcript and can take a few seconds; the counts on each row fill in as their transcripts are read. Ctrl-C stops it.
 
 ## Importing memories once
 

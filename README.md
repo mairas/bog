@@ -43,9 +43,19 @@ Restart Claude Code after either. At each session start the plugin's version is 
 - **At session start** the session gets its repo's open checkpoints, the memories that match its scopes and its repo's recent session summaries, within 9,000 characters.
 - **At each prompt**, in the default worker mode, a background worker runs the recall pipeline, model calls included, without delaying the prompt. What it finds is injected at the main agent's next tool boundary, or at the next prompt if the turn has ended. In sync mode the prompt hook searches the store itself, without a model, and injects before the model sees the prompt.
 - A memory the session already holds is not injected again: what bog delivered, and every `bog:<id>` in the session's transcript since its last compaction or `/clear`.
-- Every injection is logged to `~/.bog/log/injections.jsonl`.
+- Every injection is logged to `~/.bog/log/injections.jsonl`, and so is a session start or prompt that injected nothing, with no ids.
 
 Hooks do nothing in bog's own background calls (`BOG_WORKER=1`) or under an Agent SDK `CLAUDE_CODE_ENTRYPOINT` (`sdk-*`); every other entrypoint gets them.
+
+## Watching recall
+
+```sh
+bog serve
+```
+
+opens a read-only page on `127.0.0.1` that lists every interactive session, most recently active first, and shows one session's feed: what auto-recall injected at session start, at each prompt and after tool batches; what the session and its subagents asked for with `search`, `get` and `bog transcripts`; and the memories captured from it, saved, extracted or summarized. Every subagent run is listed, with "no recall" when it made none. A memory's id opens its body, scopes, provenance, chain and the sessions auto-recall delivered it to; the search box searches current memories. The feed follows a running session.
+
+The link it prints carries a key that changes at each start; a tab left open shows a page asking for the new link. `--port` picks the port (default 26400, `0` for any free one), `--no-browser` only prints the link, and `--projects` reads transcripts from another directory than `~/.claude/projects`. It writes nothing but the index cache every reader refreshes.
 
 ## Session summaries
 

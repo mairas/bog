@@ -6,14 +6,20 @@ import argparse
 import json
 import os
 import stat
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
+from bog import cli, render
 from bog import transcripts as t
+from bog.store import files
+from bog.store.files import Memory
 from tests.conftest import NOW
+from tests.eval.builder import T as BuiltT
+from tests.test_mask import GITHUB_TOKEN
 
 QUIET = timedelta(minutes=30)
 
@@ -422,6 +428,54 @@ def test_scanning_stops_at_a_non_interactive_entrypoint(work: Path, entrypoint: 
     assert (t.scan(path, rest).entrypoint, len(list(rest))) == (entrypoint, 1)
 
 
+def test_the_head_scan_names_a_session_from_its_opening_lines(work: Path) -> None:
+    s = T(cwd="/work/beta", branch="feat/x")
+    s.user("first question", ts(50))
+    s.text(ts(49), "x" * 5000)
+    s.user("second question", ts(48))
+    path = write_session(work, "p", "s", s)
+    info = t.scan_head(path, first=256)
+    assert (info.entrypoint, info.cwd, info.branch, info.first_prompt, info.first_message_at) == (
+        "cli",
+        "/work/beta",
+        "feat/x",
+        "first question",
+        ts(50),
+    )
+    assert info.last_message_at == ts(50), "only the opening lines were read"
+
+
+def test_the_head_scan_reads_further_until_the_first_prompt(work: Path) -> None:
+    s = T()
+    s.tool_result(ts(51), "y" * 3000)
+    s.user("the prompt", ts(50))
+    path = write_session(work, "p", "s", s)
+    assert t.scan_head(path, first=256).first_prompt == "the prompt"
+    assert t.scan_head(path, first=256, limit=1024).first_prompt is None
+
+
+def test_the_head_scan_stops_at_a_non_interactive_entrypoint(work: Path) -> None:
+    path = write_session(work, "p", "s", quiet_session(entrypoint="sdk-cli"))
+    assert t.scan_head(path).entrypoint == "sdk-cli"
+
+
+def test_the_head_scan_skips_a_line_still_being_written(work: Path) -> None:
+    path = work / "s.jsonl"
+    entry = json.dumps({"type": "user", "entrypoint": "cli", "timestamp": ts(5), "message": {"content": "hi"}})
+    path.write_text('{"type": "user", "entrypoint": "cli", "mess')
+    assert t.scan_head(path).entrypoint is None
+    path.write_text(entry + "\n")
+    assert t.scan_head(path).first_prompt == "hi"
+
+
+def test_a_session_names_its_transcript_by_id_or_by_path(work: Path) -> None:
+    path = write_session(work, "p", "s1", quiet_session())
+    assert t.transcript_of("s1", work) == path
+    assert t.transcript_of(str(path), work / "elsewhere") == path
+    assert t.transcript_of("s*", work) is None
+    assert t.transcript_of("s2", work) is None
+
+
 @pytest.mark.parametrize(
     ("entrypoint", "interactive"),
     [("cli", True), ("claude-desktop", True), ("sdk-cli", False), ("sdk-ts", False), ("mcp", False), (None, False)],
@@ -733,3 +787,387 @@ def test_a_compaction_names_the_entries_it_preserves() -> None:
     assert t.is_boundary(boundary) and not t.is_boundary(linked("x", None))
     assert t.preserved(boundary) == {"h", "m", "z"}
     assert t.preserved(linked("b2", None, "system", subtype="compact_boundary")) == set()
+
+
+# --- bog's own calls ----------------------------------------------------------
+#
+# Shapes as Claude Code writes them: an MCP result is a list of text blocks,
+# with `is_error` set on a failed call and the error as a string; a Bash
+# result is a string of the command's output. `api-request-blob` entries,
+# without uuid or timestamp, repeat calls and results. A subagent writes
+# `<session>/subagents/agent-<id>.jsonl` beside `agent-<id>.meta.json`, whose
+# `toolUseId` is the parent's Agent call; a fork's transcript opens with a
+# `fork-context-ref` entry that has no timestamp.
+
+MCP = "mcp__plugin_bog_bog__"
+CALL_SESSION = "11111111-2222-4333-8444-555555555555"
+
+
+def stored(memory_id: int, when: datetime = NOW, body: str = "", superseded_by: int | None = None) -> Memory:
+    return Memory(
+        id=memory_id,
+        kind="learning",
+        title=f"Title {memory_id}",
+        summary=f"Summary of {memory_id}",
+        created=when - timedelta(days=2),
+        written_at=when - timedelta(days=2),
+        source={"type": "explicit"},
+        superseded_by=superseded_by,
+        body=body,
+    )
+
+
+def mcp_result(text: str) -> list[object]:
+    return [{"type": "text", "text": text}]
+
+
+def search_output(*memories: Memory) -> str:
+    return render.recall_block(memories, NOW)
+
+
+def calls_of(path: Path) -> list[t.BogCall]:
+    found = t.TranscriptCalls(path)
+    found.update()
+    return found.calls
+
+
+def blob(entry: t.Entry) -> t.Entry:
+    """An api-request-blob copy of an entry's message."""
+    return {"type": "api-request-blob", "hash": "h", "sessionId": CALL_SESSION, "message": entry["message"]}
+
+
+def test_a_search_recalls_the_ids_opening_its_lines_not_those_its_summaries_cite(work: Path) -> None:
+    s = BuiltT(session=CALL_SESSION)
+    s.prompt("what do we know")
+    tid = s.call(MCP + "search", query="parser bug")
+    cited = replace(stored(12), summary="Replaces bog:13, see bog:14")
+    s.result(tid, mcp_result(search_output(stored(11), cited)))
+    [call] = calls_of(s.write(work / "s.jsonl"))
+    assert (call.action, call.argument, call.ids, call.pending, call.error) == (
+        "search",
+        "parser bug",
+        (11, 12),
+        False,
+        False,
+    )
+    assert call.at == s.entries[1]["timestamp"] and call.tool_use_id == tid
+
+
+def test_a_get_recalls_only_its_own_id(work: Path) -> None:
+    s = BuiltT()
+    tid = s.call(MCP + "get", id="21")
+    memory = stored(21, body="Builds on bog:23.")
+    s.result(tid, mcp_result(render.detail(memory, NOW, 22)))
+    s.result(s.call(MCP + "get", id=24), mcp_result(render.detail(stored(24), NOW, None)))
+    first, second = calls_of(s.write(work / "s.jsonl"))
+    assert (first.action, first.argument, first.ids) == ("get", "21", (21,))
+    assert (second.argument, second.ids) == ("24", (24,))
+
+
+def test_a_failed_get_or_save_recalls_nothing(work: Path) -> None:
+    s = BuiltT()
+    s.result(s.call(MCP + "get", id=99), "Error executing tool get: no memory bog:99", is_error=True)
+    s.result(s.call(MCP + "save", kind="learning"), "Error executing tool save: title missing", is_error=True)
+    get, save = calls_of(s.write(work / "s.jsonl"))
+    assert (get.ids, get.error, get.pending) == ((), True, False)
+    assert (save.action, save.ids, save.error) == ("save", (), True)
+
+
+def test_a_save_names_the_memory_it_wrote(work: Path) -> None:
+    s = BuiltT()
+    s.result(s.call(MCP + "save", kind="learning", title="T", summary="S"), mcp_result("bog:31 supersedes bog:30"))
+    [call] = calls_of(s.write(work / "s.jsonl"))
+    assert (call.action, call.ids) == ("save", (31,))
+
+
+def cli_search_output(*memories: Memory) -> str:
+    return "\n".join(cli.line(m) for m in memories) + "\n"
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bog search parser bug",
+        "bog search parser bug | head -20",
+        "cd /work/alpha && bog search parser bug 2>&1",
+        "BOG_X=1 ~/.local/bin/bog --root /tmp/r search parser bug --limit 5",
+    ],
+)
+def test_a_bash_search_recalls_the_ids_opening_its_lines(work: Path, command: str) -> None:
+    s = BuiltT()
+    cited = replace(stored(42), summary="see bog:43")
+    s.result(s.call("Bash", command=command), cli_search_output(stored(41), cited))
+    [call] = calls_of(s.write(work / "s.jsonl"))
+    assert (call.action, call.argument, call.ids) == ("search", "parser bug", (41, 42))
+
+
+def test_a_bash_get_recalls_its_id_only_when_the_file_was_printed(work: Path) -> None:
+    s = BuiltT()
+    s.result(s.call("Bash", command="bog get 51"), files.render(stored(51, body="see bog:52")))
+    s.result(s.call("Bash", command="bog get 53 | head -5"), "bog: no memory bog:53")
+    s.result(s.call("Bash", command="bog get 54"), "bog: no memory bog:54", is_error=True)
+    found, piped, failed = calls_of(s.write(work / "s.jsonl"))
+    assert (found.action, found.argument, found.ids) == ("get", "51", (51,))
+    assert (piped.ids, failed.ids, failed.error) == ((), (), True)
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "bog list",
+        "bog list --kind learning",
+        "grep -rn 'bog search' src",
+        "echo bog search x",
+        "cat > notes.md <<'EOF'\nbog search inside a heredoc\nbog get 5\nEOF\nwc -l notes.md",
+        "gh pr edit 3 --body \"$(cat <<'EOF'\nRun `bog search x`\nEOF\n)\"",
+    ],
+)
+def test_a_bash_command_that_runs_no_bog_recall_is_not_listed(work: Path, command: str) -> None:
+    s = BuiltT()
+    s.result(s.call("Bash", command=command), "bog:7  2026-01-01  learning  x\n    y\n")
+    assert calls_of(s.write(work / "s.jsonl")) == []
+
+
+def test_other_tools_are_not_listed(work: Path) -> None:
+    s = BuiltT()
+    s.result(s.call("mcp__notes__search", query="x"), mcp_result(search_output(stored(1))))
+    s.result(s.call("Grep", pattern="bog"), "bog:1")
+    s.result(s.call(MCP + "unknown", query="x"), "x")
+    assert calls_of(s.write(work / "s.jsonl")) == []
+
+
+def test_a_transcript_lookup_has_its_subcommand_and_masked_argument_and_no_ids(work: Path) -> None:
+    token = GITHUB_TOKEN
+    s = BuiltT()
+    s.result(s.call("Bash", command=f"bog transcripts condense /tmp/{token}.jsonl --out-dir /tmp/o"), "bog:9 x")
+    s.result(s.call("Bash", command='bog transcripts search "parser bug" --since 2026-03-01'), "bog:9 x")
+    condense, search = calls_of(s.write(work / "s.jsonl"))
+    assert condense.action == "transcripts" and condense.ids == ()
+    assert condense.argument.startswith("condense /tmp/") and token not in condense.argument
+    assert (search.action, search.argument, search.ids) == ("transcripts", "search parser bug", ())
+
+
+def test_a_call_without_a_result_is_pending(work: Path) -> None:
+    s = BuiltT()
+    s.call(MCP + "search", query="x")
+    [call] = calls_of(s.write(work / "s.jsonl"))
+    assert (call.pending, call.ids) == (True, ())
+
+
+def test_an_entry_written_twice_api_request_blobs_and_a_second_result_count_once(work: Path) -> None:
+    s = BuiltT()
+    tid = s.call(MCP + "search", query="x")
+    call_entry = s.entries[-1]
+    result_entry = s.result(tid, mcp_result(search_output(stored(1))))
+    s.entries += [dict(call_entry), blob(call_entry), blob(result_entry)]
+    s.result(tid, mcp_result(search_output(stored(2))))  # a later result for the same call: the first wins
+    [call] = calls_of(s.write(work / "s.jsonl"))
+    assert call.ids == (1,)
+
+
+def test_a_line_written_in_two_parts_is_read_once_complete(work: Path) -> None:
+    s = BuiltT()
+    s.result(s.call(MCP + "get", id=1), mcp_result(render.detail(stored(1), NOW, None)))
+    tid = s.call(MCP + "search", query="later")
+    path = s.write(work / "s.jsonl")
+    tail = json.dumps(s.result(tid, mcp_result(search_output(stored(2))))) + "\n"
+    found = t.TranscriptCalls(path)
+    with path.open("a") as f:
+        f.write(tail[:40])
+    found.update()
+    assert [c.pending for c in found.calls] == [False, True]
+    assert found.offset == path.stat().st_size - 40
+    with path.open("a") as f:
+        f.write(tail[40:])
+    found.update()
+    assert [(c.pending, c.ids) for c in found.calls] == [(False, (1,)), (False, (2,))]
+
+
+def test_reading_from_a_saved_offset_gives_what_a_full_read_gives(work: Path) -> None:
+    s = BuiltT()
+    s.result(s.call(MCP + "search", query="one"), mcp_result(search_output(stored(1))))
+    tid = s.call(MCP + "get", id=2)
+    path = s.write(work / "s.jsonl")
+    found = t.TranscriptCalls(path)
+    found.update()
+    s.result(tid, mcp_result(render.detail(stored(2), NOW, None)))
+    s.result(s.call("Bash", command="bog search two"), cli_search_output(stored(3)))
+    s.write(path)
+    found.update()
+    assert found.calls == calls_of(path)
+    assert (found.first_at, found.last_at) == (s.entries[0]["timestamp"], s.entries[-1]["timestamp"])
+
+
+def test_bytes_fed_by_the_caller_are_parsed_up_to_the_last_newline(work: Path) -> None:
+    s = BuiltT()
+    s.result(s.call(MCP + "get", id=1), mcp_result(render.detail(stored(1), NOW, None)))
+    data = s.write(work / "s.jsonl").read_bytes()
+    found = t.TranscriptCalls(work / "s.jsonl")
+    assert found.feed(data[:-3]) == data[:-3].rindex(b"\n") + 1
+    assert found.calls[0].pending
+    assert found.feed(data[found.offset :]) == len(data) - data[:-3].rindex(b"\n") - 1
+    assert found.calls[0].ids == (1,) and found.offset == len(data)
+
+
+def test_an_unreadable_line_leaves_the_earlier_recalls(work: Path) -> None:
+    s = BuiltT()
+    s.result(s.call(MCP + "get", id=1), mcp_result(render.detail(stored(1), NOW, None)))
+    path = s.write(work / "s.jsonl")
+    with path.open("a") as f:
+        f.write('{"type": "assistant", "message": \n{"truncat')
+    assert [c.ids for c in calls_of(path)] == [(1,)]
+
+
+# --- subagent runs --------------------------------------------------------------
+
+
+def write_meta(path: Path, **fields: object) -> None:
+    path.write_text(json.dumps(fields))
+
+
+def subagent(
+    session_dir: Path, agent_id: str, start: datetime, meta: Mapping[str, object] | None, fork: bool = False
+) -> BuiltT:
+    """A subagent transcript builder; its meta file is written now when given."""
+    run = BuiltT(session=CALL_SESSION, start=start)
+    # Real uuids and call ids are unique across a session's transcripts; the builder's restart at 1.
+    run.n = run.tools = 1000 * int(agent_id[1:])
+    if fork:
+        run.entries.append(
+            {"type": "fork-context-ref", "agentId": agent_id, "parentSessionId": CALL_SESSION, "parentLastUuid": "e1"}
+        )
+    run.prompt("the task")
+    (session_dir / "subagents").mkdir(parents=True, exist_ok=True)
+    if meta is not None:
+        write_meta(session_dir / "subagents" / f"agent-{agent_id}.meta.json", **meta)
+    return run
+
+
+def session_files(work: Path) -> tuple[BuiltT, Path, Path]:
+    main = BuiltT(session=CALL_SESSION)
+    main.prompt("look it up")
+    path = work / "proj" / f"{CALL_SESSION}.jsonl"
+    return main, path, work / "proj" / CALL_SESSION
+
+
+def session_calls(path: Path) -> t.SessionCalls:
+    found = t.SessionCalls(path)
+    found.update()
+    return found
+
+
+def test_subagent_runs_are_listed_with_or_without_recalls(work: Path) -> None:
+    main, path, directory = session_files(work)
+    launch = main.call("Agent", description="Find memories", subagent_type="bog:bog-recall", prompt="p")
+    main.call("Agent", description="Review", subagent_type="general-purpose", prompt="p")
+    main.write(path)
+    meta = {"agentType": "bog:bog-recall", "description": "Find memories", "toolUseId": launch, "finished": True}
+    recall = subagent(directory, "a1", main.clock, meta)
+    recall.result(recall.call(MCP + "search", query="x"), mcp_result(search_output(stored(5))))
+    recall.write(directory / "subagents" / "agent-a1.jsonl")
+    plain = subagent(
+        directory, "a2", main.clock + timedelta(minutes=1), {"agentType": "general-purpose", "description": "Review"}
+    )
+    plain.text("done")
+    plain.write(directory / "subagents" / "agent-a2.jsonl")
+    found = session_calls(path)
+    assert found.main.calls == []
+    first, second = found.runs
+    assert (first.agent_id, first.agent_type, first.description, first.finished) == (
+        "a1",
+        "bog:bog-recall",
+        "Find memories",
+        True,
+    )
+    assert [c.ids for c in first.calls.calls] == [(5,)]
+    assert first.launched_at == main.entries[1]["timestamp"]
+    assert (first.started, first.ended) == (first.launched_at, recall.entries[-1]["timestamp"])
+    assert (second.agent_type, second.calls.calls, second.finished, second.launched_at) == (
+        "general-purpose",
+        [],
+        False,
+        None,
+    )
+    assert second.started == plain.entries[0]["timestamp"]
+
+
+def test_a_subagent_without_a_meta_file_is_of_unknown_type(work: Path) -> None:
+    main, path, directory = session_files(work)
+    main.write(path)
+    run = subagent(directory, "a3", main.clock, None)
+    run.write(directory / "subagents" / "agent-a3.jsonl")
+    [found] = session_calls(path).runs
+    assert (found.agent_id, found.agent_type, found.description) == ("a3", None, None)
+
+
+def test_a_fork_spans_from_its_first_timestamped_entry_and_skips_repeated_parent_entries(work: Path) -> None:
+    main, path, directory = session_files(work)
+    main.result(main.call(MCP + "get", id=1), mcp_result(render.detail(stored(1), NOW, None)))
+    main.write(path)
+    fork = subagent(
+        directory, "a4", main.clock + timedelta(minutes=1), {"agentType": "fork", "isFork": True}, fork=True
+    )
+    fork.entries[1:1] = [dict(main.entries[1]), dict(main.entries[2])]
+    fork.write(directory / "subagents" / "agent-a4.jsonl")
+    [run] = session_calls(path).runs
+    assert run.calls.calls == []
+    assert run.started == fork.entries[3]["timestamp"]
+
+
+def test_a_nested_subagent_is_its_own_run(work: Path) -> None:
+    main, path, directory = session_files(work)
+    main.write(path)
+    outer = subagent(directory, "a5", main.clock, {"agentType": "general-purpose", "description": "Outer"})
+    inner_launch = outer.call("Agent", description="Inner", subagent_type="bog:bog-recall", prompt="p")
+    outer.write(directory / "subagents" / "agent-a5.jsonl")
+    meta = {
+        "agentType": "bog:bog-recall",
+        "description": "Inner",
+        "toolUseId": inner_launch,
+        "parentAgentId": "a5",
+        "spawnDepth": 2,
+    }
+    inner = subagent(directory, "a6", outer.clock, meta)
+    inner.result(inner.call(MCP + "get", id=8), mcp_result(render.detail(stored(8), NOW, None)))
+    inner.write(directory / "subagents" / "agent-a6.jsonl")
+    outer_run, inner_run = session_calls(path).runs
+    assert (outer_run.agent_id, inner_run.agent_id) == ("a5", "a6")
+    assert inner_run.launched_at == outer.entries[-1]["timestamp"]
+    assert [c.ids for c in inner_run.calls.calls] == [(8,)]
+
+
+def test_an_unfinished_run_is_running_only_while_its_transcript_is_fresh(work: Path) -> None:
+    main, path, directory = session_files(work)
+    main.write(path)
+    run = subagent(directory, "a7", main.clock, {"agentType": "general-purpose", "description": "Long"})
+    run_path = run.write(directory / "subagents" / "agent-a7.jsonl")
+    now = NOW
+    stale = (now - timedelta(minutes=10)).timestamp()
+    os.utime(run_path, (stale, stale))
+    os.utime(path, (stale, stale))
+    found = session_calls(path)
+    assert not found.runs[0].running(now)
+    fresh = (now - timedelta(minutes=1)).timestamp()
+    os.utime(run_path, (fresh, fresh))
+    found.update()
+    assert found.runs[0].running(now)
+    write_meta(directory / "subagents" / "agent-a7.meta.json", agentType="general-purpose", finished=True)
+    found.update()
+    assert not found.runs[0].running(now) and found.runs[0].finished
+
+
+def test_a_run_appearing_later_is_added_and_existing_runs_are_read_from_their_offset(work: Path) -> None:
+    main, path, directory = session_files(work)
+    main.write(path)
+    first = subagent(directory, "a8", main.clock, {"agentType": "general-purpose"})
+    tid = first.call(MCP + "search", query="x")
+    first_path = first.write(directory / "subagents" / "agent-a8.jsonl")
+    found = session_calls(path)
+    assert [c.pending for c in found.runs[0].calls.calls] == [True]
+    first.result(tid, mcp_result(search_output(stored(3))))
+    first.write(first_path)
+    later = subagent(directory, "a9", first.clock, {"agentType": "general-purpose"})
+    later.write(directory / "subagents" / "agent-a9.jsonl")
+    found.update()
+    assert [r.agent_id for r in found.runs] == ["a8", "a9"]
+    assert found.runs[0].calls.calls[0].ids == (3,)

@@ -212,19 +212,6 @@ def _segments(entries: list[Entry]) -> tuple[list[Segment], list[int]]:
     return segments, segment_at
 
 
-def _results(entries: list[Entry]) -> dict[str, tuple[int, Entry, Entry]]:
-    """Every tool_result by its tool_use_id: position, entry and block."""
-    found: dict[str, tuple[int, Entry, Entry]] = {}
-    for i, e in enumerate(entries):
-        if e.get("type") != "user":
-            continue
-        for b in t.blocks(e):
-            tool_use_id = text_of(b.get("tool_use_id"))
-            if b.get("type") == "tool_result" and tool_use_id not in found:
-                found[tool_use_id] = (i, e, b)
-    return found
-
-
 def _message_id(entry: Entry) -> str | None:
     found = obj(entry.get("message")).get("id")
     return found if isinstance(found, str) and found else None
@@ -272,7 +259,7 @@ def build_session(path: t.StrPath, entries: list[Entry], resolve: t.Resolver = t
     path = Path(path)
     info = t.scan(path, entries)
     segments, segment_at = _segments(entries)
-    results = _results(entries)
+    results = t.results_by_call(entries)
     prompts = [(i, text) for i, e in enumerate(entries) if (text := t.prompt_text(e)) is not None]
     turns: list[Turn] = []
     lead = 0

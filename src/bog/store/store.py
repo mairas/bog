@@ -32,6 +32,7 @@ from dataclasses import dataclass, field, fields, replace
 from datetime import datetime
 from pathlib import Path
 from types import TracebackType
+from typing import Literal
 
 from bog.mask import scrub
 from bog.scopes import DIR_PREFIX, SCOPE_RE, ScopeError, fold, normalize, project_scope, shapes
@@ -91,6 +92,26 @@ class Changes:
     tags: tuple[str, ...] | None = None
     status: str | None = None
     created: datetime | None = None  # valid time; None is the save time
+
+
+@dataclass(frozen=True)
+class Stored:
+    """A memory as the store holds it now."""
+
+    memory: Memory
+    status: Literal["current", "superseded", "retired"]
+
+
+@dataclass(frozen=True)
+class Version:
+    """Changes whenever a memory is written, marked, edited, removed or
+    retired: the index's newest file time and file count after a reconcile,
+    and the newest time of `retired/` and its kind directories, which a move
+    into them changes though the moved file keeps its own."""
+
+    newest_ns: int
+    files: int
+    retired_ns: int
 
 
 @dataclass(frozen=True)
@@ -161,15 +182,28 @@ class Store:
             os.close(fd)
 
     # Reading
+    #
+    # Each read reconciles the index first. The reads given `reconcile=False`
+    # skip that, for a caller that reconciled once and reads several times.
+
+    def reconcile(self) -> None:
+        self.index.reconcile()
 
     def get(self, memory_id: int) -> Memory | None:
         self.index.reconcile()
         return self.index.get(memory_id)
 
     def search(
-        self, query: str, at: datetime | None = None, limit: int = SEARCH_LIMIT, hide: Collection[int] = ()
+        self,
+        query: str,
+        at: datetime | None = None,
+        limit: int = SEARCH_LIMIT,
+        hide: Collection[int] = (),
+        *,
+        reconcile: bool = True,
     ) -> list[Hit]:
-        self.index.reconcile()
+        if reconcile:
+            self.index.reconcile()
         return self.index.search(query, at, limit, hide)
 
     def ranks(self, query: str, at: datetime | None = None, limit: int = SEARCH_LIMIT) -> dict[int, float]:
@@ -189,6 +223,108 @@ class Store:
         """The current end of a memory's chain; StoreError when it has none."""
         self.index.reconcile()
         return self._head(memory_id)
+
+    def many(self, memory_ids: Iterable[int], *, reconcile: bool = True) -> dict[int, Stored]:
+        """The memories of these ids, indexed or retired; an id the store
+        holds neither way is left out."""
+        if reconcile:
+            self.index.reconcile()
+        wanted = set(memory_ids)
+        found = {i: self._stored(m, current) for i, (m, current) in self.index.many(wanted).items()}
+        for memory_id in wanted - found.keys():
+            if (memory := self.retired_memory(memory_id)) is not None:
+                found[memory_id] = Stored(memory, "retired")
+        return found
+
+    def chain(self, memory_id: int, *, reconcile: bool = True) -> list[Stored]:
+        """Every memory a memory's supersession chain holds, oldest first,
+        retired ones included: forward as `head` walks, raising on a loop,
+        and back through each member's `supersedes` and the memories whose
+        file names it as their successor. Empty for an unknown id; a
+        successor that does not exist ends the chain."""
+        if reconcile:
+            self.index.reconcile()
+        start = self._one(memory_id)
+        if start is None:
+            return []
+        found = {start.memory.id: start}
+        memory = start.memory
+        while True:
+            successor_id = memory.superseded_by
+            if successor_id is None:
+                successor_id = self.index.superseder(memory.id)
+            if successor_id is None or (successor := self._one(successor_id)) is None:
+                break
+            if successor_id in found:
+                raise StoreError(f"the supersession chain of bog:{memory_id} loops")
+            found[successor_id] = successor
+            memory = successor.memory
+        behind = list(found.values())
+        while behind:
+            memory = behind.pop().memory
+            earlier = [self._one(i) for i in memory.supersedes]
+            earlier += [self._one(m.id) for m in self.index.marked_superseded_by(memory.id)]
+            for stored in earlier:
+                if stored is not None and stored.memory.id not in found:
+                    found[stored.memory.id] = stored
+                    behind.append(stored)
+        return sorted(found.values(), key=lambda s: (s.memory.created, s.memory.id))
+
+    def captured(
+        self, session: str, *, reconcile: bool = True, retired: Iterable[Memory] | None = None
+    ) -> list[Stored]:
+        """The memories whose `source.session` is this session, extracted
+        lessons and summaries, retired ones included, oldest first. A caller
+        that keeps `retired_memories` gives them, sparing a scan of `retired/`."""
+        if reconcile:
+            self.index.reconcile()
+        retired = self.retired_memories() if retired is None else retired
+        found = [self._stored(m, current) for m, current in self.index.captured(session)]
+        found += [Stored(m, "retired") for m in retired if m.source.get("session") == session]
+        return sorted(found, key=lambda s: (s.memory.created, s.memory.id))
+
+    def captured_counts(self, *, reconcile: bool = True, retired: Iterable[Memory] | None = None) -> dict[str, int]:
+        """How many memories each session's captures hold, as `captured` counts them."""
+        if reconcile:
+            self.index.reconcile()
+        counts = self.index.captured_counts()
+        for memory in self.retired_memories() if retired is None else retired:
+            if isinstance(session := memory.source.get("session"), str):
+                counts[session] = counts.get(session, 0) + 1
+        return counts
+
+    def version(self, *, reconcile: bool = True) -> Version:
+        if reconcile:
+            self.index.reconcile()
+        newest_ns, files = self.index.version()
+        retired = self.root / RETIRED_DIR
+        retired_ns = 0
+        for directory in (retired, *retired.glob("*/")):
+            try:
+                retired_ns = max(retired_ns, directory.stat().st_mtime_ns)
+            except FileNotFoundError:
+                continue
+        return Version(newest_ns, files, retired_ns)
+
+    def retired_memory(self, memory_id: int) -> Memory | None:
+        """A memory a rebuild retired; None when no readable retired file holds it."""
+        for path in self._retired_paths(memory_id):
+            memory = _read(path)
+            if memory is not None and memory.id == memory_id:
+                return memory
+        return None
+
+    def retired_memories(self) -> list[Memory]:
+        """Every readable retired memory, by id."""
+        found = (_read(p) for p in (self.root / RETIRED_DIR).glob("*/*.md") if not p.name.startswith("."))
+        return sorted((m for m in found if m is not None), key=lambda m: m.id)
+
+    def _one(self, memory_id: int) -> Stored | None:
+        return self.many([memory_id], reconcile=False).get(memory_id)
+
+    @staticmethod
+    def _stored(memory: Memory, current: bool) -> Stored:
+        return Stored(memory, "current" if current else "superseded")
 
     def status(self) -> Status:
         self.index.reconcile()
@@ -462,10 +598,14 @@ class Store:
             memory = successor
 
     def _retired(self, memory_id: int) -> bool:
-        return any(
-            p.name == f"{memory_id}.md" or p.name.startswith(f"{memory_id}-")
+        return bool(self._retired_paths(memory_id))
+
+    def _retired_paths(self, memory_id: int) -> list[Path]:
+        return [
+            p
             for p in (self.root / RETIRED_DIR).glob(f"*/{memory_id}*.md")
-        )
+            if p.name == f"{memory_id}.md" or p.name.startswith(f"{memory_id}-")
+        ]
 
     def _mark_superseded(self, memory_id: int, by: int | None, at: datetime) -> None:
         """Set the supersession fields on the file as it is now, so a hand
@@ -509,3 +649,10 @@ class Store:
         if not text.isascii() or not text.isdigit():
             raise StoreError(f"{counter} does not hold a number: {text!r}")
         return int(text)
+
+
+def _read(path: Path) -> Memory | None:
+    try:
+        return parse(path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, MemoryFileError):
+        return None

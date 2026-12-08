@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import glob
 import os
 import re
 import sys
@@ -27,6 +26,11 @@ from bog.transcripts import PROJECTS_ROOT, one_line
 PRIVATE_UMASK = 0o077
 ERROR_CHARS = 200
 DATE_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+# 264 spells bog on a phone keypad. The port is unassigned, below the
+# ephemeral ranges of macOS (49152) and Linux (32768) so no outgoing
+# connection is given it, and clear of the usual dev-server ports.
+SERVE_PORT = 26400
+MAX_PORT = 65535
 
 
 def memory_id(text: str) -> int:
@@ -47,6 +51,12 @@ def timestamp(text: str) -> datetime:
 def id_floor(text: str) -> int:
     if not text.isascii() or not text.isdigit() or not 0 < int(text) <= MAX_ID:
         raise argparse.ArgumentTypeError(f"not an id: {text}")
+    return int(text)
+
+
+def port(text: str) -> int:
+    if not text.isascii() or not text.isdigit() or int(text) > MAX_PORT:
+        raise argparse.ArgumentTypeError(f"not a port: {text}")
     return int(text)
 
 
@@ -121,6 +131,10 @@ def parser() -> argparse.ArgumentParser:
     commands.add_parser("reindex", help="rebuild the index from the files")
     commands.add_parser("status", help="count the memories and list the files that cannot be read")
     commands.add_parser("mcp", help="run the MCP server over stdio, as Claude Code starts it")
+    serving = commands.add_parser("serve", help="serve a read-only web view of recall and capture on 127.0.0.1")
+    serving.add_argument("--port", type=port, default=SERVE_PORT, help=f"default: {SERVE_PORT}; 0 for any free port")
+    serving.add_argument("--no-browser", action="store_true", help="print the link without opening a browser")
+    serving.add_argument("--projects", type=Path, default=PROJECTS_ROOT, help="default: ~/.claude/projects")
     extracting = commands.add_parser(
         "extract", help="draft lessons from a session's spans after the last one extracted, due or not"
     )
@@ -268,17 +282,10 @@ def transcripts_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def transcript_of(session: str, projects: Path) -> Path | None:
-    given = Path(session)
-    if given.suffix == ".jsonl" and given.is_file():
-        return given
-    return next(iter(sorted(projects.glob(f"*/{glob.escape(session)}.jsonl"))), None)
-
-
 def extract_command(args: argparse.Namespace, settings: config.Config, store: Store) -> int:
     from bog import claude, extract, sweep
 
-    path = transcript_of(args.session, args.projects)
+    path = transcripts.transcript_of(args.session, args.projects)
     if path is None:
         print(f"bog: no transcript for {args.session}", file=sys.stderr)
         return 1
@@ -411,6 +418,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
                 serve(root)
                 return 0
+            if args.command == "serve":
+                from bog import serve as web
+
+                return web.run(root, args.projects, args.port, browser=not args.no_browser)
             if args.command == "failures":
                 return failures_command(root, args.action)
             if args.command == "transcripts":

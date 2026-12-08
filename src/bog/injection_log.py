@@ -1,6 +1,9 @@
 """The injection log, `log/injections.jsonl`: one line per block of memories
 a hook gave a session, for the harness and for reading live recall's
-behaviour back.
+behaviour back. A session start or prompt that showed nothing, and a batch
+whose ready memories the session already held, log a line with no ids, so a
+hook that ran and delivered nothing differs from one that never ran; a batch
+with nothing ready logs nothing.
 
 Each line holds the time, the session, the turn's prompt id, the position
 (the hook event, and for PostToolBatch the turn's batch number), the ids

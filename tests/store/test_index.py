@@ -368,3 +368,75 @@ def test_opening_does_not_wait_for_a_write_transaction_once_the_schema_exists(
     finally:
         writer.execute("ROLLBACK")
         writer.close()
+
+
+# --- batch, session and version reads ----------------------------------------
+
+
+def from_session(id: int, session: str, **changes: object) -> Memory:
+    source = {"type": "extracted", "session": session, "span_end": "u-1", "generation": "1"}
+    return memory(id, source=source, **changes)
+
+
+def test_many_reads_the_ids_it_has_with_whether_each_is_current(index: Index, root: Path) -> None:
+    put(root, memory(1, superseded_by=2, invalidated_at=T))
+    put(root, memory(2, supersedes=(1,)))
+    put(root, memory(3))
+    put(root, memory(4, supersedes=(3,)))  # 3 is unmarked but listed
+    index.reconcile()
+    found = index.many([1, 2, 3, 4, 99])
+    assert {i: (m.id, current) for i, (m, current) in found.items()} == {
+        1: (1, False),
+        2: (2, True),
+        3: (3, False),
+        4: (4, True),
+    }
+    assert index.many([]) == {}
+
+
+def test_captured_matches_the_source_session_in_either_frontmatter_style(index: Index, root: Path) -> None:
+    session = "5f0c1a2e-0000-4000-8000-000000000001"
+    block = put(root, from_session(1, session))
+    flow = from_session(2, session, kind="summary")
+    flow_path = put(root, flow)
+    flow_text = flow_path.read_text()
+    assert f"source: {{type: extracted, session: {session}" in flow_text, "rendered in flow style"
+    block.write_text(
+        block.read_text().replace(
+            "source: {type: extracted, session: " + session + ", span_end: u-1, generation: '1'}",
+            f"source:\n  type: extracted\n  session: {session}\n  span_end: u-1\n  generation: '1'",
+        )
+    )
+    assert "  session: " + session in block.read_text(), "rewritten in block style"
+    put(root, from_session(3, "another-session"))
+    put(root, memory(4, body=f"Mentions session: {session} in its body."))
+    put(root, from_session(5, "another-session", title=f"session: {session}"))
+    index.reconcile()
+    assert sorted((m.id, current) for m, current in index.captured(session)) == [(1, True), (2, True)]
+    assert index.captured("no-such-session") == []
+    assert index.captured_counts() == {session: 2, "another-session": 2}
+
+
+def test_captured_counts_count_superseded_memories_and_read_quoted_sessions(index: Index, root: Path) -> None:
+    put(root, from_session(1, "s-1", superseded_by=2, invalidated_at=T))
+    put(root, from_session(2, "s-1", supersedes=(1,)))
+    quoted = put(root, from_session(3, "0123"))
+    assert "session: '0123'" in quoted.read_text(), "a session YAML would read as a number is quoted"
+    put(root, memory(4))
+    index.reconcile()
+    assert index.captured_counts() == {"s-1": 2, "0123": 1}
+
+
+def test_the_version_changes_with_any_file(index: Index, root: Path) -> None:
+    index.reconcile()
+    empty = index.version()
+    path = put(root, memory(1))
+    index.reconcile()
+    one = index.version()
+    assert one != empty
+    st = path.stat()
+    path.write_text(render(memory(1, invalidated_at=T)))
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))
+    index.reconcile()
+    assert index.version() != one
+    assert index.version() == index.version()

@@ -18,7 +18,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 
 | Path | What it holds |
 |---|---|
-| `src/bog/transcripts.py` | Reading Claude Code transcripts: prompts, condensing, chunking, eligibility, keyword search, private files, the entries a rewind left active, system reminders, tool results and what a compaction preserves |
+| `src/bog/transcripts.py` | Reading Claude Code transcripts: prompts, condensing, chunking, eligibility, keyword search, private files, the entries a rewind left active, system reminders, tool results and what a compaction preserves; a session's transcript by id, a transcript's opening lines, and bog's own calls and subagent runs, read from where the last read stopped |
 | `src/bog/claude.py` | The one wrapper for background `claude -p` calls |
 | `src/bog/mask.py` | The write-path filters: credential masking and never-store withholding |
 | `src/bog/prompts/` | Frozen, versioned prompt files, and in `__init__.py` the registry that holds them to one text per version |
@@ -26,7 +26,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/scopes.py` | The scope shapes, the NFC and casefolded forms scopes are held and matched in, and the check for a full repo or dir scope given as an argument |
 | `src/bog/store/files.py` | Memory files: the frontmatter schema, reading and writing |
 | `src/bog/store/index.py` | The derived SQLite and FTS5 index, reconciled from the files |
-| `src/bog/store/store.py` | Writes under the store lock (ids, supersession, restore, rescope, retiring extracted memories to `retired/`) and reads, current or as of a time, a search optionally hiding given ids |
+| `src/bog/store/store.py` | Writes under the store lock (ids, supersession, restore, rescope, retiring extracted memories to `retired/`) and reads, current or as of a time, a search optionally hiding given ids, many ids at once, a memory's whole chain, the memories captured from a session and how many each session has, retired memories, and the store's version; a caller that reconciled once can skip each read's own reconcile |
 | `src/bog/context.py` | A session's context: the scopes its directory implies (repo or dir from git and the path, umbrellas from config, languages and tools from build files), and search reranked by scope match |
 | `src/bog/recall.py` | The recall pipeline: optional queries call, scoped search, floor, optional pick call, cap, and what the session already holds |
 | `src/bog/session_start.py` | What a session gets at its start: the repo's open checkpoints, scope-matched memories tier by tier, recent session summaries, within 9,000 characters |
@@ -47,7 +47,10 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/provenance.py` | An extracted lesson's provenance from the entries it cites, and what a tool lesson may not do |
 | `src/bog/ledger.py` | A session's ledger: the memory ids its context holds, from deliveries and the transcript |
 | `src/bog/inbox.py` | A session's inbox: what workers found, claimed by an atomic rename |
-| `src/bog/injection_log.py` | `log/injections.jsonl`: every block a hook injected |
+| `src/bog/observe.py` | The read model behind `bog serve`: the interactive sessions with their counts, one session's feed of auto-recall, explicit recall, captures and subagent runs, a memory's view and a search, each with the version an ETag needs; keeps opening lines, parsed transcripts and the log per process, and reconciles the index at most every 2 s |
+| `src/bog/serve.py` | `bog serve`: the read model as JSON routes and the page's assets from a fixed map, on 127.0.0.1 only; the Host allowlist, Fetch Metadata and Origin checks, the per-launch bearer token the page carries in its URL fragment, ETags from the read model's versions, and the browser opened through a private redirect file |
+| `src/bog/web/` | The page `bog serve` serves: `index.html`, `app.js` and `app.css`, plain files with no build step. Data reaches the DOM only as text; the CSP allows no inline script or style. The script moves the token from the fragment to `localStorage` under the port, keeps the view (session, memory, search, subagent toggle) in the fragment, and polls the feed every 3 s and the list every 10 s with ETags, pausing while the tab is hidden |
+| `src/bog/injection_log.py` | `log/injections.jsonl`: every block a hook injected, and every session start or prompt that injected nothing, with no ids |
 | `src/bog/failures.py` | Outstanding failures, their log, and the pause after a run-stopping one |
 | `src/bog/state.py` | bog's own state and log files beside the store: private, written atomically; the extractor's span rules, per-session claim, watermark and attempts, and the extracted layer's generation, the mark of a rebuild in progress, and the rebuild lock a rebuild's start and a live span's write take |
 | `src/bog/eval/` | The recall replay harness, `python -m bog.eval` (`__main__.py`): a run's manifest and private files (`run.py`); recorded sessions as turns, steps and batches, rendering and the session split (`replay.py`); the store as of a turn's time, by layer, with an availability lag, and the judge's pool (`store_adapter.py`); what a session had in context, from bog ids and a prior-exposures file (`exposure.py`); the instruction files a session loaded (`instructions.py`); the two-stage judge (`judge.py`) and its resumable results (`results.py`); bog's recall arms replayed per variant (`injectors.py`); weighted ratios and the bootstrap (`stats.py`); the figures and the report (`report.py`). The extraction pilot, `pilot-new` and `pilot`: a time-stratified sample of transcript spans outside full-1's report half, extracted per model by the extractor's own path into scratch stores under the run that start as copies of the live store's memory files (the live store is never written), graded, and reported with the history run's extrapolation (`pilot.py`); the judge's five criteria for an extracted memory (`extract_grade.py`) |
@@ -95,6 +98,40 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
   - `claude_stub`: a stub `claude` on a `PATH` that holds nothing else of the user's. It records argv, cwd, the worker marker, whether an API key reached it, stdin, the system prompt and file modes, and replies from queued specs. No test runs the real `claude`.
 - No test reads `~/.claude` or `~/.bog`; tests that need a home set `HOME` to a directory under `work`.
 - `tests/eval/builder.py` writes synthetic Claude Code transcripts for the harness's tests. Harness tests pass `--runs`, `--config` and `--instructions` explicitly, so no default under home is read.
+- `tests/serve_data.py` builds a synthetic root and projects directory that reach every state of `bog serve`'s page; see Rendering the UI.
+
+## Rendering the UI
+
+`bog serve`'s page renders from synthetic data; never point it at `~/.bog` for a review.
+
+```sh
+./run sync
+.venv/bin/python -m tests.serve_data /tmp/bog-ui      # a new directory; prints the serve command
+.venv/bin/bog --root /tmp/bog-ui/bog serve --no-browser --port 0 --projects /tmp/bog-ui/projects
+```
+
+The server prints `http://127.0.0.1:<port>/#token=<token>`; open that link. `--port 0` picks a free port, the default is 26400. The data's times are relative to the build, so the running session shows Live, "waiting for result" and a running subagent for five minutes after it; build into a new directory to get them back. The fragment holds the view: `#session=<id>`, `&memory=<id>`, `&q=<query>`, `&subs=1`. The sessions, from `tests/serve_data.py`:
+
+| State | How to reach it |
+|---|---|
+| Session list, populated | Any load: 67 sessions, the newest 50 shown |
+| Session list, Show older | The button below the 50th row |
+| Session list, filtering / filtered to nothing | Type in "Filter sessions"; `windlass pump` matches nothing |
+| Session list, empty | Serve an empty projects directory and a root that does not exist |
+| Session list, loading / error; feed loading; panel loading; search loading / error | No data reaches these: hold or fail the request in the browser (Playwright `page.route` on `/api/sessions?*`, `/api/sessions/<id>`, `/api/memories/*` or `/api/search*`) |
+| Feed, no selection | No `session` in the fragment |
+| Feed, populated and following | `#session=7f3c2a91-4b1d-4e0a-9c55-0d2f6a8b1c01` (harbor-api): auto at session start, at prompt and after tools; explicit search, get and transcripts; saved and extracted captures; a `bog-recall` run with nested recalls, a missing and a retired memory, a superseded one, a waiting search and a running subagent |
+| Feed, "N new recalls" | In that session scroll up, then append a line with ids for it to `<root>/log/injections.jsonl` |
+| Feed, subagents with no recall shown | Add `&subs=1`; `#session=c0d1e5b4-2a6f-4b8c-9d1e-3f5a7b9c0d04&subs=1` (signal-dash) has 320 runs |
+| Feed, empty; row "nothing delivered" | `#session=3b9e0c77-8a2f-4c61-b0d4-5e7f9a1b2c02` (chart-tiles) |
+| Row "bog not active" | pcb-notes, `6d2e9a10-1c3b-4f5e-8a7d-9b0c2d4e6f03` |
+| Feed, captured summary | `#session=19ab44fe-5c7d-4e9f-a1b3-c5d7e9f1a305` (notes) |
+| Feed, partial (transcript gone) | `#session=0a0b0c0d-1e2f-4a3b-8c4d-5e6f7a8b9c07` |
+| Feed, error | `#session=0bad1d00` |
+| Feed, Disconnected | Stop the server while a session is open; start it again to resume (with a new token, so the page then shows the token banner) |
+| Memory panel, populated / retired / error | `&memory=6` (supersedes 5, auto-recalled twice), `&memory=4` (retired), `&memory=99999` |
+| Search, populated / no results / empty query | `&q=tide`, `&q=windlasspump`, `&q=` |
+| Token page | Open `http://127.0.0.1:<port>/` in a fresh browser profile, or after restarting the server |
 
 ## Public repository
 
