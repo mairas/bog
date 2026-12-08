@@ -387,6 +387,38 @@ class Index:
         )
         return [parse(text) for (text,) in rows]
 
+    def many(self, memory_ids: Iterable[int]) -> dict[int, tuple[Memory, bool]]:
+        """The indexed memories of these ids, each with whether it is current."""
+        rows = self.db.execute(
+            f"SELECT m.text, {CURRENT} FROM memories m WHERE m.id IN (SELECT value FROM json_each(?))",
+            (json.dumps(sorted(set(memory_ids))),),
+        )
+        found = ((parse(text), bool(current)) for text, current in rows)
+        return {m.id: (m, current) for m, current in found}
+
+    def captured(self, session: str) -> list[tuple[Memory, bool]]:
+        """The memories whose `source.session` is this session, each with
+        whether it is current, oldest first. The text match only narrows the
+        rows: a body or title can name the session too."""
+        if not session:
+            return []
+        rows = self.db.execute(
+            f"SELECT m.text, {CURRENT} FROM memories m WHERE instr(m.text, ?) > 0 ORDER BY m.created, m.id",
+            (session,),
+        )
+        found = ((parse(text), bool(current)) for text, current in rows)
+        return [(m, current) for m, current in found if m.source.get("session") == session]
+
+    def marked_superseded_by(self, memory_id: int) -> list[Memory]:
+        """The memories whose own file names this one as their successor."""
+        rows = self.db.execute("SELECT text FROM memories WHERE superseded_by = ? ORDER BY created, id", (memory_id,))
+        return [parse(text) for (text,) in rows]
+
+    def version(self) -> tuple[int, int]:
+        """The newest file time and the number of files the index holds:
+        any write, move or edit a reconcile has seen changes one of them."""
+        return self.db.execute("SELECT coalesce(max(mtime_ns), 0), count(*) FROM files").fetchone()
+
     def superseder(self, memory_id: int) -> int | None:
         """The latest memory that lists this one in its `supersedes`."""
         row = self.db.execute(
