@@ -756,7 +756,8 @@
         "li",
         { class: "mem rv", tabindex: "-1", "data-rk": key },
         h("span", { class: "mono", text: `bog:${m.id}` }),
-        h("span", { class: "s" }, "Not in the store", h("span", { class: "st", text: "missing" }))
+        h("span", { class: "s" }, "Not in the store"),
+        h("span", { class: "st", text: "missing" })
       );
     }
     const open = expanded.has(key);
@@ -768,9 +769,9 @@
         "span",
         { class: "s" },
         h("span", { class: "k", text: `${m.kind} · ${age(m.created, at)}` }),
-        ` ${m.summary || m.title}`,
-        m.status !== "current" && h("span", { class: "st", text: m.status })
+        ` ${m.summary || m.title}`
       ),
+      m.status !== "current" && h("span", { class: "st", text: m.status }),
       open && h("div", { class: "body mono", text: m.body || "(no body)" })
     );
   }

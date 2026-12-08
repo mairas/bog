@@ -52,18 +52,19 @@ aside.sessions{border-right:1px solid var(--rule);display:grid;grid-template-row
 .badge.s{background:transparent;border:1px solid var(--rule);color:var(--mute)}
 .meta{color:var(--mute);font-size:12px}
 .mems{margin:6px 0 0;padding:0;list-style:none}
-.mem{padding:3px 0;display:grid;grid-template-columns:auto minmax(0,1fr);gap:0 10px;cursor:pointer}
+.mem{padding:3px 0;display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:0 10px;cursor:pointer}
 .mem .id{color:var(--acc-ink);background:none;border:0;padding:0;cursor:pointer;text-decoration:underline;text-underline-offset:2px}
 .mem .s{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .mem[aria-expanded=true] .s{white-space:normal}
 .mem .k{color:var(--mute)}
+.mem .st{margin-left:0;align-self:start}
 .st{font-size:11px;padding:0 5px;border:1px solid var(--rule);border-radius:3px;color:var(--mute);margin-left:4px}
 .sub .desc{color:var(--ink)}
 .nested{margin:6px 0 0;padding-left:12px;border-left:2px solid var(--rule)}
 .nested .what{margin-top:4px}
 .tog{margin-left:auto;font-size:13px;color:var(--mute);display:flex;gap:6px;align-items:center;white-space:nowrap}
 .fhead .bar{display:flex;align-items:baseline;gap:12px}
-.body{grid-column:2;margin:6px 0 4px;padding:8px 10px;background:var(--pane);border-left:2px solid var(--rule);white-space:pre-wrap;cursor:text}
+.body{grid-column:2/-1;margin:6px 0 4px;padding:8px 10px;background:var(--pane);border-left:2px solid var(--rule);white-space:pre-wrap;cursor:text}
 .none{color:var(--mute);font-style:italic}
 p.none{margin:4px 0 0}
 .msg{padding:40px 24px;color:var(--mute);max-width:520px}
