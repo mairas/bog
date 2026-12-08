@@ -25,6 +25,18 @@ the first time; every later timeout of the session, until its transcript
 changes, counts as a failed attempt instead, so one oversized session
 pauses background work once, not at every attempt.
 
+With live capture on (`extract.live`), the sweep then extracts quiet
+sessions' unextracted spans, oldest last message first, at most
+`sweep.cap` sessions per run: interactive sessions only, as the history run
+decides, whose last message is no earlier than the watermark start, quiet
+for `extract.quiet_minutes`, and not already extracted through their last
+message, nor parked until their transcript grows. Each session's spans go
+through the extractor one after another.
+A failed span is recorded for the user until the session's next success;
+an abort is recorded against the session and stops the run and pauses
+background work. Nothing is extracted while a rebuild of the extracted
+layer is in progress.
+
 The state (`state/sweep.json`) is rewritten after each session, so a killed
 run loses at most the session in progress; it holds no model output. The
 first run's time is kept apart, in `state/sweep-watermark.json`, written
@@ -42,20 +54,31 @@ import fcntl
 import os
 import re
 import sys
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import asdict, dataclass, field
 from datetime import UTC, datetime, timedelta
 from functools import partial
 from pathlib import Path
 from typing import cast
 
-from bog import claude, config, failures, summarize
+from bog import claude, config, extract, failures, summarize
 from bog.context import detect
 from bog.mask import scrub
 from bog.scopes import DIR_PREFIX, REPO_PREFIX
-from bog.state import LOG_DIR, PRIVATE_FILE, STATE_DIR, append_json_line, private_dir, read_json, write_json
+from bog.state import (
+    LOG_DIR,
+    PRIVATE_FILE,
+    STATE_DIR,
+    append_json_line,
+    load_span,
+    private_dir,
+    read_json,
+    rebuilding,
+    safe_name,
+    write_json,
+)
 from bog.store.store import Store, StoreError
-from bog.transcripts import Info, list_transcripts, parse_time
+from bog.transcripts import Info, list_transcripts, parse_time, static_exclusion
 
 JOB = "summary"
 # The failure unit of what stops a whole run; a session's own failures are under its id.
@@ -103,6 +126,7 @@ class Report:
     summarized: int = 0
     calls: int = 0  # sessions given to the summarizer
     left: int = 0  # eligible sessions not handled
+    extracted: int = 0  # sessions given to the extractor
     stopped: str | None = None  # why the run ended early
 
 
@@ -260,8 +284,9 @@ def _run(root: Path, transcripts: Path, clock: summarize.Clock) -> Report:
         entry = state.sessions.get(sid)
         return entry.handled_through if entry is not None else None
 
+    listing = list_transcripts(transcripts, now, quiet, done_through, resolve=lambda _sid, cwd: cwd)
     queue: list[tuple[Info, datetime, Entry]] = []
-    for info, status, _ in list_transcripts(transcripts, now, quiet, done_through, resolve=lambda _sid, cwd: cwd):
+    for info, status, _ in listing:
         if status != ELIGIBLE or info.last_message_at is None:
             continue
         last = parse_time(info.last_message_at)
@@ -329,8 +354,54 @@ def _run(root: Path, transcripts: Path, clock: summarize.Clock) -> Report:
                 log(sid, out.status, out.detail)
             save_state(root, state)
             report.left -= 1
+        if settings.extract.live and not _extract_quiet(
+            store, settings, [i for i, _, _ in listing], since, clock, report, log
+        ):
+            return report
     failures.succeed(root, JOB, RUN_UNIT)
     return report
+
+
+def _extract_quiet(
+    store: Store,
+    settings: config.Config,
+    listing: list[Info],
+    since: datetime,
+    clock: summarize.Clock,
+    report: Report,
+    log: Callable[[str, str, str], None],
+) -> bool:
+    """Extract the quiet sessions' spans, oldest first; False when an abort stopped the run."""
+    from bog.history import session_scope
+
+    root, now = store.root, clock()
+    quiet = timedelta(minutes=settings.extract.quiet_minutes)
+    for info in listing:
+        if report.extracted >= settings.sweep.cap or rebuilding(root) is not None:
+            break
+        sid = info.session_id
+        if static_exclusion(info) is not None or safe_name(sid) is None:
+            continue
+        last = parse_time(cast(str, info.last_message_at))
+        span = load_span(root, sid)
+        if last < since or now - last < quiet or span.through == info.last_message_uuid:
+            continue
+        if span.parked and span.parked_at == info.last_uuid:
+            continue
+        scope = session_scope(info.cwd, settings)
+        if scope is None:
+            log(sid, f"{extract.JOB} {SKIPPED}", NO_GIT)
+            continue
+        report.extracted += 1
+        try:
+            for out in extract.extract_all(store, info.path, scope, settings, clock, complete=True):
+                extract.record_failure(store, sid, out, clock())
+                log(sid, f"{extract.JOB} {out.status}", out.detail)
+        except claude.Abort as e:
+            report.stopped = extract.stopped(store, sid, e, clock())
+            log(sid, "stopped", report.stopped)
+            return False
+    return True
 
 
 def main(argv: Sequence[str] | None = None) -> int:

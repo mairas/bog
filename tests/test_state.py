@@ -113,6 +113,28 @@ def test_starting_a_rebuild_raises_the_generation_and_marks_it(work: Path, now: 
     assert stat.S_IMODE(marker.stat().st_mode) == 0o600
 
 
+def test_a_rebuild_stopped_after_its_mark_is_at_the_marked_generation(
+    work: Path, now: datetime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    real = state.write_json
+    written: list[Path] = []
+
+    def stop_after_the_first(path: Path, value: object) -> None:
+        if written:
+            raise OSError("stopped")
+        written.append(path)
+        real(path, value)
+
+    monkeypatch.setattr(state, "write_json", stop_after_the_first)
+    with pytest.raises(OSError):
+        state.start_rebuild(work, now)
+    monkeypatch.setattr(state, "write_json", real)
+    assert written == [work / state.STATE_DIR / state.REBUILD_FILE]
+    assert state.rebuilding(work) == state.Rebuild(2, now) and state.generation(work) == 2
+    state.finish_rebuild(work)
+    assert state.rebuilding(work) is None and state.generation(work) == 2
+
+
 def test_finishing_a_rebuild_removes_the_mark_and_keeps_the_generation(work: Path, now: datetime) -> None:
     state.start_rebuild(work, now)
     state.finish_rebuild(work)

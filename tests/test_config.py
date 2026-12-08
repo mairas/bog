@@ -46,6 +46,7 @@ skip_tools = ["mcp__notes__*", "WebSearch"]
 quiet_minutes = 20
 span_chars = 50000
 span_minutes = 90
+live = true
 """
 
 
@@ -72,7 +73,7 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
     assert (config.never_store, config.umbrellas) == ((), ())
     assert config.remote == "origin"
     assert config.sweep == Sweep(since=None, quiet_minutes=30, every_minutes=15, cap=20)
-    assert config.extract == Extract(skip_tools=(), quiet_minutes=30, span_chars=200_000, span_minutes=240)
+    assert config.extract == Extract(skip_tools=(), quiet_minutes=30, span_chars=200_000, span_minutes=240, live=False)
 
 
 def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -87,7 +88,7 @@ def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert config.recall == Recall("sync", False, True, 3, 4, 7, 600, -1.5)
     assert config.remote == "upstream"
     assert config.sweep == Sweep(datetime(2026, 3, 1, 9, 0, tzinfo=UTC), 45, 10, 8)
-    assert config.extract == Extract(("mcp__notes__*", "WebSearch"), 20, 50_000, 90)
+    assert config.extract == Extract(("mcp__notes__*", "WebSearch"), 20, 50_000, 90, live=True)
 
 
 def test_a_partial_file_keeps_the_other_defaults(work: Path) -> None:
@@ -191,6 +192,7 @@ def test_a_single_quoted_pattern_keeps_its_backslashes(work: Path) -> None:
         ("[extract]\nspan_chars = 1.5\n", "extract.span_chars must be a positive integer"),
         ("[extract]\nspan_minutes = -1\n", "extract.span_minutes must be a positive integer"),
         ("[extract]\nskip = []\n", "unknown key extract.skip"),
+        ('[extract]\nlive = "yes"\n', "extract.live must be true or false"),
         ("extract = 1\n", "extract must be a table"),
     ],
 )

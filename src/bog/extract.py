@@ -46,6 +46,19 @@ until its transcript gains an entry, with a failure the user sees. Each memory
 records its span (`source.session` and `source.span_end`), so a rerun
 after a crash between the writes and the watermark finds the span done and
 writes nothing new; an entry extracted under any session counts as done.
+
+While a rebuild of the extracted layer is in progress, the extractor
+extracts nothing: it checks under the session's claim before each span, and
+a span that finds a rebuild marked or its generation changed when it comes
+to write writes nothing. That last check and the write hold the rebuild
+lock shared, and a rebuild starts under it exclusively, so a span written
+under the generation before is written before the mark, and the rebuild's
+listing finds it.
+
+`bog extract`, live capture and the sweep run a session's spans one after
+another (`extract_all`); live capture and the sweep record a failed span
+for the user until the session's next success, and an abort against the
+session, pausing background work.
 """
 
 from __future__ import annotations
@@ -53,7 +66,7 @@ from __future__ import annotations
 import fnmatch
 import re
 import shlex
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -87,7 +100,7 @@ from bog.transcripts import (
 
 JOB = "extract"
 DRAFT_PROMPT, RECONCILE_PROMPT = "extract-draft", "extract-reconcile"
-EXTRACTED, NOTHING, NO_SPAN, NOT_DUE, CLAIMED, PARKED, FAILED = (
+EXTRACTED, NOTHING, NO_SPAN, NOT_DUE, CLAIMED, PARKED, FAILED, REBUILDING = (
     "extracted",
     "nothing",
     "no-span",
@@ -95,6 +108,7 @@ EXTRACTED, NOTHING, NO_SPAN, NOT_DUE, CLAIMED, PARKED, FAILED = (
     "claimed",
     "parked",
     "failed",
+    "rebuilding",
 )
 NEW, DUPLICATE, SUPERSEDES, CONTRADICTS = "new", "duplicate", "supersedes", "contradicts"
 VERDICTS = (NEW, DUPLICATE, SUPERSEDES, CONTRADICTS)
@@ -664,6 +678,9 @@ def extract(
     with state.claim(store.root, session) as held:
         if not held:
             return Outcome(CLAIMED)
+        # Only the rebuild writes its generation.
+        if state.rebuilding(store.root) is not None:
+            return Outcome(REBUILDING)
         return _extract(store, path, session, scope, settings, clock, complete, force)
 
 
@@ -678,6 +695,7 @@ def _extract(
     force: bool,
 ) -> Outcome:
     root, rules, now = store.root, settings.extract, clock()
+    generation = state.generation(root)
     try:
         entries = read_entries(path)
     except OSError as e:
@@ -720,7 +738,52 @@ def _extract(
         settings,
         clock,
         lambda: draft(span, scope, known, prompt, settings),
+        generation,
     )
+
+
+def extract_all(
+    store: Store,
+    path: Path,
+    scope: tuple[str, ...],
+    settings: Config,
+    clock: Clock,
+    *,
+    complete: bool = False,
+    force: bool = False,
+) -> Iterator[Outcome]:
+    """Extract the session's spans one after another, each outcome as it
+    comes: each span that succeeds moves the watermark, so the next is read
+    after it. It ends at an outcome other than extracted or nothing, at a
+    watermark that does not move, or when no span is left after one."""
+    through = state.load_span(store.root, path.stem).through
+    handled = False
+    while True:
+        out = extract(store, path, scope, settings, clock, complete=complete, force=force)
+        if handled and out.status == NO_SPAN:
+            return
+        yield out
+        if out.status not in (EXTRACTED, NOTHING):
+            return
+        moved = state.load_span(store.root, path.stem).through
+        if moved == through:
+            return
+        handled, through = True, moved
+
+
+def record_failure(store: Store, session: str, out: Outcome, now: datetime) -> None:
+    """Record a failed span for the user to see, unless parking the session
+    already did; the session's next success ends it."""
+    if out.status == FAILED and not state.load_span(store.root, session).parked:
+        failures.record(store.root, JOB, session, out.detail, now, store.never_store)
+
+
+def stopped(store: Store, session: str, error: claude.Abort, now: datetime) -> str:
+    """Record an abort against the session and pause background work; the detail recorded."""
+    detail = scrub(f"{error.status}: {error.detail}", store.never_store)
+    failures.record(store.root, JOB, session, detail, now)
+    failures.pause(store.root, now, error.detail)
+    return detail
 
 
 def settle(
@@ -733,16 +796,21 @@ def settle(
     settings: Config,
     clock: Clock,
     drafts: Callable[[], Drafts],
+    generation: int | None = None,
 ) -> Outcome:
     """Reconcile and write a transcript span whose draft calls `drafts`
     makes or has made, then move the session's watermark past it. A failed
     call counts an attempt; a timeout, the first time, and every other
     abort are raised with nothing written. `last` is the transcript's last
-    entry, which a parked session waits for to change."""
+    entry, which a parked session waits for to change. Given the generation
+    the span started at, a span that finds a rebuild marked or the
+    generation changed when it comes to write writes nothing and leaves the
+    watermark; the check and the write hold the rebuild lock, so a rebuild
+    starts before the check or after the write."""
     root = store.root
     out = Outcome(NOTHING)
     try:
-        planned = reconciled(store, span, session, scope, settings, drafts, out)
+        planned = reconciled(store, span, session, scope, settings, drafts, out, generation=generation)
     except Failed as e:
         out.made = e.made + out.made
         out.status, out.detail = FAILED, _fail(store, session, span_state, span, last, e.detail, clock())
@@ -760,7 +828,13 @@ def settle(
         detail = f"{e.status}: {e.detail}"
         out.status, out.detail = FAILED, _fail(store, session, span_state, span, last, detail, clock())
         return out
-    write(store, f"{session}:{span.end}", planned, out, clock)
+    if generation is None:
+        write(store, f"{session}:{span.end}", planned, out, clock)
+    else:
+        with state.rebuild_lock(root, exclusive=False):
+            if state.rebuilding(root) is not None or state.generation(root) != generation:
+                return Outcome(REBUILDING, made=out.made)
+            write(store, f"{session}:{span.end}", planned, out, clock)
     state.save_span(root, session, state.SpanState(through=span.end))
     failures.succeed(root, JOB, session)
     return out
@@ -807,6 +881,7 @@ def reconciled(
     drafts: Callable[[], Drafts],
     out: Outcome,
     hide: Collection[int] = (),
+    generation: int | None = None,
 ) -> list[tuple[Draft, Plan]]:
     """The span's lessons, drafted by `drafts` unless the span has no items,
     then reconciled against the store but the memories in `hide`."""
@@ -815,7 +890,7 @@ def reconciled(
     found = drafts()
     out.made += found.made
     out.dropped += found.dropped
-    return reconcile(store, span, session, scope, settings, found.lessons, out, hide)
+    return reconcile(store, span, session, scope, settings, found.lessons, out, hide, generation)
 
 
 def _ask(system: str, message: str, parse: Callable[[str], T], settings: Config, made: list[claude.Call]) -> T:
@@ -856,14 +931,16 @@ def reconcile(
     lessons: list[Lesson],
     out: Outcome,
     hide: Collection[int] = (),
+    generation: int | None = None,
 ) -> list[tuple[Draft, Plan]]:
     """One reconcile call per lesson, each against the store as of the span's
     end, but the memories in `hide`, and the lessons already planned for the
-    span, before anything is written."""
+    span, before anything is written. Each lesson is stamped with
+    `generation`, the one its span started at; unset, the current one."""
     registry = store.root / STATE_DIR / REGISTRY_FILE
     prompt, reconciler = bundled(DRAFT_PROMPT, registry), bundled(RECONCILE_PROMPT, registry)
     cited = {item.uuid: item.cited for item in span.items}
-    generation = state.generation(store.root)
+    generation = state.generation(store.root) if generation is None else generation
     # Numbered by the lesson's place in the draft, so a number names one lesson for good.
     planned: dict[int, tuple[Draft, Plan]] = {}
     for number, lesson in enumerate(lessons, 1):

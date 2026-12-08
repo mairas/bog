@@ -5,7 +5,8 @@ from __future__ import annotations
 import json
 import re
 import shutil
-from collections.abc import Iterator
+import threading
+from collections.abc import Collection, Iterator
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -1167,3 +1168,133 @@ def test_a_token_in_a_draft_is_masked_before_the_file_is_written(
     text = "\n".join(memory_files(store).values())
     assert TOKEN not in text and "[REDACTED]" in text and "[withheld]" in text
     assert TOKEN not in memory.summary
+
+
+# --- a rebuild started meanwhile ------------------------------------------------
+
+
+def test_a_rebuild_started_after_a_span_stops_the_next(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    settings = replace(SETTINGS, extract=replace(SETTINGS.extract, span_chars=1))
+    claude_stub.queue(drafted(), drafted())
+    outcomes = extract.extract_all(store, path, SCOPE, settings, lambda: now, force=True)
+    first = next(outcomes)
+    assert first.status == extract.NOTHING
+    moved = watermark(store)
+    state.start_rebuild(store.root, now)
+    assert [o.status for o in outcomes] == [extract.REBUILDING]
+    assert len(claude_stub.calls()) == 1 and watermark(store) == moved
+
+
+def test_a_rebuild_started_during_a_spans_model_calls_leaves_it_unwritten(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay chatters")])))
+    reconcile = extract.reconcile
+
+    def rebuild_then_reconcile(
+        store_: Store,
+        span: extract.Span,
+        session_: str,
+        scope: tuple[str, ...],
+        settings: config.Config,
+        lessons: list[extract.Lesson],
+        out: extract.Outcome,
+        hide: Collection[int] = (),
+        generation: int | None = None,
+    ) -> list[tuple[Draft, extract.Plan]]:
+        state.start_rebuild(store.root, now)
+        return reconcile(store_, span, session_, scope, settings, lessons, out, hide, generation)
+
+    monkeypatch.setattr(extract, "reconcile", rebuild_then_reconcile)
+    out = run(store, path, now)
+    assert (out.status, out.written) == (extract.REBUILDING, [])
+    assert memory_files(store) == {} and watermark(store) is None
+
+
+def test_a_rebuild_starting_between_the_mark_check_and_the_generation_read_leaves_the_span_unwritten(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay chatters")])))
+    real = state.rebuilding
+    checks: list[None] = []
+
+    def rebuild_after_the_first_check(root: Path) -> state.Rebuild | None:
+        found = real(root)
+        if not checks:
+            checks.append(None)
+            state.start_rebuild(root, now)
+        return found
+
+    monkeypatch.setattr(state, "rebuilding", rebuild_after_the_first_check)
+    out = run(store, path, now)
+    assert (out.status, out.written) == (extract.REBUILDING, [])
+    assert memory_files(store) == {} and watermark(store) is None
+
+
+def test_a_rebuild_starting_as_a_span_writes_waits_for_the_write(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay chatters")])))
+    real_write, real_one = extract.write, extract._write  # pyright: ignore[reportPrivateUsage]
+    rebuild = threading.Thread(target=state.start_rebuild, args=(store.root, now))
+    marked_at_write: list[bool] = []
+
+    def rebuild_then_write(
+        store_: Store, unit: str, planned: list[tuple[Draft, extract.Plan]], out: extract.Outcome, clock: extract.Clock
+    ) -> None:
+        # The rebuild gets its chance to start between the span's last check and its write.
+        rebuild.start()
+        rebuild.join(timeout=0.5)
+        real_write(store_, unit, planned, out, clock)
+
+    def noting_the_mark(store_: Store, draft_: Draft, plan: extract.Plan, at: datetime) -> Memory:
+        marked_at_write.append(state.rebuilding(store_.root) is not None)
+        return real_one(store_, draft_, plan, at)
+
+    monkeypatch.setattr(extract, "write", rebuild_then_write)
+    monkeypatch.setattr(extract, "_write", noting_the_mark)
+    out = run(store, path, now)
+    rebuild.join(timeout=5)
+    assert not rebuild.is_alive() and state.rebuilding(store.root) is not None
+    assert marked_at_write == [False]
+    assert out.status == extract.EXTRACTED and len(out.written) == 1
+
+
+def test_a_write_stamps_the_generation_its_span_started_with(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    s = session()
+    path = transcript(work, s)
+    claude_stub.queue(drafted(lesson([uuid_of(s, "bilge relay chatters")])))
+    started_with = state.generation(store.root)
+    real = extract.reconcile
+
+    def generation_moves_after_reconciling(
+        store_: Store,
+        span: extract.Span,
+        session_: str,
+        scope: tuple[str, ...],
+        settings: config.Config,
+        lessons: list[extract.Lesson],
+        out: extract.Outcome,
+        hide: Collection[int] = (),
+        generation: int | None = None,
+    ) -> list[tuple[Draft, extract.Plan]]:
+        state.write_json(store.root / "state" / state.GENERATION_FILE, {"generation": started_with + 1})
+        planned = real(store_, span, session_, scope, settings, lessons, out, hide, generation)
+        state.write_json(store.root / "state" / state.GENERATION_FILE, {"generation": started_with})
+        return planned
+
+    monkeypatch.setattr(extract, "reconcile", generation_moves_after_reconciling)
+    [memory] = run(store, path, now).written
+    assert memory.source["generation"] == str(started_with)

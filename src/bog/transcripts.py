@@ -387,6 +387,7 @@ class Info:
     first_message_at: str | None = None
     last_message_at: str | None = None
     last_message_uuid: str | None = None
+    last_uuid: str | None = None  # the last entry of any type
     first_prompt: str | None = None
 
 
@@ -402,6 +403,7 @@ def scan(path: StrPath, entries: Iterable[Entry] | None = None) -> Info:
             info.entrypoint = entrypoint
             if not is_interactive(entrypoint):
                 return info
+        info.last_uuid = _text(e.get("uuid")) or info.last_uuid
         cwd = _text(e.get("cwd"))
         if info.cwd is None and cwd:
             info.cwd = cwd

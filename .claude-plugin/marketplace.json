@@ -10,7 +10,7 @@
     {
       "name": "bog",
       "source": "./plugin",
-      "version": "0.2.0",
+      "version": "0.3.0",
       "description": "A local memory service for Claude Code: memories recalled at session start and in the background"
     }
   ]

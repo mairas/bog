@@ -127,6 +127,13 @@ def parser() -> argparse.ArgumentParser:
     extracting.add_argument("session", help="a session id, or the path of its transcript")
     extracting.add_argument("--projects", type=Path, default=PROJECTS_ROOT, help="default: ~/.claude/projects")
     extracting.add_argument("--complete", action="store_true", help="the session's last turn has ended")
+    extracting.add_argument("--due", action="store_true", help="only the spans the span rules call due")
+    extracting.add_argument(
+        "--live",
+        action="store_true",
+        help="as live capture runs it: nothing unless extract.live is on, background work is not paused and a"
+        " person ran the session; failures are recorded for the session start to show, an abort pauses",
+    )
     historic = commands.add_parser(
         "extract-history",
         help="draft lessons from every interactive transcript and the older sessions, oldest span first, resumably",
@@ -269,43 +276,42 @@ def transcript_of(session: str, projects: Path) -> Path | None:
 
 
 def extract_command(args: argparse.Namespace, settings: config.Config, store: Store) -> int:
-    from bog import claude, extract, state, sweep
+    from bog import claude, extract, sweep
 
     path = transcript_of(args.session, args.projects)
     if path is None:
         print(f"bog: no transcript for {args.session}", file=sys.stderr)
         return 1
-    scope = sweep.scope_of(transcripts.scan(path).cwd, settings)
+    info = transcripts.scan(path)
+    if args.live:
+        if not settings.extract.live or failures.paused_until(store.root, datetime.now(UTC)) is not None:
+            return 0
+        if (reason := transcripts.static_exclusion(info)) is not None:
+            print(f"bog: not extracted: {reason}", file=sys.stderr)
+            return 0
+    scope = sweep.scope_of(info.cwd, settings)
     if scope is None:
         print(f"bog: {sweep.NO_GIT}, so the session's scope is unknown", file=sys.stderr)
         return 1
-    handled = False
-    through = state.load_span(store.root, path.stem).through
-    # Each span that succeeds moves the watermark, so the next call reads a
-    # later span; one that does not would be read again, so the loop ends.
-    while True:
-        try:
-            out = extract.extract(
-                store, path, scope, settings, partial(datetime.now, UTC), complete=args.complete, force=True
+    clock = partial(datetime.now, UTC)
+    status = extract.NOTHING
+    try:
+        for out in extract.extract_all(store, path, scope, settings, clock, complete=args.complete, force=not args.due):
+            status = out.status
+            if args.live:
+                extract.record_failure(store, path.stem, out, clock())
+            calls = "call" if out.calls == 1 else "calls"
+            print(
+                f"{out.status}: {len(out.written)} written, {out.duplicates} duplicates, {out.dropped} dropped,"
+                f" {out.calls} model {calls}" + (f"; {out.detail}" if out.detail else "")
             )
-        except claude.Abort as e:
-            print(f"bog: stopped: {e.status}: {e.detail}", file=sys.stderr)
-            return 1
-        if handled and out.status == extract.NO_SPAN:
-            return 0
-        calls = "call" if out.calls == 1 else "calls"
-        print(
-            f"{out.status}: {len(out.written)} written, {out.duplicates} duplicates, {out.dropped} dropped,"
-            f" {out.calls} model {calls}" + (f"; {out.detail}" if out.detail else "")
-        )
-        for memory in out.written:
-            print(written(memory))
-        if out.status not in (extract.EXTRACTED, extract.NOTHING):
-            return 1 if out.status == extract.FAILED else 0
-        moved = state.load_span(store.root, path.stem).through
-        if moved == through:
-            return 0
-        handled, through = True, moved
+            for memory in out.written:
+                print(written(memory))
+    except claude.Abort as e:
+        detail = extract.stopped(store, path.stem, e, clock()) if args.live else f"{e.status}: {e.detail}"
+        print(f"bog: stopped: {detail}", file=sys.stderr)
+        return 1
+    return 1 if status == extract.FAILED else 0
 
 
 def history_command(args: argparse.Namespace, settings: config.Config, store: Store) -> int:
