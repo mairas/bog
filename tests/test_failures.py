@@ -1,8 +1,13 @@
 from __future__ import annotations
 
+import fcntl
 import json
+import os
 import re
 import stat
+import threading
+from collections.abc import Callable, Generator
+from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -11,7 +16,10 @@ import pytest
 
 from bog import failures
 from bog.cli import main
-from bog.state import LOG_DIR, STATE_DIR
+from bog.state import FAILURES_FILE, LOG_DIR, STATE_DIR
+
+# Long enough for an unblocked call to finish, short enough that a blocked one fails the test quickly.
+UNBLOCKED_S = 5.0
 
 
 @pytest.fixture
@@ -44,6 +52,56 @@ def test_success_of_the_same_job_and_unit_ends_it_and_no_other(root: Path, now: 
 def test_success_with_nothing_outstanding_writes_nothing(root: Path) -> None:
     failures.succeed(root, "recall", "turn")
     assert not (root / STATE_DIR).exists()
+
+
+@contextmanager
+def lock_held(root: Path) -> Generator[None]:
+    """The failures lock, held as a worker holds it while it records."""
+    fd = os.open(root / STATE_DIR / failures.FAILURES_LOCK, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def returns_while_locked(root: Path, call: Callable[[], object]) -> bool:
+    """Whether call returns while another process holds the failures lock."""
+    thread = threading.Thread(target=call, daemon=True)
+    with lock_held(root):
+        thread.start()
+        thread.join(UNBLOCKED_S)
+        returned = not thread.is_alive()
+    thread.join(UNBLOCKED_S)
+    return returned
+
+
+def file_identity(path: Path) -> tuple[int, int]:
+    info = path.stat()
+    return info.st_ino, info.st_mtime_ns
+
+
+def test_success_with_none_outstanding_for_its_key_neither_locks_nor_writes(root: Path, now: datetime) -> None:
+    failures.record(root, "recall", "turn", "quota", now)
+    failures.succeed(root, "recall", "turn")
+    path = root / STATE_DIR / FAILURES_FILE
+    before = file_identity(path)
+    assert returns_while_locked(root, lambda: failures.succeed(root, "recall", "turn"))
+    assert file_identity(path) == before
+
+
+def test_success_with_another_key_outstanding_neither_locks_nor_writes(root: Path, now: datetime) -> None:
+    failures.record(root, "version", "plugin", "mismatch", now)
+    path = root / STATE_DIR / FAILURES_FILE
+    before = file_identity(path)
+    assert returns_while_locked(root, lambda: failures.succeed(root, "recall", "turn"))
+    assert file_identity(path) == before
+    assert [(f.job, f.unit) for f in failures.outstanding(root)] == [("version", "plugin")]
+
+
+def test_success_with_its_key_outstanding_waits_for_the_lock(root: Path, now: datetime) -> None:
+    failures.record(root, "recall", "turn", "quota", now)
+    assert not returns_while_locked(root, lambda: failures.succeed(root, "recall", "turn"))
 
 
 def test_clear_ends_every_failure_and_says_how_many(root: Path, now: datetime) -> None:

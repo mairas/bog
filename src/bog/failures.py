@@ -108,7 +108,11 @@ def record(
 
 
 def succeed(root: Path, job: str, unit: str) -> None:
-    if not (root / STATE_DIR / FAILURES_FILE).exists():
+    """End the failure for job and unit. Every hook calls this, so with none
+    outstanding for the key it neither takes the lock nor writes."""
+    # Unlocked is safe: write_json replaces the file whole, and a failure
+    # recorded after this read is one this success did not end.
+    if _key(job, unit) not in _entries(root / STATE_DIR / FAILURES_FILE):
         return
     with _locked(root) as path:
         entries = _entries(path)

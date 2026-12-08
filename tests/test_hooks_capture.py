@@ -25,6 +25,7 @@ from tests.conftest import StubClaude
 from tests.eval.builder import T
 from tests.test_extract import drafted
 from tests.test_extract import session as conversation
+from tests.test_failures import file_identity, returns_while_locked
 from tests.test_hooks_recall import wait_for
 
 SESSION = "aaaaaaaa-1111-2222-3333-444444444444"
@@ -281,6 +282,26 @@ def test_a_capture_that_starts_nothing_leaves_the_failures_alone(env: Env, confi
     env.hook("Stop")
     assert ("hook", hooks.CAPTURE) not in cleared
     assert (path.read_bytes(), path.stat().st_mtime_ns) == before
+
+
+@pytest.mark.parametrize("config", ["", LIVE])
+def test_hooks_with_no_failure_of_their_own_leave_a_cleared_failures_file_unlocked_and_unwritten(
+    env: Env, config: str, started: list[list[str]], claude_stub: StubClaude
+) -> None:
+    env.config(config)
+    failures.record(env.root, "hook", "Stop", "a failure since cleared", datetime.now(UTC))
+    failures.succeed(env.root, "hook", "Stop")
+    path = env.root / STATE_DIR / state.FAILURES_FILE
+    before = file_identity(path)
+
+    def turn() -> None:
+        env.prompt()
+        env.grow(SPAN_CHARS + 1)
+        env.batch()
+        env.hook("Stop")
+
+    assert returns_while_locked(env.root, turn)
+    assert file_identity(path) == before
 
 
 def test_a_capture_failure_ends_at_the_next_prompt_once_live_capture_is_switched_off(
