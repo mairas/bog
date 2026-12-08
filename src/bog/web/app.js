@@ -981,10 +981,18 @@
     renderPanel();
   }
 
-  /** Closing the panel from inside it puts focus back on the row that opened it. */
+  const shownRows = (box) => [...box.querySelectorAll(".rv")].filter((r) => r.getClientRects().length);
+
+  /** Closing the panel from inside it puts focus back on the row that opened it; when that row
+   * is gone or hidden, on the feed's current or first visible row, so focus never falls to the body. */
   function returnFocus() {
-    const box = panelOpener && $(panelOpener.box);
-    const row = box && [...box.querySelectorAll(".rv")].find((r) => r.dataset.rk === panelOpener.rk);
+    let box = panelOpener && $(panelOpener.box);
+    let row = box && shownRows(box).find((r) => r.dataset.rk === panelOpener.rk);
+    if (!row) {
+      box = $("feed");
+      const rows = shownRows(box);
+      row = rows.find((r) => r.tabIndex === 0) || rows[0];
+    }
     if (!row) return;
     for (const r of box.querySelectorAll(".rv")) r.tabIndex = r === row ? 0 : -1;
     row.focus();
