@@ -42,6 +42,10 @@ TERM_RE = re.compile(r'"([^"]*)"|(\S+)')
 # Each phrase adds to a query's cost, and one whitespace-free word of
 # back-to-back quoted strings is many phrases.
 MAX_QUERY_PHRASES = 200
+FRONTMATTER_END = "\n---"
+# A file's `source:`, in the flow style the store writes or the block style of a hand edit.
+SOURCE_RE = re.compile(r"^source:(?: \{(?P<flow>.*)\}|(?P<block>(?:\n  .*)*))$", re.M)
+SOURCE_SESSION_RE = re.compile(r"(?:^|, |\n  )session: ('?)(?P<session>[^,'\n]*)\1(?=,|\n|$)")
 # Raised when the schema, or what a row derives from a file, changes: an index
 # of another version is dropped and rebuilt from the files.
 INDEX_VERSION = 2
@@ -409,6 +413,16 @@ class Index:
         found = ((parse(text), bool(current)) for text, current in rows)
         return [(m, current) for m, current in found if m.source.get("session") == session]
 
+    def captured_counts(self) -> dict[str, int]:
+        """How many memories, current or not, each session's `source.session`
+        names: read from the source line of each file's frontmatter, since
+        parsing every file would take seconds."""
+        counts: dict[str, int] = {}
+        for (text,) in self.db.execute("SELECT text FROM memories WHERE instr(text, 'session: ') > 0"):
+            if (session := source_session(text)) is not None:
+                counts[session] = counts.get(session, 0) + 1
+        return counts
+
     def marked_superseded_by(self, memory_id: int) -> list[Memory]:
         """The memories whose own file names this one as their successor."""
         rows = self.db.execute("SELECT text FROM memories WHERE superseded_by = ? ORDER BY created, id", (memory_id,))
@@ -460,6 +474,16 @@ class Index:
     def errors(self) -> list[FileError]:
         rows = self.db.execute("SELECT path, error FROM files WHERE error IS NOT NULL ORDER BY path")
         return [FileError(self.memories_dir / path, error) for path, error in rows]
+
+
+def source_session(text: str) -> str | None:
+    """The session a memory file's `source` names, read from its frontmatter's text."""
+    head = text[: text.find(FRONTMATTER_END, 1)]
+    source = SOURCE_RE.search(head)
+    if source is None:
+        return None
+    found = SOURCE_SESSION_RE.search(source["flow"] if source["flow"] is not None else source["block"])
+    return found["session"] if found else None
 
 
 def _strongly_connected(edges: Mapping[int, Sequence[int]]) -> list[list[int]]:

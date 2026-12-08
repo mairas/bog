@@ -1000,6 +1000,32 @@ def test_a_session_s_retired_captures_are_returned_marked(store: Store, now: dat
     assert statuses(store.captured(session)) == [(gone.id, "retired"), (kept.id, "current")]
 
 
+def test_captured_reads_retired_memories_given_by_the_caller(
+    store: Store, now: datetime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    gone = store.save(extracted("Windlass slips", session="s-1", created=now - timedelta(hours=2)), now)
+    kept = store.save(extracted("Anchor drags", session="s-1", created=now - timedelta(hours=1)), now)
+    store.retire([gone.id])
+    retired = store.retired_memories()
+
+    def no_scan(_: Store) -> list[Memory]:
+        raise AssertionError("retired/ was scanned again")
+
+    monkeypatch.setattr(Store, "retired_memories", no_scan)
+    assert statuses(store.captured("s-1", retired=retired)) == [(gone.id, "retired"), (kept.id, "current")]
+    assert store.captured_counts(retired=retired) == {"s-1": 2}
+
+
+def test_captured_counts_cover_every_session_retired_and_superseded_included(store: Store, now: datetime) -> None:
+    a = store.save(extracted("Windlass slips", session="s-1", created=now - timedelta(hours=2)), now)
+    store.supersede(a.id, extracted("Windlass slips when wet", session="s-1"), now)
+    gone = store.save(extracted("Anchor drags", session="s-2"), now)
+    store.save(extracted("Chain jumps", session="s-2"), now)
+    store.save(learning(), now)
+    store.retire([gone.id])
+    assert store.captured_counts() == {"s-1": 2, "s-2": 2}
+
+
 def test_a_superseded_memory_changes_the_version(store: Store, now: datetime) -> None:
     a = store.save(learning("alpha"), now)
     before = store.version()
@@ -1047,6 +1073,7 @@ def test_the_new_reads_write_no_file_and_take_no_lock(
     store.many([a.id, b.id, gone.id])
     store.chain(a.id)
     store.captured(session)
+    store.captured_counts()
     store.version()
     store.retired_memory(gone.id)
     store.retired_memories()

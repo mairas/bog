@@ -414,6 +414,17 @@ def test_captured_matches_the_source_session_in_either_frontmatter_style(index: 
     index.reconcile()
     assert sorted((m.id, current) for m, current in index.captured(session)) == [(1, True), (2, True)]
     assert index.captured("no-such-session") == []
+    assert index.captured_counts() == {session: 2, "another-session": 2}
+
+
+def test_captured_counts_count_superseded_memories_and_read_quoted_sessions(index: Index, root: Path) -> None:
+    put(root, from_session(1, "s-1", superseded_by=2, invalidated_at=T))
+    put(root, from_session(2, "s-1", supersedes=(1,)))
+    quoted = put(root, from_session(3, "0123"))
+    assert "session: '0123'" in quoted.read_text(), "a session YAML would read as a number is quoted"
+    put(root, memory(4))
+    index.reconcile()
+    assert index.captured_counts() == {"s-1": 2, "0123": 1}
 
 
 def test_the_version_changes_with_any_file(index: Index, root: Path) -> None:

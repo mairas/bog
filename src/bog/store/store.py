@@ -270,14 +270,28 @@ class Store:
                     behind.append(stored)
         return sorted(found.values(), key=lambda s: (s.memory.created, s.memory.id))
 
-    def captured(self, session: str, *, reconcile: bool = True) -> list[Stored]:
+    def captured(
+        self, session: str, *, reconcile: bool = True, retired: Iterable[Memory] | None = None
+    ) -> list[Stored]:
         """The memories whose `source.session` is this session, extracted
-        lessons and summaries, retired ones included, oldest first."""
+        lessons and summaries, retired ones included, oldest first. A caller
+        that keeps `retired_memories` gives them, sparing a scan of `retired/`."""
         if reconcile:
             self.index.reconcile()
+        retired = self.retired_memories() if retired is None else retired
         found = [self._stored(m, current) for m, current in self.index.captured(session)]
-        found += [Stored(m, "retired") for m in self.retired_memories() if m.source.get("session") == session]
+        found += [Stored(m, "retired") for m in retired if m.source.get("session") == session]
         return sorted(found, key=lambda s: (s.memory.created, s.memory.id))
+
+    def captured_counts(self, *, reconcile: bool = True, retired: Iterable[Memory] | None = None) -> dict[str, int]:
+        """How many memories each session's captures hold, as `captured` counts them."""
+        if reconcile:
+            self.index.reconcile()
+        counts = self.index.captured_counts()
+        for memory in self.retired_memories() if retired is None else retired:
+            if isinstance(session := memory.source.get("session"), str):
+                counts[session] = counts.get(session, 0) + 1
+        return counts
 
     def version(self, *, reconcile: bool = True) -> Version:
         if reconcile:
