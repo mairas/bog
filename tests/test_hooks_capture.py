@@ -292,6 +292,13 @@ def test_a_capture_failure_ends_at_the_next_prompt_once_live_capture_is_switched
     assert failures.outstanding(env.root) == [] and started == []
 
 
+def test_a_prompt_with_live_capture_on_keeps_a_capture_failure(env: Env) -> None:
+    failures.record(env.root, "hook", hooks.CAPTURE, "OSError: cannot start the extractor", datetime.now(UTC))
+    env.config(LIVE)
+    env.prompt()
+    assert len(failures.outstanding(env.root)) == 1
+
+
 def test_a_batch_with_nothing_due_imports_neither_the_store_nor_the_config(env: Env) -> None:
     env.prompt()
     env.grow(10)
