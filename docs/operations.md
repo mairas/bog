@@ -70,7 +70,7 @@ Everything is under one root, `~/.bog` (`Path.home() / ".bog"`, so it follows `$
 | `state/pause.json` | When set, the time until which background work is paused after a quota, auth, unavailable or timeout abort. | `failures.py` |
 | `state/prompts.jsonl` | The hash of each prompt version the first time it was used. | `prompts/__init__.py` |
 | `state/sessions/<session id>/` | Per-session working state: the ledger of memory ids the session holds (`ledger.json`), the current turn, the detected scopes, the recall inbox (`ready/`, `claimed/`), registered workers (`workers/`). Nothing in bog removes these directories. | `state.py`, `ledger.py`, `hooks.py`, `inbox.py`, `spawn.py` |
-| `log/injections.jsonl` | Every block a hook injected, with the memory ids. | `injection_log.py` |
+| `log/injections.jsonl` | Every block a hook injected, with the memory ids; a session start or prompt that injected nothing, with none. | `injection_log.py` |
 | `log/failures.jsonl` | Every failure recorded, outstanding or not. | `failures.py` |
 | `log/sweep.jsonl` | Each session the sweep handled and the outcome. | `sweep.py` |
 | `log/worker.log`, `log/sweep.log` | The stderr of the detached recall workers and sweeps. | `hooks.py`, `spawn.py` |
