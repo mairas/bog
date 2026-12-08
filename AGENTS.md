@@ -48,6 +48,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/ledger.py` | A session's ledger: the memory ids its context holds, from deliveries and the transcript |
 | `src/bog/inbox.py` | A session's inbox: what workers found, claimed by an atomic rename |
 | `src/bog/observe.py` | The read model behind `bog serve`: the interactive sessions with their counts, one session's feed of auto-recall, explicit recall, captures and subagent runs, a memory's view and a search, each with the version an ETag needs; keeps opening lines, parsed transcripts and the log per process, and reconciles the index at most every 2 s |
+| `src/bog/serve.py` | `bog serve`: the read model as JSON routes and the page's assets from a fixed map, on 127.0.0.1 only; the Host allowlist, Fetch Metadata and Origin checks, the per-launch bearer token the page carries in its URL fragment, ETags from the read model's versions, and the browser opened through a private redirect file |
 | `src/bog/injection_log.py` | `log/injections.jsonl`: every block a hook injected, and every session start or prompt that injected nothing, with no ids |
 | `src/bog/failures.py` | Outstanding failures, their log, and the pause after a run-stopping one |
 | `src/bog/state.py` | bog's own state and log files beside the store: private, written atomically; the extractor's span rules, per-session claim, watermark and attempts, and the extracted layer's generation, the mark of a rebuild in progress, and the rebuild lock a rebuild's start and a live span's write take |
