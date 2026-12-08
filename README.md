@@ -47,6 +47,16 @@ Restart Claude Code after either. At each session start the plugin's version is 
 
 Hooks do nothing in bog's own background calls (`BOG_WORKER=1`) or under an Agent SDK `CLAUDE_CODE_ENTRYPOINT` (`sdk-*`); every other entrypoint gets them.
 
+## Watching recall
+
+```sh
+bog serve
+```
+
+opens a read-only page on `127.0.0.1` that lists every interactive session, most recently active first, and shows one session's feed: what auto-recall injected at session start, at each prompt and after tool batches; what the session and its subagents asked for with `search`, `get` and `bog transcripts`; and the memories captured from it, saved, extracted or summarized. Every subagent run is listed, with "no recall" when it made none. A memory's id opens its body, scopes, provenance, chain and the sessions auto-recall delivered it to; the search box searches current memories. The feed follows a running session.
+
+The link it prints carries a key that changes at each start; a tab left open shows a page asking for the new link. `--port` picks the port (default 26400, `0` for any free one), `--no-browser` only prints the link, and `--projects` reads transcripts from another directory than `~/.claude/projects`. It writes nothing but the index cache every reader refreshes.
+
 ## Session summaries
 
 A sweep writes one `summary` memory per quiet interactive session: one whose transcript has had no entry for 30 minutes. The session start and Stop hooks start it in the background, at most once per 15 minutes. A summary names its session in `source.session`, is scoped to the session's repo and dated to the session's last entry. A session that goes on and falls quiet again gets a new summary, folding in the new turns, that supersedes the earlier one, so a search as of a time between them finds the earlier. Sessions with fewer than three prompts get none, and `<private>...</private>` text never reaches the model.

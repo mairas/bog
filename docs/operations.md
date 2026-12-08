@@ -115,6 +115,8 @@ A quota, auth, unavailable or timeout abort pauses the background recall workers
 
 A session the sweep failed on five times is parked until its transcript grows; `bog status` lists it with its last error.
 
+To watch recall and capture as they happen, `bog serve` prints a link to a read-only page on `127.0.0.1` (port 26400 unless `--port` says otherwise) and opens it. The page needs that link: its key changes each time the server starts, so after a restart an open tab asks for the new one. A port already in use is an error, not a fallback; `--port 0` takes any free port. The first load of the session list reads the opening lines of every transcript and can take a few seconds; the counts on each row fill in as their transcripts are read. Ctrl-C stops it.
+
 ## Importing memories once
 
 `bog import` loads a JSON Lines file of memories with their history (the [README](../README.md#importing-memories) gives the record format). It refuses a store that holds any memory or any unreadable memory file (`import_file` in `importer.py`), so it runs once, into a store with no memories.
