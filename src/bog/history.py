@@ -34,7 +34,9 @@ settling after it writes nothing, then
 writes the rebuild's plan to `state/extract-rebuild-plan.json`; while the
 mark stays every run continues the rebuild at that generation. A mark with
 no plan file, a listing that did not finish, is listed afresh at the
-marked generation; an unreadable plan file stops the run. The plan fixes what the
+marked generation, and refuses without an older-sessions file holding the
+older sessions the mark records as given at the start; an unreadable plan
+file stops the run. The plan fixes what the
 rebuild re-extracts: every transcript through its last entry at the start,
 read from the session's start whatever its watermark, and every older
 session, each cut into spans in the same order. Every later run cuts the
@@ -550,9 +552,14 @@ def run(
     if marked is None and not dry_run:
         # Marked before the layer is listed, so a live span settling meanwhile is refused
         # rather than written under a generation the rebuild would not retire.
-        state.start_rebuild(root, now)
+        state.start_rebuild(root, now, tuple(s.id for s in sessions))
     generation = state.generation(root) + (1 if marked is None and dry_run else 0)
     try:
+        if marked is not None and plan is None:
+            # A listing that stopped before its plan was saved is listed again from the same older sessions.
+            missing = set(marked.older) - {s.id for s in sessions}
+            if missing:
+                raise MissingOlder(sorted(missing))
         listed = rebuild_units(store, settings, now, projects, sessions, generation, plan)
     except MissingOlder as e:
         print(

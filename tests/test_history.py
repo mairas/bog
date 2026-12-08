@@ -847,7 +847,7 @@ def test_a_quota_abort_in_a_rebuild_pauses_and_the_resumed_run_keeps_the_generat
     assert run(store, projects, now, older_file=fixture.older, rebuild=True) == 1
     until = failures.paused_until(store.root, now)
     assert until is not None
-    assert state.rebuilding(store.root) == state.Rebuild(2, now)
+    assert state.rebuilding(store.root) == state.Rebuild(2, now, (OLDER_SID,))
     halyards = next(m for m in layers.first if m.title == FIRST["bravo-one"])
     assert store.head(halyards.id) == halyards
     claude_stub.queue_keyed(*replies)
@@ -1242,6 +1242,64 @@ def test_a_rebuild_whose_listing_failed_after_its_mark_resumes_from_the_mark(
     assert state.rebuilding(store.root) is None and state.generation(store.root) == 2
     assert all(store.get(m.id) is None for m in layers.retired)
     assert {m.source.get("generation") for m in extracted(store) if m.id != layers.kept.id} == {"2"}
+
+
+def interrupted_listing(
+    fixture: Fixture, store: Store, projects: Path, now: datetime, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A rebuild started with the older sessions stops while it lists the layer, before its plan is saved."""
+    real = history.rebuild_units
+
+    def unreadable(*args: object, **kwargs: object) -> history.RebuildListing:
+        raise OSError("the projects directory went away")
+
+    monkeypatch.setattr(history, "rebuild_units", unreadable)
+    with pytest.raises(OSError):
+        run(store, projects, now, older_file=fixture.older, rebuild=True)
+    monkeypatch.setattr(history, "rebuild_units", real)
+    assert not (store.root / "state" / history.REBUILD_PLAN_FILE).exists()
+
+
+def test_a_rebuild_marked_with_older_sessions_and_no_plan_refuses_to_go_on_without_them(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    layers = first_generation(fixture, store, projects, now, claude_stub)
+    interrupted_listing(fixture, store, projects, now, monkeypatch)
+    capsys.readouterr()
+    before = snapshot(store.root)
+    claude_stub.queue_keyed(*generation_replies(fixture, SECOND))
+    assert run(store, projects, now) == 1
+    assert claude_stub.calls() == [] and snapshot(store.root) == before
+    assert f"--older file holding {OLDER_SID}" in capsys.readouterr().err
+    bilge = next(m for m in layers.first if m.title == FIRST["older-one"])
+    assert store.head(bilge.id) == bilge
+
+
+def test_a_dry_run_of_a_rebuild_marked_with_no_plan_writes_nothing(
+    fixture: Fixture,
+    store: Store,
+    projects: Path,
+    now: datetime,
+    claude_stub: StubClaude,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    first_generation(fixture, store, projects, now, claude_stub)
+    interrupted_listing(fixture, store, projects, now, monkeypatch)
+    capsys.readouterr()
+    before = snapshot(store.root)
+    claude_stub.queue()
+    assert run(store, projects, now, older_file=fixture.older, dry_run=True) == 0
+    assert claude_stub.calls() == [] and snapshot(store.root) == before
+    out = capsys.readouterr().out
+    assert "rebuild: generation 2 in progress" in out
+    assert "older sessions: 1 pending, 0 done, 1 session" in out
 
 
 def test_a_rebuild_with_an_unreadable_plan_stops(

@@ -11,8 +11,8 @@ watermark (the last entry extracted), the attempts that failed since, and
 the timeouts on the span's current end.
 
 The extracted layer's generation is stamped on every extracted memory. A
-rebuild marks itself in progress with the raised generation and its start
-time, then records the raised generation; the mark stays until the
+rebuild marks itself in progress with the raised generation, its start
+time and the older sessions it was given, then records the raised generation; the mark stays until the
 rebuild finishes, and while it stays every history run continues the
 rebuild at the marked generation. A readable mark's generation counts as
 the generation, so a crash between the two writes leaves a rebuild at the
@@ -212,6 +212,7 @@ def generation(root: Path) -> int:
 class Rebuild:
     generation: int
     started: datetime | None  # None when the mark cannot be read
+    older: tuple[str, ...] = ()  # the older sessions given at the start, which a resume needs
 
 
 @contextmanager
@@ -230,20 +231,23 @@ def rebuilding(root: Path) -> Rebuild | None:
     path = root / STATE_DIR / REBUILD_FILE
     if not path.exists():
         return None
-    started = (read_json(path) or {}).get("started")
+    mark = read_json(path) or {}
+    started, older = mark.get("started"), mark.get("older")
     try:
         at = datetime.fromisoformat(started) if isinstance(started, str) else None
     except ValueError:
         at = None
-    return Rebuild(generation(root), at)
+    ids = cast(list[object], older) if isinstance(older, list) else []
+    return Rebuild(generation(root), at, tuple(i for i in ids if isinstance(i, str)))
 
 
-def start_rebuild(root: Path, now: datetime) -> Rebuild:
+def start_rebuild(root: Path, now: datetime, older: tuple[str, ...] = ()) -> Rebuild:
     with rebuild_lock(root, exclusive=True):
         raised = generation(root) + 1
-        write_json(root / STATE_DIR / REBUILD_FILE, {"generation": raised, "started": now.isoformat()})
+        mark = {"generation": raised, "started": now.isoformat(), "older": list(older)}
+        write_json(root / STATE_DIR / REBUILD_FILE, mark)
         write_json(root / STATE_DIR / GENERATION_FILE, {"generation": raised})
-    return Rebuild(raised, now)
+    return Rebuild(raised, now, older)
 
 
 def finish_rebuild(root: Path) -> None:
