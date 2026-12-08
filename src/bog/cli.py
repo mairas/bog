@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import argparse
-import glob
 import os
 import re
 import sys
@@ -268,17 +267,10 @@ def transcripts_command(args: argparse.Namespace) -> int:
     return 0
 
 
-def transcript_of(session: str, projects: Path) -> Path | None:
-    given = Path(session)
-    if given.suffix == ".jsonl" and given.is_file():
-        return given
-    return next(iter(sorted(projects.glob(f"*/{glob.escape(session)}.jsonl"))), None)
-
-
 def extract_command(args: argparse.Namespace, settings: config.Config, store: Store) -> int:
     from bog import claude, extract, sweep
 
-    path = transcript_of(args.session, args.projects)
+    path = transcripts.transcript_of(args.session, args.projects)
     if path is None:
         print(f"bog: no transcript for {args.session}", file=sys.stderr)
         return 1

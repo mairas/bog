@@ -428,6 +428,14 @@ def test_scanning_stops_at_a_non_interactive_entrypoint(work: Path, entrypoint: 
     assert (t.scan(path, rest).entrypoint, len(list(rest))) == (entrypoint, 1)
 
 
+def test_a_session_names_its_transcript_by_id_or_by_path(work: Path) -> None:
+    path = write_session(work, "p", "s1", quiet_session())
+    assert t.transcript_of("s1", work) == path
+    assert t.transcript_of(str(path), work / "elsewhere") == path
+    assert t.transcript_of("s*", work) is None
+    assert t.transcript_of("s2", work) is None
+
+
 @pytest.mark.parametrize(
     ("entrypoint", "interactive"),
     [("cli", True), ("claude-desktop", True), ("sdk-cli", False), ("sdk-ts", False), ("mcp", False), (None, False)],

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import fnmatch
+import glob
 import json
 import os
 import re
@@ -549,6 +550,14 @@ def classify(
     if done is not None and last <= done:
         return "unchanged", project
     return "eligible", project
+
+
+def transcript_of(session: str, projects: Path) -> Path | None:
+    """A transcript given by its path, or a session's under the projects directory."""
+    given = Path(session)
+    if given.suffix == TRANSCRIPT_SUFFIX and given.is_file():
+        return given
+    return next(iter(sorted(projects.glob(f"*/{glob.escape(session)}{TRANSCRIPT_SUFFIX}"))), None)
 
 
 def top_level_transcripts(root: StrPath) -> list[Path]:
