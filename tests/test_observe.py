@@ -220,6 +220,38 @@ def test_each_transcript_is_named_once_and_a_new_one_is_picked_up(
     assert sorted(p.stem for p in scanned) == [SESSION_A, SESSION_B]
 
 
+def test_a_session_opened_by_a_slash_command_shows_its_first_prompt_once_one_arrives(
+    root: Path, projects: Path
+) -> None:
+    s = session(SESSION_A)
+    s.user(
+        "<command-name>/model</command-name>\n<command-message>model</command-message>\n<command-args></command-args>"
+    )
+    write(projects, s, NOW - timedelta(minutes=5))
+    clock = Clock()
+    o = observer(root, projects, clock=clock)
+    [row] = o.sessions(NOW).rows
+    assert (row.session, row.first_prompt) == (SESSION_A, None)
+    s.prompt("tune the windlass relay")
+    write(projects, s, NOW)
+    clock.at += observe.RECONCILE_EVERY_S
+    [row] = o.sessions(NOW).rows
+    assert row.first_prompt == "tune the windlass relay"
+    assert rows(o.sessions(NOW, query="windlass")) == [SESSION_A]
+
+
+def test_a_non_interactive_transcript_with_a_prompt_stays_unlisted(root: Path, projects: Path) -> None:
+    s = session(SESSION_A, entrypoint="sdk-cli")
+    s.prompt("a background task")
+    write(projects, s, NOW)
+    clock = Clock()
+    o = observer(root, projects, clock=clock)
+    assert o.sessions(NOW).total == 0
+    clock.at += observe.RECONCILE_EVERY_S
+    assert o.sessions(NOW).total == 0
+    assert o.feed(SESSION_A, NOW) is None
+
+
 def test_a_first_prompt_is_masked_and_never_store_text_withheld(root: Path, projects: Path) -> None:
     s = session(SESSION_A, cwd="/work/acme-portal")
     s.prompt(f"deploy with {GITHUB_TOKEN} for Acme")
