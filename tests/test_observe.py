@@ -240,15 +240,26 @@ def test_a_session_opened_by_a_slash_command_shows_its_first_prompt_once_one_arr
     assert rows(o.sessions(NOW, query="windlass")) == [SESSION_A]
 
 
-def test_a_non_interactive_transcript_with_a_prompt_stays_unlisted(root: Path, projects: Path) -> None:
+def test_a_non_interactive_transcript_with_a_prompt_stays_unlisted_and_is_read_once(
+    root: Path, projects: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     s = session(SESSION_A, entrypoint="sdk-cli")
     s.prompt("a background task")
     write(projects, s, NOW)
+    scanned: list[Path] = []
+    real = t.scan_head
+
+    def counted(path: Path) -> t.Info:
+        scanned.append(path)
+        return real(path)
+
+    monkeypatch.setattr(t, "scan_head", counted)
     clock = Clock()
     o = observer(root, projects, clock=clock)
     assert o.sessions(NOW).total == 0
     clock.at += observe.RECONCILE_EVERY_S
     assert o.sessions(NOW).total == 0
+    assert [p.stem for p in scanned] == [SESSION_A]
     assert o.feed(SESSION_A, NOW) is None
 
 
