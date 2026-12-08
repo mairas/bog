@@ -12,7 +12,7 @@ import stat
 import threading
 from collections.abc import Iterator
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
 from urllib.parse import unquote, urlsplit
@@ -350,6 +350,24 @@ def test_a_malformed_request_gets_a_json_error_with_the_security_headers(running
     assert head.startswith(b"HTTP/1.0 400 ")
     assert b"Content-Security-Policy: default-src 'self'; frame-ancestors 'none'" in head
     assert json.loads(rest) == {"error": "bad-request", "message": "Bad Request"}
+
+
+def test_a_failing_read_model_is_a_json_500_that_names_nothing(
+    running: Running, monkeypatch: pytest.MonkeyPatch, capfd: pytest.CaptureFixture[str]
+) -> None:
+    leaked = "/home/x/secret.jsonl"
+
+    def failing(session: str, now: datetime) -> None:
+        raise RuntimeError(f"cannot read {leaked}")
+
+    monkeypatch.setattr(running.server.observer, "feed", failing)
+    response = running.request(f"/api/sessions/{SESSION_A}")
+    assert response.status == 500
+    assert response.json()["error"] == "internal"
+    for name, value in SECURITY_HEADERS.items():
+        assert response.header(name) == value, name
+    assert leaked.encode() not in response.body and b"cannot read" not in response.body
+    assert leaked in capfd.readouterr().err, "the traceback goes to the terminal"
 
 
 # --- ETags --------------------------------------------------------------------------------
