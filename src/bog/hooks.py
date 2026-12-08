@@ -393,15 +393,25 @@ def _capture(root: Path, payload: Payload, turn: Turn, *, complete: bool) -> Non
     """Live capture for Stop and a batch: an error is recorded, never lost
     with the hook's other work. The next capture that starts an extractor
     ends it, so one that starts none leaves the failures alone; with live
-    capture switched off, any Stop or batch ends it."""
+    capture switched off, the next prompt ends it."""
     try:
         started = capture_if_due(root, payload, turn, complete=complete)
     except Exception as e:
         _record_error(root, CAPTURE, e)
         return
-    if (started or not turn.live) and (root / STATE_DIR / FAILURES_FILE).exists():
+    if started and (root / STATE_DIR / FAILURES_FILE).exists():
         from bog import failures
 
+        failures.succeed(root, "hook", CAPTURE)
+
+
+def _end_capture_failure(root: Path) -> None:
+    """With live capture switched off, no capture will end its failure: the prompt hook does."""
+    if not (root / STATE_DIR / FAILURES_FILE).exists():
+        return
+    from bog import failures
+
+    if any((f.job, f.unit) == ("hook", CAPTURE) for f in failures.outstanding(root)):
         failures.succeed(root, "hook", CAPTURE)
 
 
@@ -539,6 +549,8 @@ def user_prompt_submit(root: Path, payload: Payload) -> dict[str, object] | None
     settings = _load_settings(root)
     turn = _new_turn(prompt_id, settings.recall, settings.extract)
     _save_turn(directory, turn)
+    if not turn.live:
+        _end_capture_failure(root)
     spawn.cancel(directory, keep=prompt_id)
 
     candidates: list[tuple[int, str]] = []
