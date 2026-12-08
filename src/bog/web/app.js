@@ -792,10 +792,15 @@
   }
 
   // Clicks and keys in the feed and the search results.
+  function openFrom(row, box, id) {
+    panelOpener = { box: box.id, rk: row.dataset.rk };
+    go({ memory: id });
+  }
+
   function onMemClick(ev, expanded, rerender) {
     const opener = ev.target.closest("[data-open]");
     if (opener) {
-      go({ memory: opener.dataset.open });
+      openFrom(opener.closest(".rv"), ev.currentTarget, opener.dataset.open);
       return;
     }
     if (ev.target.closest(".body")) return;
@@ -819,7 +824,7 @@
       toggle(row, expanded, rerender);
     } else if (ev.key === "o" && row.dataset.m) {
       ev.preventDefault();
-      go({ memory: row.dataset.m });
+      openFrom(row, box, row.dataset.m);
     } else rove(ev, [...box.querySelectorAll(".rv")], row);
   }
 
@@ -946,11 +951,16 @@
   // --- the memory panel --------------------------------------------------------------------
 
   const panel = { id: null, data: null, status: "closed", error: "" };
+  let panelOpener = null; // the feed or result row that opened the panel
 
   async function openPanel(id) {
     if (!id) {
+      const inside = $("panel").contains(document.activeElement);
       Object.assign(panel, { id: null, data: null, status: "closed" });
-      return renderPanel();
+      renderPanel();
+      if (inside) returnFocus();
+      panelOpener = null;
+      return;
     }
     Object.assign(panel, { id, data: null, status: "loading" });
     renderPanel();
@@ -964,6 +974,15 @@
       Object.assign(panel, { status: "error", error: e.status === 404 ? "missing" : reason(e) });
     }
     renderPanel();
+  }
+
+  /** Closing the panel from inside it puts focus back on the row that opened it. */
+  function returnFocus() {
+    const box = panelOpener && $(panelOpener.box);
+    const row = box && [...box.querySelectorAll(".rv")].find((r) => r.dataset.rk === panelOpener.rk);
+    if (!row) return;
+    for (const r of box.querySelectorAll(".rv")) r.tabIndex = r === row ? 0 : -1;
+    row.focus();
   }
 
   function link(text, onclick, mono = false) {
