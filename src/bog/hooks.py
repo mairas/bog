@@ -422,8 +422,7 @@ def _end_capture_failure(root: Path) -> None:
         return
     from bog import failures
 
-    if any((f.job, f.unit) == ("hook", CAPTURE) for f in failures.outstanding(root)):
-        failures.succeed(root, "hook", CAPTURE)
+    failures.succeed(root, "hook", CAPTURE)
 
 
 def capture_span_end(root: Path, payload: Payload, *, complete: bool) -> None:
