@@ -46,6 +46,7 @@ API = "/api/"
 SESSIONS = "/api/sessions"
 MAX_OFFSET_DIGITS = 9
 TOKEN_MESSAGE = "This page needs the link `bog serve` printed in its terminal."
+INTERNAL_MESSAGE = "bog serve failed; see its terminal."
 JSON_TYPE = "application/json; charset=utf-8"
 ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
@@ -141,7 +142,7 @@ class Handler(BaseHTTPRequestHandler):
             self.close_connection = True
         except Exception:
             traceback.print_exc(file=sys.stderr)
-            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "internal", "bog serve failed; see its terminal.")
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "internal", INTERNAL_MESSAGE)
 
     def _respond(self) -> None:
         if self.headers.get("Host") not in self.app.hosts:
@@ -180,13 +181,7 @@ class Handler(BaseHTTPRequestHandler):
     def _api(self, path: str, query: dict[str, list[str]]) -> None:
         observer, now = self.app.observer, self.app.now()
         if path == SESSIONS:
-            text = query.get("q", [""])[0]
-            offset = _count(query.get("offset", ["0"])[0])
-            if offset is None:
-                return self._error(HTTPStatus.BAD_REQUEST, "bad-request", "offset is not a count.")
-            etag = _etag(observer.sessions_version(now), text, offset)
-            if not self._fresh(etag):
-                self._json(observer.sessions(now, text, offset), etag)
+            self._sessions(query, now)
         elif path.startswith(SESSIONS + "/"):
             session = path.removeprefix(SESSIONS + "/")
             version = observer.feed_version(session, now) if session and "/" not in session else None
@@ -210,6 +205,28 @@ class Handler(BaseHTTPRequestHandler):
         else:
             self._not_found()
 
+    def _sessions(self, query: dict[str, list[str]], now: datetime) -> None:
+        """The list; its every error names the projects directory, so a page
+        whose first load failed can still say which directory it reads."""
+        observer = self.app.observer
+        shown = {"projects": observer.shown_projects}
+        text = query.get("q", [""])[0]
+        offset = _count(query.get("offset", ["0"])[0])
+        if offset is None:
+            return self._error(HTTPStatus.BAD_REQUEST, "bad-request", "offset is not a count.", fields=shown)
+        try:
+            etag = _etag(observer.sessions_version(now), text, offset)
+            if not self._fresh(etag):
+                self._json(observer.sessions(now, text, offset), etag)
+        except observe.ProjectsUnreadable as e:
+            message = f"Could not read {e.projects}: {e.reason}."
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "projects", message, fields={**shown, "reason": e.reason})
+        except (BrokenPipeError, ConnectionResetError):
+            raise
+        except Exception:
+            traceback.print_exc(file=sys.stderr)
+            self._error(HTTPStatus.INTERNAL_SERVER_ERROR, "internal", INTERNAL_MESSAGE, fields=shown)
+
     def _fresh(self, etag: str) -> bool:
         """Answers 304 when the client holds this version."""
         held = self.headers.get("If-None-Match")
@@ -227,8 +244,15 @@ class Handler(BaseHTTPRequestHandler):
     def _not_found(self) -> None:
         self._error(HTTPStatus.NOT_FOUND, "not-found", "Not found.")
 
-    def _error(self, status: HTTPStatus, code: str, message: str, headers: dict[str, str] | None = None) -> None:
-        body = json.dumps({"error": code, "message": message}).encode()
+    def _error(
+        self,
+        status: HTTPStatus,
+        code: str,
+        message: str,
+        headers: dict[str, str] | None = None,
+        fields: dict[str, str] | None = None,
+    ) -> None:
+        body = json.dumps({"error": code, "message": message, **(fields or {})}, ensure_ascii=False).encode()
         self._send(status, body, JSON_TYPE, headers or {})
 
     def _send(self, status: HTTPStatus, body: bytes, kind: str, headers: dict[str, str] | None = None) -> None:

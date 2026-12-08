@@ -163,6 +163,15 @@ class SessionRow:
     label: str | None
 
 
+class ProjectsUnreadable(Exception):
+    """The projects directory, missing or refused, so no session can be listed."""
+
+    def __init__(self, projects: str, reason: str) -> None:
+        super().__init__(f"{projects}: {reason}")
+        self.projects = projects  # home shortened to ~
+        self.reason = reason
+
+
 @dataclass(frozen=True)
 class SessionPage:
     rows: tuple[SessionRow, ...]
@@ -372,7 +381,7 @@ class Observer:
     ) -> None:
         self.root = root
         self.projects = projects
-        self._shown_projects = _home_shortened(projects)
+        self.shown_projects = _home_shortened(projects)
         self.never_store = tuple(never_store)
         self._monotonic = monotonic
         self._names: dict[str, _Named] = {}  # by path: strings, since 11,000 Paths cost tens of ms
@@ -422,7 +431,7 @@ class Observer:
         for row in page:
             if (listed := listing.get(row.session)) is not None and self._stale(listed):
                 self._counter.submit(listed.session, lambda listed=listed: self._count(listed))
-        return SessionPage(page, len(rows), offset, self._shown_projects)
+        return SessionPage(page, len(rows), offset, self.shown_projects)
 
     def sessions_version(self, now: datetime) -> str:
         listing = self._list(fresh=True)
@@ -477,7 +486,11 @@ class Observer:
                 return self._listing
             listing: dict[str, _Listed] = {}
             top_level: set[str] = set()
-            for name, path in _top_level(self.projects):
+            try:
+                directories = list(os.scandir(self.projects))
+            except OSError as e:
+                raise ProjectsUnreadable(self.shown_projects, e.strerror or type(e).__name__) from e
+            for name, path in _top_level(directories):
                 session = name.removesuffix(TRANSCRIPT_SUFFIX)
                 top_level.add(session)
                 known = self._names.get(path)
@@ -668,7 +681,12 @@ class Observer:
     def _find(self, session: str) -> _Listed | None:
         """A listed session, re-listing at most every `RECONCILE_EVERY_S` for one not seen yet."""
         listed = self._listing.get(session)
-        return listed if listed is not None else self._list(fresh=False).get(session)
+        if listed is not None:
+            return listed
+        try:
+            return self._list(fresh=False).get(session)
+        except ProjectsUnreadable:  # the list reports it; a feed from the log alone still shows
+            return None
 
     # --- memories
 
@@ -852,12 +870,8 @@ def _home_shortened(path: Path) -> str:
     return f"~/{path.relative_to(home)}" if path.is_relative_to(home) and path != home else str(path)
 
 
-def _top_level(projects: Path) -> Iterator[tuple[str, str]]:
+def _top_level(directories: list[os.DirEntry[str]]) -> Iterator[tuple[str, str]]:
     """<project>/<session>.jsonl, each name and path; subagent transcripts live deeper."""
-    try:
-        directories = list(os.scandir(projects))
-    except OSError:
-        return
     for directory in directories:
         if not directory.is_dir():
             continue

@@ -3,6 +3,7 @@ synthetic root and projects directory."""
 
 from __future__ import annotations
 
+import errno
 import http.client
 import json
 import os
@@ -10,7 +11,8 @@ import signal
 import socket
 import stat
 import threading
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -24,7 +26,7 @@ from bog.cli import SERVE_PORT, main, parser
 from tests import serve_data
 from tests.conftest import NOW
 from tests.eval.builder import START
-from tests.test_observe import SESSION_A, Clock, draft, logged, observer, save, session, write
+from tests.test_observe import SESSION_A, Clock, draft, logged, observer, save, session, unreadable, write
 
 TOKEN = "t" + "o" * 10 + "ken-" + "x" * 20
 OTHER = "f" * 43
@@ -92,11 +94,17 @@ def running(work: Path) -> Iterator[Running]:
     write(projects, s, NOW - timedelta(minutes=1))
     memory = save(root, draft("Parser"))
     logged(root, START, SESSION_A, "SessionStart", (memory.id,))
-    server = serve.Server(observer(root, projects, clock=Clock()), TOKEN, 0, now=lambda: NOW)
+    with serving(observer(root, projects, clock=Clock()), memory.id) as r:
+        yield r
+
+
+@contextmanager
+def serving(o: observe.Observer, memory_id: int = 0) -> Generator[Running]:
+    server = serve.Server(o, TOKEN, 0, now=lambda: NOW)
     thread = threading.Thread(target=server.serve_forever, args=(0.01,), daemon=True)
     thread.start()
     try:
-        yield Running(server, server.server_address[1], memory.id)
+        yield Running(server, server.server_address[1], memory_id)
     finally:
         server.shutdown()
         server.server_close()
@@ -266,11 +274,57 @@ def test_head_sends_the_headers_and_no_body(running: Running) -> None:
     assert response.body == b""
 
 
-def test_an_offset_that_is_not_a_count_is_a_400(running: Running) -> None:
+def test_an_offset_that_is_not_a_count_is_a_400_naming_the_projects_directory(running: Running) -> None:
     for offset in ("x", "-1", "1e3"):
         response = running.request(f"/api/sessions?offset={offset}")
         assert response.status == 400
         assert response.json()["error"] == "bad-request"
+        assert response.json()["projects"] == running.server.observer.shown_projects
+
+
+@pytest.mark.parametrize("state", ["missing", "unreadable"])
+def test_a_projects_directory_that_cannot_be_read_is_an_error_naming_it_and_the_reason(
+    work: Path, monkeypatch: pytest.MonkeyPatch, state: str
+) -> None:
+    if state == "unreadable" and os.geteuid() == 0:
+        pytest.skip("root reads a directory whatever its mode")
+    monkeypatch.setenv("HOME", str(work))
+    projects = work / "projects"
+    if state == "unreadable":
+        projects.mkdir()
+    closed = unreadable(projects) if state == "unreadable" else nullcontext()
+    with closed, serving(observer(work / "bog", projects)) as r:
+        response = r.request("/api/sessions")
+    reason = os.strerror(errno.EACCES if state == "unreadable" else errno.ENOENT)
+    assert response.status == 500
+    body = response.json()
+    assert (body["error"], body["projects"], body["reason"]) == ("projects", "~/projects", reason)
+    assert body["message"] == f"Could not read ~/projects: {reason}."
+
+
+def test_a_readable_empty_projects_directory_lists_nothing_naming_it(
+    work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(work))
+    (work / "projects").mkdir()
+    with serving(observer(work / "bog", work / "projects")) as r:
+        response = r.request("/api/sessions")
+    assert response.status == 200
+    assert response.json()["projects"] == "~/projects", "home is shortened before the path reaches the page"
+    assert response.json()["rows"] == []
+
+
+def test_a_failing_session_list_is_a_500_naming_the_projects_directory(
+    running: Running, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def failing(now: datetime, query: str = "", offset: int = 0) -> None:
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(running.server.observer, "sessions", failing)
+    response = running.request("/api/sessions")
+    assert response.status == 500
+    assert response.json()["error"] == "internal"
+    assert response.json()["projects"] == running.server.observer.shown_projects
 
 
 @pytest.mark.parametrize(

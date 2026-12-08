@@ -123,7 +123,10 @@
       body = null;
     }
     if (response.status === 403 && body && body.error === "token") throw { kind: "token", message: body.message };
-    if (!response.ok) throw { kind: "http", status: response.status, message: body && body.message };
+    if (!response.ok) {
+      const { error: code, message, projects, reason: osReason } = body || {};
+      throw { kind: "http", status: response.status, code, message, projects, osReason };
+    }
     answered = true;
     reconnected();
     return { data: body, etag: response.headers.get("ETag") };
@@ -231,7 +234,7 @@
 
   // --- the session list -----------------------------------------------------------------
 
-  const list = { rows: [], total: 0, etag: null, q: "", status: "loading", error: "", filter: "", projects: "" };
+  const list = { rows: [], total: 0, etag: null, q: "", status: "loading", error: "", unreadable: false, filter: "", projects: "" };
   const rowEls = new Map();
   let filterTimer = 0;
 
@@ -256,7 +259,9 @@
       }
     } catch (e) {
       if (!handled(e)) {
-        Object.assign(list, { status: "error", error: reason(e) });
+        const unreadable = e.code === "projects";
+        Object.assign(list, { status: "error", error: unreadable ? `${e.osReason}.` : reason(e), unreadable });
+        if (e.projects) list.projects = e.projects;
         renderSessions();
       }
     }
@@ -330,8 +335,8 @@
         h(
           "div",
           { class: "msg" },
-          list.projects
-            ? h("strong", {}, "Could not read ", h("span", { class: "mono", text: list.projects }), ":")
+          list.unreadable
+            ? h("strong", {}, "Could not read ", h("span", { class: "mono", text: list.projects }), ".")
             : h("strong", { text: "Could not read the sessions." }),
           list.error,
           retryButton(retrySessions)

@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import re
 import threading
+from collections.abc import Generator
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -181,6 +184,46 @@ def test_a_filter_finds_sessions_beyond_the_first_page_and_pages_follow(root: Pa
     assert rows(o.sessions(NOW, query="WINDLASS")) == ["00000000-0000-4000-8000-000000000000"]
     assert rows(o.sessions(NOW, query="repo54")) == ["00000054-0000-4000-8000-000000000000"]
     assert o.sessions(NOW, query="nothing like it").total == 0
+
+
+@contextmanager
+def unreadable(path: Path) -> Generator[None]:
+    """The directory closed to its owner, and opened again so the work directory can be removed."""
+    path.chmod(0)
+    try:
+        yield
+    finally:
+        path.chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory whatever its mode")
+def test_an_unreadable_projects_directory_is_an_error_naming_it_and_the_reason(
+    root: Path, projects: Path, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(work))
+    o = observer(root, projects)
+    with unreadable(projects), pytest.raises(observe.ProjectsUnreadable) as caught:
+        o.sessions(NOW)
+    assert (caught.value.projects, caught.value.reason) == ("~/projects", os.strerror(errno.EACCES))
+
+
+def test_a_missing_projects_directory_is_an_error_naming_it_and_the_reason(
+    root: Path, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(work))
+    o = observer(root, work / "mistyped")
+    with pytest.raises(observe.ProjectsUnreadable) as caught:
+        o.sessions(NOW)
+    assert (caught.value.projects, caught.value.reason) == ("~/mistyped", os.strerror(errno.ENOENT))
+    assert o.feed_version(SESSION_A, NOW) is None, "a feed is still looked up, and found missing"
+
+
+def test_a_readable_empty_projects_directory_is_an_empty_list(
+    root: Path, projects: Path, work: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(work))
+    page = observer(root, projects).sessions(NOW)
+    assert (page.rows, page.total, page.projects) == ((), 0, "~/projects")
 
 
 def test_a_session_without_an_injection_log_or_a_store_is_listed(root: Path, projects: Path) -> None:
