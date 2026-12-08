@@ -8,7 +8,7 @@ html,body{height:100%}
 body{margin:0;background:var(--bg);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;display:flex;flex-direction:column;overflow:hidden}
 .mono,code{font-family:ui-monospace,"SF Mono",Menlo,monospace;font-size:13px}
 button,input{font:inherit;color:inherit}
-:focus-visible{outline:2px solid var(--acc);outline-offset:1px}
+:focus-visible{outline:2px solid var(--acc-ink);outline-offset:1px}
 header{display:flex;align-items:center;gap:16px;padding:8px 16px;border-bottom:1px solid var(--rule);background:var(--pane);flex:none}
 header h1{font-size:15px;margin:0;font-weight:650;letter-spacing:-.01em}
 header input{flex:0 1 380px;padding:6px 10px;border:1px solid var(--rule);border-radius:4px;background:var(--bg);font-size:14px}
