@@ -11,11 +11,15 @@ watermark (the last entry extracted), the attempts that failed since, and
 the timeouts on the span's current end.
 
 The extracted layer's generation is stamped on every extracted memory. A
-rebuild raises it, then marks itself in progress with its start time; the
-mark stays until the rebuild finishes, and while it stays every history
-run continues the rebuild at the recorded generation. The generation is
-written first, so a crash between the two writes leaves a raised
-generation and no rebuild, never a rebuild at a generation not recorded.
+rebuild marks itself in progress with the raised generation and its start
+time, then records the raised generation; the mark stays until the
+rebuild finishes, and while it stays every history run continues the
+rebuild at the marked generation. A readable mark's generation counts as
+the generation, so a crash between the two writes leaves a rebuild at the
+raised generation, and finishing records it before removing the mark.
+Starting a rebuild holds the rebuild lock exclusively, and a span that
+checks for a rebuild and then writes holds it shared, so no span written
+under an earlier generation lands after the mark.
 
 This module stays light, standard library only and nothing that imports
 PyYAML or SQLite, because hooks run it on every tool batch.
@@ -52,6 +56,8 @@ GENERATION_FILE = "extract-generation.json"
 FIRST_GENERATION = 1
 # Under state/: present while a rebuild of the extracted layer is in progress.
 REBUILD_FILE = "extract-rebuild.json"
+# Under state/: held exclusively to start a rebuild, shared by a span's last check and its write.
+REBUILD_LOCK_FILE = "extract-rebuild.lock"
 COMPACTION, SIZE, AGE, QUIET = "compaction", "size", "age", "quiet"
 
 
@@ -189,17 +195,34 @@ def claim(root: Path, session_id: str) -> Generator[bool]:
         os.close(fd)
 
 
-def generation(root: Path) -> int:
-    value = (read_json(root / STATE_DIR / GENERATION_FILE) or {}).get("generation")
+def _recorded(path: Path) -> int | None:
+    value = (read_json(path) or {}).get("generation")
     if isinstance(value, int) and not isinstance(value, bool) and value >= FIRST_GENERATION:
         return value
-    return FIRST_GENERATION
+    return None
+
+
+def generation(root: Path) -> int:
+    """The recorded generation, or the rebuild's marked one when that is higher."""
+    recorded = _recorded(root / STATE_DIR / GENERATION_FILE) or FIRST_GENERATION
+    return max(recorded, _recorded(root / STATE_DIR / REBUILD_FILE) or FIRST_GENERATION)
 
 
 @dataclass(frozen=True)
 class Rebuild:
     generation: int
     started: datetime | None  # None when the mark cannot be read
+
+
+@contextmanager
+def rebuild_lock(root: Path, *, exclusive: bool) -> Generator[None]:
+    directory = private_dir(root / STATE_DIR)
+    fd = os.open(directory / REBUILD_LOCK_FILE, os.O_RDWR | os.O_CREAT, PRIVATE_FILE)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
+    finally:
+        os.close(fd)
 
 
 def rebuilding(root: Path) -> Rebuild | None:
@@ -216,11 +239,15 @@ def rebuilding(root: Path) -> Rebuild | None:
 
 
 def start_rebuild(root: Path, now: datetime) -> Rebuild:
-    raised = generation(root) + 1
-    write_json(root / STATE_DIR / GENERATION_FILE, {"generation": raised})
-    write_json(root / STATE_DIR / REBUILD_FILE, {"generation": raised, "started": now.isoformat()})
+    with rebuild_lock(root, exclusive=True):
+        raised = generation(root) + 1
+        write_json(root / STATE_DIR / REBUILD_FILE, {"generation": raised, "started": now.isoformat()})
+        write_json(root / STATE_DIR / GENERATION_FILE, {"generation": raised})
     return Rebuild(raised, now)
 
 
 def finish_rebuild(root: Path) -> None:
-    (root / STATE_DIR / REBUILD_FILE).unlink(missing_ok=True)
+    path = root / STATE_DIR / REBUILD_FILE
+    if path.exists():
+        write_json(root / STATE_DIR / GENERATION_FILE, {"generation": generation(root)})
+    path.unlink(missing_ok=True)

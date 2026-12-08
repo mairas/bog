@@ -49,7 +49,11 @@ writes nothing new; an entry extracted under any session counts as done.
 
 While a rebuild of the extracted layer is in progress, the extractor
 extracts nothing: it checks under the session's claim before each span, and
-a span whose generation changed during its model calls writes nothing.
+a span that finds a rebuild marked or its generation changed when it comes
+to write writes nothing. That last check and the write hold the rebuild
+lock shared, and a rebuild starts under it exclusively, so a span written
+under the generation before is written before the mark, and the rebuild's
+listing finds it.
 
 `bog extract`, live capture and the sweep run a session's spans one after
 another (`extract_all`); live capture and the sweep record a failed span
@@ -799,8 +803,10 @@ def settle(
     call counts an attempt; a timeout, the first time, and every other
     abort are raised with nothing written. `last` is the transcript's last
     entry, which a parked session waits for to change. Given the generation
-    the span started at, a span finding another by its write, a rebuild
-    started meanwhile, writes nothing and leaves the watermark."""
+    the span started at, a span that finds a rebuild marked or the
+    generation changed when it comes to write writes nothing and leaves the
+    watermark; the check and the write hold the rebuild lock, so a rebuild
+    starts before the check or after the write."""
     root = store.root
     out = Outcome(NOTHING)
     try:
@@ -822,9 +828,13 @@ def settle(
         detail = f"{e.status}: {e.detail}"
         out.status, out.detail = FAILED, _fail(store, session, span_state, span, last, detail, clock())
         return out
-    if generation is not None and state.generation(root) != generation:
-        return Outcome(REBUILDING, made=out.made)
-    write(store, f"{session}:{span.end}", planned, out, clock)
+    if generation is None:
+        write(store, f"{session}:{span.end}", planned, out, clock)
+    else:
+        with state.rebuild_lock(root, exclusive=False):
+            if state.rebuilding(root) is not None or state.generation(root) != generation:
+                return Outcome(REBUILDING, made=out.made)
+            write(store, f"{session}:{span.end}", planned, out, clock)
     state.save_span(root, session, state.SpanState(through=span.end))
     failures.succeed(root, JOB, session)
     return out

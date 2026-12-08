@@ -27,9 +27,10 @@ that fails is reported and its session's later units wait for the next run.
 `--max-units` stops after that many units, and `--dry-run` counts the units
 by source and makes no call and writes nothing.
 
-`--rebuild` re-extracts the extracted layer as a new generation: it raises
-the generation and marks the rebuild in progress (bog.state) before it
-lists the layer, so live extraction settling meanwhile writes nothing, then
+`--rebuild` re-extracts the extracted layer as a new generation: it marks
+the rebuild in progress at a raised generation (bog.state) before it lists
+the layer, so a live span written before the mark is listed and one
+settling after it writes nothing, then
 writes the rebuild's plan to `state/extract-rebuild-plan.json`; while the
 mark stays every run continues the rebuild at that generation. A mark with
 no plan file, a listing that did not finish, is listed afresh at the
