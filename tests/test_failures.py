@@ -66,13 +66,23 @@ def lock_held(root: Path) -> Generator[None]:
 
 
 def returns_while_locked(root: Path, call: Callable[[], object]) -> bool:
-    """Whether call returns while another process holds the failures lock."""
-    thread = threading.Thread(target=call, daemon=True)
+    """Whether call returns while another process holds the failures lock; an exception in call is re-raised."""
+    raised: list[BaseException] = []
+
+    def target() -> None:
+        try:
+            call()
+        except BaseException as error:
+            raised.append(error)
+
+    thread = threading.Thread(target=target, daemon=True)
     with lock_held(root):
         thread.start()
         thread.join(UNBLOCKED_S)
         returned = not thread.is_alive()
     thread.join(UNBLOCKED_S)
+    if raised:
+        raise raised[0]
     return returned
 
 
