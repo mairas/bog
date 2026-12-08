@@ -12,7 +12,7 @@ import json
 import os
 import re
 import shlex
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Collection, Iterable, Iterator
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
@@ -647,6 +647,304 @@ def search_transcripts(
             first_prompt = masked_line(info.first_prompt or PLACEHOLDER, FIRST_PROMPT_MAX_CHARS)
             results.append(Result(info.session_id, first_hit, info.branch or PLACEHOLDER, first_prompt, hits))
     return sorted(results, key=lambda r: (r.date, r.session_id), reverse=True)
+
+
+# --- bog's own calls ------------------------------------------------------------
+
+
+SEARCH, GET, SAVE, TRANSCRIPTS = "search", "get", "save", "transcripts"
+MCP, BASH = "mcp", "bash"
+MCP_ACTIONS = (SEARCH, GET, SAVE)
+BASH_ACTIONS = (SEARCH, GET, TRANSCRIPTS)
+# A memory's line in a search's output: render.line's for the MCP tool, cli.line's for the command.
+MCP_LINE_RE = re.compile(r"^- bog:(\d+) ", re.M)
+CLI_LINE_RE = re.compile(r"^bog:(\d+)  ", re.M)
+# render.written: a save's output opens with the id it wrote.
+SAVED_RE = re.compile(r"bog:(\d+)")
+# `bog get` prints the memory's file, whose frontmatter names its id.
+FILE_ID_RE = re.compile(r"^id: (\d+)$", re.M)
+DIGITS_RE = re.compile(r"\d+")
+HEREDOC_RE = re.compile(r"<<-?\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\1")
+SHELL_OPERATORS = "();<>|&\n"
+REDIRECTS = ("<", ">")
+# A run or a call still counts as live while its transcript was written this recently.
+ACTIVE_WINDOW = timedelta(minutes=5)
+SUBAGENTS_DIR = "subagents"
+AGENT_PREFIX = "agent-"
+TRANSCRIPT_SUFFIX = ".jsonl"
+META_SUFFIX = ".meta.json"
+
+
+@dataclass
+class BogCall:
+    """A search, get or save through bog's MCP tools, or a search, get or
+    transcript lookup through the `bog` command. `ids` are the memories it
+    recalled, for a save the one it wrote; a transcript lookup recalls none.
+    `argument` is the query, the id, or a lookup's subcommand and argument,
+    masked."""
+
+    tool_use_id: str
+    at: str
+    action: str
+    via: str
+    argument: str
+    ids: tuple[int, ...] = ()
+    pending: bool = True
+    error: bool = False
+
+
+def _without_heredocs(command: str) -> str:
+    """The command's lines without the bodies of its heredocs, which are text, not commands."""
+    kept: list[str] = []
+    ends: list[str] = []
+    for line in command.split("\n"):
+        if ends:
+            if line.strip() == ends[0]:
+                ends.pop(0)
+            continue
+        kept.append(line)
+        ends.extend(m.group(2) for m in HEREDOC_RE.finditer(line))
+    return "\n".join(kept)
+
+
+def shell_commands(command: str) -> list[list[str]]:
+    """The words of each simple command in a shell command line, split at
+    pipes, lists and redirections; none for a line shlex cannot split."""
+    lexer = shlex.shlex(_without_heredocs(command), posix=True, punctuation_chars=SHELL_OPERATORS)
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    commands: list[list[str]] = [[]]
+    try:
+        for token in lexer:
+            if token.strip(SHELL_OPERATORS):
+                commands[-1].append(token)
+                continue
+            if token.startswith(REDIRECTS) and commands[-1] and commands[-1][-1].isdigit():
+                commands[-1].pop()  # the descriptor of 2>&1
+            commands.append([])
+    except ValueError:
+        return []
+    return [words for words in commands if words]
+
+
+def _positionals(words: list[str]) -> list[str]:
+    """The arguments that are not options; every `--option` of bog's takes a value."""
+    found: list[str] = []
+    skip = False
+    for word in words:
+        if skip:
+            skip = False
+        elif word.startswith("--"):
+            skip = "=" not in word
+        elif not word.startswith("-"):
+            found.append(word)
+    return found
+
+
+def bog_commands(command: str) -> list[tuple[str, str]]:
+    """Each search, get or transcript lookup the command line runs bog for,
+    wherever in the line: its action and argument."""
+    found: list[tuple[str, str]] = []
+    for words in shell_commands(command):
+        at = next((i for i, w in enumerate(words) if not ENV_ASSIGNMENT_RE.match(w)), len(words))
+        if at == len(words) or not (words[at] == "bog" or words[at].endswith("/bog")):
+            continue
+        args = _positionals(words[at + 1 :])
+        if len(args) < 2 or args[0] not in BASH_ACTIONS:
+            continue
+        action, rest = args[0], args[1:]
+        argument = rest[0] if action == GET else " ".join(rest[:2] if action == TRANSCRIPTS else rest)
+        found.append((action, argument))
+    return found
+
+
+def _mcp_argument(action: str, fields: Entry) -> str:
+    value = fields.get("query" if action == SEARCH else "id")
+    return str(value) if action != SAVE and isinstance(value, str | int) else ""
+
+
+def _calls_in(block: Entry, at: str) -> list[BogCall]:
+    tool_use_id, name, fields = _text(block.get("id")) or "", str(block.get("name", "")), _mapping(block.get("input"))
+    if is_bog_tool(name):
+        action = name.rsplit("__", 1)[-1]
+        found = [(action, MCP, _mcp_argument(action, fields))] if action in MCP_ACTIONS else []
+    elif name == "Bash" and isinstance(command := fields.get("command"), str):
+        found = [(action, BASH, argument) for action, argument in bog_commands(command)]
+    else:
+        found = []
+    return [
+        BogCall(tool_use_id, at, action, via, masked_line(argument, TARGET_MAX_CHARS))
+        for action, via, argument in found
+    ]
+
+
+def _recalled(call: BogCall, text: str) -> tuple[int, ...]:
+    if call.action == SEARCH:
+        lines = MCP_LINE_RE if call.via == MCP else CLI_LINE_RE
+        return tuple(dict.fromkeys(int(found) for found in lines.findall(text)))
+    if call.action == SAVE:
+        saved = SAVED_RE.match(text.strip())
+        return (int(saved.group(1)),) if saved else ()
+    asked = DIGITS_RE.search(call.argument)
+    if call.action != GET or asked is None:
+        return ()
+    # A piped `bog get` can fail without failing the call; only a printed file was a recall.
+    printed = call.via == MCP or asked.group() in FILE_ID_RE.findall(text)
+    return (int(asked.group()),) if printed else ()
+
+
+def _settle(call: BogCall, block: Entry) -> None:
+    call.pending = False
+    call.error = block.get("is_error") is True
+    call.ids = () if call.error else _recalled(call, result_text(block))
+
+
+class TranscriptCalls:
+    """bog's own calls in one transcript, read incrementally: each read
+    starts at `offset`, after the last complete line, and a line still being
+    written is left for the next. An entry is read once by its uuid, and one
+    whose uuid is in `known`, the parent's entries a fork repeats, not at
+    all. `launches` are the Agent and Task calls' times by call id; the
+    first and last timestamped entries give the transcript's span."""
+
+    def __init__(self, path: Path, known: Collection[str] = ()) -> None:
+        self.path = path
+        self.known = known
+        self.offset = 0
+        self.seen: set[str] = set()
+        self.launches: dict[str, str] = {}
+        self.first_at: str | None = None
+        self.last_at: str | None = None
+        self.written_at: datetime | None = None
+        self._calls: dict[str, list[BogCall]] = {}
+
+    @property
+    def calls(self) -> list[BogCall]:
+        return [call for calls in self._calls.values() for call in calls]
+
+    def update(self) -> None:
+        """Read what was appended since the last read; FileNotFoundError when the file is gone."""
+        stat = self.path.stat()
+        self.written_at = datetime.fromtimestamp(stat.st_mtime, UTC)
+        if stat.st_size <= self.offset:
+            return
+        with self.path.open("rb") as f:
+            f.seek(self.offset)
+            self.feed(f.read())
+
+    def feed(self, data: bytes) -> int:
+        """Parse the complete lines of `data`, the bytes after `offset`, and
+        move `offset` past them; the bytes consumed."""
+        end = data.rfind(b"\n") + 1
+        for line in data[:end].splitlines():
+            try:
+                entry: object = json.loads(line.decode("utf-8", errors="replace"))
+            except ValueError:
+                continue
+            if _is_object(entry):
+                self._read(entry)
+        self.offset += end
+        return end
+
+    def _read(self, entry: Entry) -> None:
+        uuid = _text(entry.get("uuid"))
+        if uuid is not None:
+            if uuid in self.seen or uuid in self.known:
+                return
+            self.seen.add(uuid)
+        at = _text(entry.get("timestamp")) or ""
+        if at:
+            self.first_at = self.first_at or at
+            self.last_at = at
+        for b in blocks(entry) if entry.get("type") == "assistant" else ():
+            tool_use_id = _text(b.get("id"))
+            if b.get("type") != "tool_use" or tool_use_id is None or tool_use_id in self._calls:
+                continue
+            if b.get("name") in AGENT_TOOLS:
+                self.launches.setdefault(tool_use_id, at)
+            if calls := _calls_in(b, at):
+                self._calls[tool_use_id] = calls
+        for tool_use_id, b in tool_results(entry):
+            for call in self._calls.get(tool_use_id, ()):
+                if call.pending:
+                    _settle(call, b)
+
+
+@dataclass
+class Run:
+    """A subagent run: its agent type and description from its meta file,
+    None without one; its calls; and its span, from its launch when the
+    Agent call is known, else its first entry, to its last entry."""
+
+    agent_id: str
+    calls: TranscriptCalls
+    agent_type: str | None = None
+    description: str | None = None
+    tool_use_id: str | None = None
+    finished: bool = False
+    launched_at: str | None = None
+    meta_stamp: tuple[int, int] | None = None
+
+    @property
+    def started(self) -> str | None:
+        return self.launched_at or self.calls.first_at
+
+    @property
+    def ended(self) -> str | None:
+        return self.calls.last_at
+
+    def running(self, now: datetime) -> bool:
+        """Not finished, and written to lately: a killed run stops counting."""
+        written = self.calls.written_at
+        return not self.finished and written is not None and now - written < ACTIVE_WINDOW
+
+    def read_meta(self, path: Path) -> None:
+        try:
+            stat = path.stat()
+            if (stat.st_mtime_ns, stat.st_size) == self.meta_stamp:
+                return
+            meta = _mapping(json.loads(path.read_text(encoding="utf-8", errors="replace")))
+        except (OSError, ValueError):
+            return
+        self.meta_stamp = (stat.st_mtime_ns, stat.st_size)
+        description = _text(meta.get("description"))
+        self.agent_type = _text(meta.get("agentType"))
+        self.description = None if description is None else masked_line(description, TARGET_MAX_CHARS)
+        self.tool_use_id = _text(meta.get("toolUseId"))
+        self.finished = meta.get("finished") is True
+
+
+class SessionCalls:
+    """A session's own bog calls and its subagent runs, nested ones
+    included, from `<session>/subagents/`; each `update` reads what was
+    appended and the runs that appeared since the last."""
+
+    def __init__(self, path: Path) -> None:
+        self.path = path
+        self.main = TranscriptCalls(path)
+        self._runs: dict[str, Run] = {}
+
+    @property
+    def runs(self) -> list[Run]:
+        return sorted(self._runs.values(), key=lambda r: (r.started or "", r.agent_id))
+
+    def update(self) -> None:
+        self.main.update()
+        directory = self.path.with_suffix("") / SUBAGENTS_DIR
+        for path in sorted(directory.rglob(f"{AGENT_PREFIX}*{TRANSCRIPT_SUFFIX}")):
+            agent_id = path.name.removeprefix(AGENT_PREFIX).removesuffix(TRANSCRIPT_SUFFIX)
+            run = self._runs.get(agent_id) or Run(agent_id, TranscriptCalls(path, self.main.seen))
+            try:
+                run.calls.update()
+            except FileNotFoundError:  # removed since the listing
+                continue
+            self._runs[agent_id] = run
+            run.read_meta(path.with_name(AGENT_PREFIX + agent_id + META_SUFFIX))
+        launches = dict(self.main.launches)
+        for run in self._runs.values():
+            launches.update(run.calls.launches)
+        for run in self._runs.values():
+            run.launched_at = launches.get(run.tool_use_id) if run.tool_use_id else None
 
 
 # --- private files ------------------------------------------------------------
