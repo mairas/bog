@@ -582,10 +582,9 @@ def test_a_pilot_new_killed_mid_copy_leaves_no_run_and_blocks_no_later_one(
         building.append((directory, stat.S_IMODE(directory.stat().st_mode)))
         raise KeyboardInterrupt
 
-    monkeypatch.setattr(p.shutil, "copytree", killed)
-    with pytest.raises(KeyboardInterrupt):
+    with monkeypatch.context() as patched, pytest.raises(KeyboardInterrupt):
+        patched.setattr(p.shutil, "copytree", killed)
         new(setup)
-    monkeypatch.undo()
     ((temporary, mode),) = building
     assert temporary.parent == setup.runs and temporary.name != "p1" and mode == 0o700
     assert not (setup.runs / "p1").exists()
