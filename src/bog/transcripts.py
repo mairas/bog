@@ -30,6 +30,9 @@ DEFAULT_QUIET_MINUTES = 30
 TARGET_MAX_CHARS = 200
 PROJECTS_ROOT = Path.home() / ".claude" / "projects"
 FIRST_PROMPT_MAX_CHARS = 120
+# A session is named from its opening lines; the first prompt sits within the first few kilobytes.
+HEAD_BYTES = 16 * 1024
+HEAD_MAX_BYTES = 1024 * 1024
 PLACEHOLDER = "-"
 DATE_CHARS = len("YYYY-MM-DD")  # the date prefix of an ISO timestamp
 
@@ -474,6 +477,35 @@ def scan(path: StrPath, entries: Iterable[Entry] | None = None) -> Info:
     return info
 
 
+def _parsed(data: bytes) -> Iterator[Entry]:
+    for line in data.splitlines():
+        try:
+            entry: object = json.loads(line.decode("utf-8", errors="replace"))
+        except ValueError:
+            continue
+        if _is_object(entry):
+            yield entry
+
+
+def scan_head(path: StrPath, first: int = HEAD_BYTES, limit: int = HEAD_MAX_BYTES) -> Info:
+    """`scan` over a transcript's opening lines: its first `first` bytes,
+    read further, doubling, up to `limit` while it is interactive and its
+    first prompt has not appeared. Its `last_*` fields describe the lines
+    read, not the transcript."""
+    path = Path(path)
+    data = b""
+    size = first
+    with path.open("rb") as f:
+        while True:
+            data += f.read(size - len(data))
+            at_end = len(data) < size
+            info = scan(path, _parsed(data if at_end else data[: data.rfind(b"\n") + 1]))
+            interactive = info.entrypoint is None or is_interactive(info.entrypoint)
+            if at_end or size >= limit or info.first_prompt is not None or not interactive:
+                return info
+            size = min(size * 2, limit)
+
+
 def _one_worktree_up(cwd: str) -> str:
     for marker in (WORKTREES_DIR, CLAUDE_WORKTREES_DIR):
         if marker in cwd:
@@ -845,13 +877,8 @@ class TranscriptCalls:
         """Parse the complete lines of `data`, the bytes after `offset`, and
         move `offset` past them; the bytes consumed."""
         end = data.rfind(b"\n") + 1
-        for line in data[:end].splitlines():
-            try:
-                entry: object = json.loads(line.decode("utf-8", errors="replace"))
-            except ValueError:
-                continue
-            if _is_object(entry):
-                self._read(entry)
+        for entry in _parsed(data[:end]):
+            self._read(entry)
         self.offset += end
         return end
 

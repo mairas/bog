@@ -428,6 +428,46 @@ def test_scanning_stops_at_a_non_interactive_entrypoint(work: Path, entrypoint: 
     assert (t.scan(path, rest).entrypoint, len(list(rest))) == (entrypoint, 1)
 
 
+def test_the_head_scan_names_a_session_from_its_opening_lines(work: Path) -> None:
+    s = T(cwd="/work/beta", branch="feat/x")
+    s.user("first question", ts(50))
+    s.text(ts(49), "x" * 5000)
+    s.user("second question", ts(48))
+    path = write_session(work, "p", "s", s)
+    info = t.scan_head(path, first=256)
+    assert (info.entrypoint, info.cwd, info.branch, info.first_prompt, info.first_message_at) == (
+        "cli",
+        "/work/beta",
+        "feat/x",
+        "first question",
+        ts(50),
+    )
+    assert info.last_message_at == ts(50), "only the opening lines were read"
+
+
+def test_the_head_scan_reads_further_until_the_first_prompt(work: Path) -> None:
+    s = T()
+    s.tool_result(ts(51), "y" * 3000)
+    s.user("the prompt", ts(50))
+    path = write_session(work, "p", "s", s)
+    assert t.scan_head(path, first=256).first_prompt == "the prompt"
+    assert t.scan_head(path, first=256, limit=1024).first_prompt is None
+
+
+def test_the_head_scan_stops_at_a_non_interactive_entrypoint(work: Path) -> None:
+    path = write_session(work, "p", "s", quiet_session(entrypoint="sdk-cli"))
+    assert t.scan_head(path).entrypoint == "sdk-cli"
+
+
+def test_the_head_scan_skips_a_line_still_being_written(work: Path) -> None:
+    path = work / "s.jsonl"
+    entry = json.dumps({"type": "user", "entrypoint": "cli", "timestamp": ts(5), "message": {"content": "hi"}})
+    path.write_text('{"type": "user", "entrypoint": "cli", "mess')
+    assert t.scan_head(path).entrypoint is None
+    path.write_text(entry + "\n")
+    assert t.scan_head(path).first_prompt == "hi"
+
+
 def test_a_session_names_its_transcript_by_id_or_by_path(work: Path) -> None:
     path = write_session(work, "p", "s1", quiet_session())
     assert t.transcript_of("s1", work) == path
