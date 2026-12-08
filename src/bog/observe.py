@@ -50,6 +50,7 @@ from bog.transcripts import (
     Info,
     SessionCalls,
     TranscriptCalls,
+    one_line,
 )
 
 __all__ = ["SEARCH_LIMIT"]
@@ -515,7 +516,11 @@ class Observer:
         )
 
     def _clean(self, text: str, limit: int) -> str:
-        return withhold(transcripts.masked_line(text, limit), self.never_store)
+        return transcripts.masked_line(text, limit, self.never_store)
+
+    def _cut(self, masked: str, limit: int) -> str:
+        """Already masked text, withheld before it is cut, so no cut leaves a match's prefix."""
+        return one_line(withhold(masked, self.never_store), limit)
 
     # --- one session's calls
 
@@ -571,7 +576,7 @@ class Observer:
             timeline.append((call.at, self._explicit(call, resolved)))
         for run in runs:
             entries = tuple(self._explicit(call, resolved) for call in run.calls)
-            description = withhold(run.description, self.never_store) if run.description else None
+            description = self._cut(run.description, TARGET_MAX_CHARS) if run.description else None
             started, ended = (_stamp(t) if t else None for t in (run.started, run.ended))
             view = RunView(f"run:{run.agent_id}", run.agent_type, description, started, ended, run.running, entries)
             timeline.append((run.started or run.written_at, view))
@@ -612,7 +617,7 @@ class Observer:
             _stamp(copied.at),
             CAPTURED if saved else EXPLICIT,
             SAVED if saved else call.action,
-            None if saved else withhold(call.argument, self.never_store),
+            None if saved else self._cut(call.argument, TARGET_MAX_CHARS),
             None,
             state,
             tuple(_line(i, resolved) for i in call.ids),

@@ -20,7 +20,7 @@ from pathlib import Path
 from typing import TypeGuard, cast
 
 from bog.entrypoints import INTERACTIVE_ENTRYPOINTS
-from bog.mask import mask
+from bog.mask import mask, withhold
 
 CHARS_PER_TOKEN = 2.5
 # Haiku's window is 200k tokens. The chunk leaves room for the prompt, the
@@ -134,10 +134,15 @@ def one_line(text: str, limit: int) -> str:
     return text if len(text) <= limit else text[:limit] + "…"
 
 
-def masked_line(text: str, limit: int) -> str:
-    """Joined, masked, then cut: a pattern may need its keyword on the value's line,
-    and a cut credential no longer matches."""
-    return one_line(mask(" ".join(text.split())), limit)
+def masked(text: str) -> str:
+    """Joined and masked, uncut: a pattern may need its keyword on the value's line."""
+    return mask(" ".join(text.split()))
+
+
+def masked_line(text: str, limit: int, never_store: Iterable[re.Pattern[str]] = ()) -> str:
+    """Joined, masked, withheld, then cut: a cut credential or never-store
+    match no longer matches."""
+    return one_line(withhold(masked(text), never_store), limit)
 
 
 def blocks(entry: Entry) -> list[Entry]:
@@ -722,7 +727,7 @@ class BogCall:
     transcript lookup through the `bog` command. `ids` are the memories it
     recalled, for a save the one it wrote; a transcript lookup recalls none.
     `argument` is the query, the id, or a lookup's subcommand and argument,
-    masked."""
+    masked and uncut, so a reader withholds before it cuts."""
 
     tool_use_id: str
     at: str
@@ -813,10 +818,7 @@ def _calls_in(block: Entry, at: str) -> list[BogCall]:
         found = [(action, BASH, argument) for action, argument in bog_commands(command)]
     else:
         found = []
-    return [
-        BogCall(tool_use_id, at, action, via, masked_line(argument, TARGET_MAX_CHARS))
-        for action, via, argument in found
-    ]
+    return [BogCall(tool_use_id, at, action, via, masked(argument)) for action, via, argument in found]
 
 
 def _recalled(call: BogCall, text: str) -> tuple[int, ...]:
@@ -945,7 +947,7 @@ class Run:
         self.meta_stamp = (stat.st_mtime_ns, stat.st_size)
         description = _text(meta.get("description"))
         self.agent_type = _text(meta.get("agentType"))
-        self.description = None if description is None else masked_line(description, TARGET_MAX_CHARS)
+        self.description = None if description is None else masked(description)
         self.tool_use_id = _text(meta.get("toolUseId"))
         self.finished = meta.get("finished") is True
 

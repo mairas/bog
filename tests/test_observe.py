@@ -14,6 +14,7 @@ import pytest
 
 from bog import injection_log, observe, render
 from bog import transcripts as t
+from bog.mask import WITHHELD
 from bog.store.files import Memory
 from bog.store.index import Index
 from bog.store.store import Draft, Store
@@ -228,6 +229,28 @@ def test_a_first_prompt_is_masked_and_never_store_text_withheld(root: Path, proj
     assert "acme" not in (row.cwd or "") and "acme" not in (row.repo or "")
 
 
+SECRET_HOST = "dock2.example.internal"
+SECRET_PATTERN = r"dock2\.example\.internal"
+
+
+def spanning(limit: int) -> str:
+    """Text whose never-store match starts before the cut at `limit` and ends
+    after it, while the shorter withheld marker ends before it."""
+    return "x" * (limit - len(SECRET_HOST) + 3) + f" {SECRET_HOST} please"
+
+
+def assert_withheld(text: str | None) -> None:
+    assert text is not None and "dock2" not in text and WITHHELD in text
+
+
+def test_a_first_prompt_is_withheld_before_it_is_cut(root: Path, projects: Path) -> None:
+    s = session(SESSION_A)
+    s.prompt(spanning(t.FIRST_PROMPT_MAX_CHARS))
+    write(projects, s, NOW)
+    [row] = observer(root, projects, never_store=(SECRET_PATTERN,)).sessions(NOW).rows
+    assert_withheld(row.first_prompt)
+
+
 def test_a_malformed_log_line_is_skipped(root: Path, projects: Path) -> None:
     logged(root, START, SESSION_A, "SessionStart", (1,))
     with (root / "log" / "injections.jsonl").open("a") as f:
@@ -322,6 +345,22 @@ def test_a_subagent_run_sits_between_recalls_with_its_own_nested(root: Path, pro
     assert (first.description, first.running, kinds(first.entries)) == ("Find", False, [("explicit", "search")])
     assert first.entries[0].argument == "windlass"
     assert (second.entries, second.running) == ((), False)
+
+
+def test_a_call_argument_and_a_run_description_are_withheld_before_they_are_cut(root: Path, projects: Path) -> None:
+    s = session(SESSION_A)
+    s.prompt("go")
+    s.result(s.call(MCP + "search", query=spanning(t.TARGET_MAX_CHARS)), mcp_result("none"))
+    path = write(projects, s, NOW - timedelta(hours=1))
+    directory = path.with_suffix("")
+    meta = {"agentType": "general-purpose", "description": spanning(t.TARGET_MAX_CHARS)}
+    subagent(directory, "a1", s.clock, meta).write(directory / "subagents" / "agent-a1.jsonl")
+    feed = observer(root, projects, never_store=(SECRET_PATTERN,)).feed(SESSION_A, NOW)
+    assert feed is not None
+    [search] = [i for i in feed.items if isinstance(i, observe.FeedEntry)]
+    [run] = [i for i in feed.items if isinstance(i, observe.RunView)]
+    assert_withheld(search.argument)
+    assert_withheld(run.description)
 
 
 def test_an_unanswered_call_waits_while_its_transcript_is_fresh(root: Path, projects: Path) -> None:
