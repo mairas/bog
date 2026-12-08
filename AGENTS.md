@@ -26,7 +26,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/scopes.py` | The scope shapes, the NFC and casefolded forms scopes are held and matched in, and the check for a full repo or dir scope given as an argument |
 | `src/bog/store/files.py` | Memory files: the frontmatter schema, reading and writing |
 | `src/bog/store/index.py` | The derived SQLite and FTS5 index, reconciled from the files |
-| `src/bog/store/store.py` | Writes under the store lock (ids, supersession, restore, rescope, retiring extracted memories to `retired/`) and reads, current or as of a time, a search optionally hiding given ids |
+| `src/bog/store/store.py` | Writes under the store lock (ids, supersession, restore, rescope, retiring extracted memories to `retired/`) and reads, current or as of a time, a search optionally hiding given ids, many ids at once, a memory's whole chain, the memories captured from a session, retired memories, and the store's version; a caller that reconciled once can skip each read's own reconcile |
 | `src/bog/context.py` | A session's context: the scopes its directory implies (repo or dir from git and the path, umbrellas from config, languages and tools from build files), and search reranked by scope match |
 | `src/bog/recall.py` | The recall pipeline: optional queries call, scoped search, floor, optional pick call, cap, and what the session already holds |
 | `src/bog/session_start.py` | What a session gets at its start: the repo's open checkpoints, scope-matched memories tier by tier, recent session summaries, within 9,000 characters |
