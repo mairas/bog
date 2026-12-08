@@ -19,8 +19,9 @@ from urllib.parse import unquote, urlsplit
 
 import pytest
 
-from bog import serve
+from bog import observe, serve
 from bog.cli import SERVE_PORT, main, parser
+from tests import serve_data
 from tests.conftest import NOW
 from tests.eval.builder import START
 from tests.test_observe import SESSION_A, Clock, draft, logged, observer, save, session, write
@@ -279,14 +280,29 @@ def test_an_offset_that_is_not_a_count_is_a_400(running: Running) -> None:
         ("/app.css", "text/css; charset=utf-8"),
     ],
 )
-def test_the_assets_are_served_with_their_content_types(running: Running, path: str, content_type: str) -> None:
-    assert running.request(path, token=None).header("Content-Type") == content_type
+def test_the_assets_are_served_with_their_content_types_under_the_csp(
+    running: Running, path: str, content_type: str
+) -> None:
+    response = running.request(path, token=None)
+    assert response.header("Content-Type") == content_type
+    assert response.header("Content-Security-Policy") == SECURITY_HEADERS["Content-Security-Policy"]
 
 
 def test_the_page_links_its_script_and_style_and_inlines_neither(running: Running) -> None:
     page = running.request("/", token=None).body.decode()
     assert 'src="app.js"' in page and 'href="app.css"' in page
     assert "<script>" not in page and "<style" not in page and " style=" not in page
+
+
+def test_the_page_is_the_view_and_its_script_inserts_data_only_as_text(running: Running) -> None:
+    page = running.request("/", token=None).body.decode()
+    for label in ("Search memories", "Filter sessions", "Recall feed"):
+        assert f'aria-label="{label}"' in page
+    script = running.request("/app.js", token=None).body.decode()
+    assert "Authorization" in script and "localStorage" in script
+    for sink in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function"):
+        assert sink not in script, sink
+    assert running.request("/app.css", token=None).body.count(b"{") > 50
 
 
 # --- headers ------------------------------------------------------------------------------
@@ -469,3 +485,52 @@ def test_no_browser_prints_the_url_and_opens_nothing(work: Path, capsys: pytest.
     out, _ = capsys.readouterr()
     assert code == 0 and opened == []
     assert "http://127.0.0.1:" in out and "/#token=" in out
+
+
+# --- the synthetic data for rendering the page --------------------------------------------
+
+
+def entries_of(feed: observe.Feed) -> list[observe.FeedEntry]:
+    found: list[observe.FeedEntry] = []
+    for item in feed.items:
+        found.extend(item.entries if isinstance(item, observe.RunView) else (item,))
+    return found
+
+
+def test_the_synthetic_data_reaches_every_state_of_the_page(work: Path) -> None:
+    built = serve_data.build(work / "ui", NOW)
+    o = observe.Observer(built.root, built.projects)
+    o.sessions(NOW)
+    o.settle()
+    page = o.sessions(NOW)
+    assert page.total > observe.PAGE_SIZE
+    labels = {row.session: row.label for row in page.rows}
+    assert labels[serve_data.CHART] == "nothing-delivered" and labels[serve_data.PCB] == "not-active"
+
+    harbor = o.feed(serve_data.HARBOR, NOW)
+    assert harbor is not None
+    entries = entries_of(harbor)
+    assert {(e.badge, e.action) for e in entries} >= {
+        ("auto", "session-start"),
+        ("auto", "prompt"),
+        ("auto", "tools"),
+        ("explicit", "search"),
+        ("explicit", "get"),
+        ("explicit", "transcripts"),
+        ("captured", "saved"),
+        ("captured", "extracted"),
+    }
+    assert "waiting" in {e.state for e in entries}
+    assert {m.status for e in entries for m in e.memories} == {"current", "superseded", "retired", "missing"}
+    runs = [item for item in harbor.items if isinstance(item, observe.RunView)]
+    assert [r.running for r in runs if not r.entries] == [False, False, True]
+    assert harbor.header.auto_runs > harbor.header.auto_delivered > 0
+
+    signal_feed = o.feed(serve_data.SIGNAL, NOW)
+    assert signal_feed is not None
+    assert sum(isinstance(item, observe.RunView) for item in signal_feed.items) == serve_data.SIGNAL_RUNS
+
+    notes = o.feed(serve_data.NOTES, NOW)
+    assert notes is not None and ("captured", "summary") in {(e.badge, e.action) for e in entries_of(notes)}
+    gone = o.feed(serve_data.GONE, NOW)
+    assert gone is not None and not gone.header.transcript
