@@ -132,20 +132,13 @@ def detect(cwd: str | os.PathLike[str], config: Config) -> Context:
     directory = Path(effective_cwd(os.fspath(cwd)))
     toplevel: str | None = None
     main: Path | None = None
-    found: list[str | None] = []
+    projects: list[str] = []
     git_unavailable = False
     try:
         toplevel = _git(directory, "rev-parse", "--show-toplevel")
-        listing = _git(directory, "worktree", "list", "--porcelain")
-        if listing is None:
-            found = [_dir_scope(directory, config.never_store)]
-        else:
-            first = listing.split("\n", 1)[0]
-            main = Path(first.removeprefix("worktree ")) if first.startswith("worktree ") else None
-            found = [_repo(directory, config), _dir_scope(main or directory, config.never_store)]
+        main, projects = _projects(directory, config)
     except _GitUnavailable:
         git_unavailable = True
-    projects = [s for s in found if s is not None]
     top = Path(toplevel.strip()) if toplevel else None
 
     scopes = list(projects)
@@ -154,6 +147,47 @@ def detect(cwd: str | os.PathLike[str], config: Config) -> Context:
     scopes.extend(sorted(s for s in built if s.startswith("lang:")))
     scopes.extend(sorted(s for s in built if s.startswith("tool:")))
     return Context(tuple(scopes), git_unavailable)
+
+
+class ProjectScopes:
+    """The repo and dir scopes of directories a session touched, by detect's
+    rules and refusals, each directory resolved once and each repository's
+    scopes found once. `known` holds what was resolved, for a later run to
+    start from; a directory git could not run for is left out of it."""
+
+    def __init__(self, config: Config, known: dict[str, tuple[str, ...]] | None = None) -> None:
+        self.config = config
+        self.known: dict[str, tuple[str, ...]] = dict(known or {})
+        self._repos: dict[str, tuple[str, ...]] = {}
+        self._unknown: set[str] = set()
+
+    def scopes(self, directory: str) -> tuple[str, ...] | None:
+        """The directory's scopes; None when git could not run to tell."""
+        if directory in self.known:
+            return self.known[directory]
+        if directory in self._unknown:
+            return None
+        path = Path(effective_cwd(directory))
+        try:
+            toplevel = _git(path, "rev-parse", "--show-toplevel")
+            # Every directory of a worktree names the same repo.
+            found = self._repos.get(toplevel or "")
+            if found is None:
+                found = tuple(_projects(path, self.config)[1])
+                if toplevel:
+                    self._repos[toplevel] = found
+        except _GitUnavailable:
+            self._unknown.add(directory)
+            return None
+        self.known[directory] = found
+        return found
+
+    def union(self, directories: Iterable[str]) -> tuple[str, ...]:
+        """The scopes of every directory, in order, each once."""
+        found: dict[str, None] = {}
+        for d in directories:
+            found.update(dict.fromkeys(self.scopes(d) or ()))
+        return tuple(found)
 
 
 def remote_identity(url: str) -> str | None:
@@ -202,6 +236,19 @@ def _git(directory: Path, *args: str) -> str | None:
     except (OSError, subprocess.TimeoutExpired):
         raise _GitUnavailable from None
     return result.stdout if result.returncode == 0 else None
+
+
+def _projects(directory: Path, config: Config) -> tuple[Path | None, list[str]]:
+    """The main worktree of the directory's repo, and its repo and dir scopes."""
+    listing = _git(directory, "worktree", "list", "--porcelain")
+    if listing is None:
+        found = [_dir_scope(directory, config.never_store)]
+        main = None
+    else:
+        first = listing.split("\n", 1)[0]
+        main = Path(first.removeprefix("worktree ")) if first.startswith("worktree ") else None
+        found = [_repo(directory, config), _dir_scope(main or directory, config.never_store)]
+    return main, [s for s in found if s is not None]
 
 
 def _remotes(directory: Path) -> dict[str, str]:

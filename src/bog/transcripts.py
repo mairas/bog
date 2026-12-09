@@ -75,6 +75,31 @@ BOG_TOOLS = ("mcp__plugin_bog_bog__*", "mcp__bog__*")
 AGENT_TOOLS = ("Agent", "Task")
 # bog's plugin agents, as an Agent call's subagent_type names them.
 BOG_AGENT_PREFIX = "bog:"
+# The tools whose path input is a file the session changed.
+EDIT_TOOLS = {"Edit": "file_path", "Write": "file_path", "MultiEdit": "file_path", "NotebookEdit": "notebook_path"}
+# Characters that leave a shell word's value to the shell: a variable, a substitution, a glob.
+UNRESOLVED_CHARS = frozenset("$`*?[")
+# git's global options that take a separate value, before its subcommand.
+GIT_VALUE_OPTIONS = ("-c", "--exec-path", "--git-dir", "--work-tree", "--namespace", "--config-env")
+# git subcommands that change a repository: working in it, not reading it.
+# `checkout`, `stash`, `tag` and `worktree` also have read-only forms (`_git_changes`).
+GIT_WRITE_SUBCOMMANDS = frozenset(
+    {
+        "commit", "add", "rm", "mv", "checkout", "switch", "restore", "merge", "rebase", "reset",
+        "stash", "push", "pull", "cherry-pick", "revert", "am", "apply", "tag", "worktree", "init",
+    }
+)  # fmt: skip
+# The words after `git stash` or `git worktree` that change the repository; `git stash` alone pushes.
+GIT_STASH_WRITES = frozenset({"push", "pop", "apply", "drop", "clear", "save"})
+GIT_WORKTREE_WRITES = frozenset({"add", "remove", "move", "prune"})
+# `git tag` options that list or verify tags instead of making or deleting one.
+GIT_TAG_READ_OPTIONS = frozenset(
+    {"-l", "--list", "-n", "-v", "--verify", "--contains", "--no-contains", "--points-at", "--merged", "--no-merged"}
+)
+# How the harness marks a shell command that ran and exited non-zero: its error result's text
+# starts with this. Every other error result (a person's refusal, a hook's or the permission
+# check's denial, whose wording varies) is a command that never ran.
+RAN_WITH_EXIT_CODE_RE = re.compile(r"Exit code -?\d+")
 ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
 
 Entry = dict[str, object]
@@ -270,6 +295,13 @@ def bog_call(call: Entry) -> bool:
     if name == "Bash" and isinstance(command, str):
         return runs_bog(command)
     return name in AGENT_TOOLS and isinstance(agent, str) and agent.startswith(BOG_AGENT_PREFIX)
+
+
+def skipped_call(call: Entry, skip: tuple[str, ...]) -> bool:
+    """A tool call that is never read, nor its result: bog's own, by its MCP
+    tools, a shell command or its plugin agents, and those matching `skip`."""
+    name = str(call.get("name", ""))
+    return bog_call(call) or any(fnmatch.fnmatchcase(name, pattern) for pattern in skip)
 
 
 def is_boundary(entry: Entry) -> bool:
@@ -1041,3 +1073,136 @@ def positive_int(value: str) -> int:
     if number < 1:
         raise argparse.ArgumentTypeError("must be a positive integer")
     return number
+
+
+def touched_dirs(
+    entries: Iterable[Entry], skip: tuple[str, ...], transcript: Iterable[Entry] | None = None
+) -> list[str]:
+    """The directories the entries show the session working in, in the order
+    first seen: each entry's working directory as the harness recorded it,
+    the directory of each file an edit tool changed, by a result that is not
+    an error, and in shell commands that ran the target of a `cd` and of a
+    `git -C` whose subcommand changes the repository. A call counts where
+    its call or its result is among the entries; both are looked up in
+    `transcript`, the whole transcript read so far, else the entries
+    themselves. What a call only read is not counted, nor a denied call, nor
+    the calls the extractor never reads (`skipped_call`)."""
+    entries = list(entries)
+    whole = entries if transcript is None else list(transcript)
+    results = results_by_call(whole)
+    calls = {str(b.get("id", "")): (b, e) for e in whole for b in _tool_uses(e)}
+    found: dict[str, None] = {}
+    counted: set[str] = set()
+    for e in entries:
+        cwd = e.get("cwd")
+        if isinstance(cwd, str) and os.path.isabs(cwd):
+            found[os.path.normpath(cwd)] = None
+        ids = [str(b.get("id", "")) for b in _tool_uses(e)] + [tool_use_id for tool_use_id, _ in tool_results(e)]
+        for tool_use_id in ids:
+            if tool_use_id in counted or tool_use_id not in calls:
+                continue
+            counted.add(tool_use_id)
+            call, at = calls[tool_use_id]
+            result = results.get(tool_use_id)
+            found.update(dict.fromkeys(_call_dirs(call, at, None if result is None else result[2], skip)))
+    return list(found)
+
+
+def _tool_uses(entry: Entry) -> Iterator[Entry]:
+    """An assistant entry's tool_use blocks."""
+    if entry.get("type") == "assistant":
+        yield from (b for b in blocks(entry) if b.get("type") == "tool_use")
+
+
+def _call_dirs(call: Entry, at: Entry, result: Entry | None, skip: tuple[str, ...]) -> Iterator[str]:
+    """The directories one call worked in, given its entry and its result:
+    an edit counts only by a result that is not an error, since a denied
+    edit has an error result; a shell command counts by a result that is
+    not an error or that ran and exited non-zero, since failing tests in a
+    repository are work there."""
+    if result is None or skipped_call(call, skip):
+        return
+    cwd = at.get("cwd")
+    base = cwd if isinstance(cwd, str) and os.path.isabs(cwd) else None
+    name, fields = str(call.get("name", "")), _mapping(call.get("input"))
+    path, command = fields.get(EDIT_TOOLS.get(name, "")), fields.get("command")
+    failed = result.get("is_error") is True
+    if isinstance(path, str):
+        if not failed and (target := _resolved(path, base)) is not None:
+            yield os.path.dirname(target)
+    elif (
+        name == "Bash" and isinstance(command, str) and (not failed or RAN_WITH_EXIT_CODE_RE.match(result_text(result)))
+    ):
+        yield from _shell_dirs(command, base)
+
+
+def _shell_word(word: str, base: str | None) -> str | None:
+    """A shell word naming a directory, made absolute as `_resolved` does;
+    None when the shell would decide its value: a variable, a substitution,
+    a glob, or another user's home."""
+    if UNRESOLVED_CHARS & set(word) or (word.startswith("~") and word != "~" and not word.startswith("~/")):
+        return None
+    return _resolved(os.path.expanduser(word), base)
+
+
+def _resolved(path: str, base: str | None) -> str | None:
+    """The path made absolute: a leading `~/` is home, a relative path is
+    under `base`; None when it is empty or there is no base."""
+    if not path:
+        return None
+    if path.startswith("~/"):
+        path = os.path.expanduser(path)
+    if not os.path.isabs(path):
+        if base is None:
+            return None
+        path = os.path.join(base, path)
+    return os.path.normpath(path)
+
+
+def _shell_dirs(command: str, base: str | None) -> Iterator[str]:
+    """The `cd` and `git -C` targets of a command line, each resolved against
+    the directory the line is in by then."""
+    for words in shell_commands(command):
+        at = next((i for i, w in enumerate(words) if not ENV_ASSIGNMENT_RE.match(w)), len(words))
+        program, args = (words[at], words[at + 1 :]) if at < len(words) else ("", [])
+        if program == "cd":
+            targets = [w for w in args if not w.startswith("-")]
+            base = _shell_word(targets[0], base) if targets else None
+            if base is not None:
+                yield base
+        elif program == "git" and (target := _git_directory(args, base)) is not None:
+            yield target
+
+
+def _git_directory(args: list[str], base: str | None) -> str | None:
+    """The directory a git command given `-C` runs in, when its subcommand
+    changes the repository; None otherwise."""
+    directory: str | None = None
+    given = False
+    words = iter(args)
+    for word in words:
+        if not word.startswith("-"):
+            return directory if given and _git_changes(word, list(words)) else None
+        if word == "-C":
+            given = True
+            directory = _shell_word(next(words, ""), directory or base)
+            if directory is None:
+                return None
+        elif word in GIT_VALUE_OPTIONS:
+            next(words, None)
+    return None
+
+
+def _git_changes(subcommand: str, rest: list[str]) -> bool:
+    """Whether a git subcommand with these words after it changes the repository."""
+    first = next((w for w in rest if not w.startswith("-")), None)
+    if subcommand == "checkout":
+        return bool(rest)
+    if subcommand == "stash":
+        return not rest or rest[0].startswith("-") or rest[0] in GIT_STASH_WRITES
+    if subcommand == "worktree":
+        return first in GIT_WORKTREE_WRITES
+    if subcommand == "tag":
+        listing = any(w.split("=", 1)[0] in GIT_TAG_READ_OPTIONS or re.fullmatch(r"-n\d+", w) for w in rest)
+        return first is not None and not listing
+    return subcommand in GIT_WRITE_SUBCOMMANDS

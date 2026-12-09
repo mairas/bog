@@ -1211,3 +1211,267 @@ def test_a_subagent_with_no_task_line_yet_has_no_task(work: Path, text: str | No
     if text is not None:
         path.write_text(text)
     assert t.task_text(path) is None
+
+
+# --- the directories a session worked in -------------------------------------
+
+
+@pytest.fixture
+def user_home(work: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    home = work / "home"
+    monkeypatch.setenv("HOME", str(home))
+    return home
+
+
+def worked_in(*commands: str, cwd: str = "/work/a", skip: tuple[str, ...] = ()) -> list[str]:
+    s = BuiltT(cwd=cwd)
+    for command in commands:
+        s.tool("Bash", command=command)
+    return t.touched_dirs(s.entries, skip)
+
+
+def test_each_working_directory_the_entries_record_is_touched() -> None:
+    s = BuiltT(cwd="/work/a")
+    s.prompt("start")
+    s.cwd = "/work/b"
+    s.text("moved")
+    s.cwd = "/work/a"
+    s.text("back")
+    assert t.touched_dirs(s.entries, ()) == ["/work/a", "/work/b"]
+
+
+@pytest.mark.parametrize(
+    ("name", "field"),
+    [("Edit", "file_path"), ("Write", "file_path"), ("MultiEdit", "file_path"), ("NotebookEdit", "notebook_path")],
+)
+def test_a_file_edit_touches_the_files_directory(name: str, field: str) -> None:
+    s = BuiltT(cwd="/work/a")
+    s.tool(name, **{field: "/work/b/src/x.py"})
+    assert t.touched_dirs(s.entries, ()) == ["/work/a", "/work/b/src"]
+
+
+def test_a_relative_edit_path_resolves_against_the_entrys_directory() -> None:
+    s = BuiltT(cwd="/work/a")
+    s.tool("Edit", file_path="src/x.py")
+    assert t.touched_dirs(s.entries, ()) == ["/work/a", "/work/a/src"]
+
+
+@pytest.mark.parametrize(
+    ("path", "found"),
+    [("/work/b/app/[id]/page.tsx", "/work/b/app/[id]"), ("/work/b/$cash?/*.md", "/work/b/$cash?")],
+)
+def test_an_edit_path_is_taken_literally_not_as_a_shell_word(path: str, found: str) -> None:
+    s = BuiltT(cwd="/work/a")
+    s.tool("Edit", file_path=path)
+    assert t.touched_dirs(s.entries, ()) == ["/work/a", found]
+
+
+def test_an_edit_path_under_home_is_expanded(user_home: Path) -> None:
+    s = BuiltT(cwd="/work/a")
+    s.tool("Write", file_path="~/w/b/x.py")
+    assert t.touched_dirs(s.entries, ()) == ["/work/a", str(user_home / "w" / "b")]
+
+
+def test_a_leading_cd_and_git_dash_c_touch_their_targets(user_home: Path) -> None:
+    b = str(user_home / "w" / "b")
+    assert worked_in("cd ~/w/b && git status") == ["/work/a", b]
+    assert worked_in("git -C ~/w/b commit -m x") == ["/work/a", b]
+    assert worked_in("FOO=1 git -c core.pager=cat -C /work/e add x") == ["/work/a", "/work/e"]
+    assert worked_in("git -C /work -C e rebase main") == ["/work/a", "/work/e"]
+    assert worked_in("make; cd /work/f && make") == ["/work/a", "/work/f"]
+
+
+def test_relative_targets_resolve_against_the_working_directory_and_earlier_cds() -> None:
+    assert worked_in("cd sub && git -C ../other commit") == ["/work/a", "/work/a/sub", "/work/a/other"]
+    assert worked_in("cd /work/b && cd .. && git -C c commit") == ["/work/a", "/work/b", "/work", "/work/c"]
+
+
+def test_a_relative_target_with_no_working_directory_is_ignored() -> None:
+    s = BuiltT(cwd="/work/a")
+    s.tool("Bash", command="cd sub && git -C /work/g commit && cd rel")
+    for e in s.entries:
+        del e["cwd"]
+    assert t.touched_dirs(s.entries, ()) == ["/work/g"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "cat <<EOF\ncd /work/x\nEOF",
+        'echo "cd /work/x"',
+        "echo cd /work/x",
+        "bash -c 'cd /work/x'",
+        "grep -C 3 pattern /work/x/file",
+        "git log -C /work/x",
+        "cd $TARGET && git -C $(pwd) log",
+        "cd ~other/x",
+        "cd - && cd",
+        "cd 'unterminated",
+    ],
+)
+def test_a_cd_or_git_dash_c_that_is_not_a_command_of_its_own_is_not_counted(command: str) -> None:
+    assert worked_in(command) == ["/work/a"]
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        "git -C /work/x log",
+        "git -C /work/x status",
+        "git -C /work/x show HEAD",
+        "git -C /work/x diff",
+        "git -C /work/x",
+    ],
+)
+def test_a_git_dash_c_that_only_reads_the_repository_is_not_counted(command: str) -> None:
+    assert worked_in(command) == ["/work/a"]
+
+
+@pytest.mark.parametrize(
+    "subcommand",
+    [
+        "commit -m x",
+        "add .",
+        "checkout -b y",
+        "checkout main",
+        "worktree add ../z",
+        "worktree remove ../z",
+        "worktree move ../z ../w",
+        "worktree prune",
+        "stash",
+        "stash -u",
+        "stash push -m x",
+        "stash -m x",
+        "stash -u -m x",
+        "stash --message x",
+        "stash pop",
+        "stash apply",
+        "stash drop",
+        "stash clear",
+        "stash save x",
+        "tag v1",
+        "tag -a v1 -m x",
+        "tag -d v1",
+        "init",
+    ],
+)
+def test_a_git_dash_c_that_changes_the_repository_is_counted(subcommand: str) -> None:
+    assert worked_in(f"git -C /work/x {subcommand}") == ["/work/a", "/work/x"]
+
+
+@pytest.mark.parametrize(
+    "subcommand",
+    [
+        "worktree list",
+        "worktree list --porcelain",
+        "stash list",
+        "stash show -p",
+        "tag",
+        "tag -l",
+        "tag --list 'v*'",
+        "tag -l 'v*'",
+        "checkout",
+    ],
+)
+def test_a_read_only_form_of_a_changing_subcommand_is_not_counted(subcommand: str) -> None:
+    assert worked_in(f"git -C /work/x {subcommand}") == ["/work/a"]
+
+
+@pytest.mark.parametrize("command", ["git -C $X/y commit -m x", 'git -C "$REPO" commit', "git -C /work/* add ."])
+def test_a_git_dash_c_target_the_shell_decides_is_not_counted(command: str) -> None:
+    assert worked_in(command) == ["/work/a"]
+
+
+@pytest.mark.parametrize(
+    "output",
+    [
+        "The user doesn't want to proceed with this tool use. The tool use was rejected.",
+        "File has not been read yet. Read it first before writing to it.",
+    ],
+)
+def test_an_edit_that_was_denied_or_failed_touches_nothing(output: str) -> None:
+    s = BuiltT(cwd="/work/a")
+    s.result(s.call("Edit", file_path="/work/b/x.py"), output, is_error=True)
+    assert t.touched_dirs(s.entries, ()) == ["/work/a"]
+
+
+def test_an_edit_with_no_result_yet_touches_nothing() -> None:
+    s = BuiltT(cwd="/work/a")
+    s.call("Write", file_path="/work/b/x.py")
+    assert t.touched_dirs(s.entries, ()) == ["/work/a"]
+
+
+DENIALS = [
+    "The user doesn't want to proceed with this tool use. The tool use was rejected.",
+    "PreToolUse:Bash hook error: not allowed here",
+    "Permission for this action was denied.",
+    "BLOCKED: a hook's own words",
+]
+
+
+@pytest.mark.parametrize("output", DENIALS)
+@pytest.mark.parametrize("command", ["git -C /work/x commit -m x", "cd /work/x && make"])
+def test_a_denied_shell_command_touches_nothing(command: str, output: str) -> None:
+    s = BuiltT(cwd="/work/a")
+    s.result(s.call("Bash", command=command), output, is_error=True)
+    assert t.touched_dirs(s.entries, ()) == ["/work/a"]
+
+
+@pytest.mark.parametrize("command", ["cd /work/y && pytest", "git -C /work/y commit -m x"])
+def test_a_shell_command_that_ran_and_failed_is_counted(command: str) -> None:
+    s = BuiltT(cwd="/work/a")
+    s.result(s.call("Bash", command=command), "Exit code 1\nFAILED tests/test_x.py", is_error=True)
+    assert t.touched_dirs(s.entries, ()) == ["/work/a", "/work/y"]
+
+
+def test_a_shell_command_that_ran_and_failed_is_counted_with_its_result_as_text_parts() -> None:
+    s = BuiltT(cwd="/work/a")
+    output = [{"type": "text", "text": "Exit code 2\nmake: *** [all] Error 2"}]
+    s.result(s.call("Bash", command="cd /work/y && make"), output, is_error=True)
+    assert t.touched_dirs(s.entries, ()) == ["/work/a", "/work/y"]
+
+
+@pytest.mark.parametrize("command", ["git -C /work/x commit -m x", "cd /work/x"])
+def test_a_shell_command_with_no_result_yet_touches_nothing(command: str) -> None:
+    s = BuiltT(cwd="/work/a")
+    s.call("Bash", command=command)
+    assert t.touched_dirs(s.entries, ()) == ["/work/a"]
+
+
+@pytest.mark.parametrize(
+    ("name", "inp"), [("Edit", {"file_path": "/work/b/x.py"}), ("Bash", {"command": "git -C /work/b commit -m x"})]
+)
+def test_a_call_and_its_result_in_two_spans_count_in_both_given_the_whole_transcript(
+    name: str, inp: dict[str, object]
+) -> None:
+    s = BuiltT(cwd="/work/a")
+    tid = s.call(name, **inp)
+    split = len(s.entries)
+    s.result(tid, "ok")
+    first, second = s.entries[:split], s.entries[split:]
+    assert t.touched_dirs(first, (), s.entries) == ["/work/a", "/work/b"]
+    assert t.touched_dirs(second, (), s.entries) == ["/work/a", "/work/b"]
+
+
+def test_a_denied_edit_split_across_two_spans_counts_in_neither() -> None:
+    s = BuiltT(cwd="/work/a")
+    tid = s.call("Edit", file_path="/work/b/x.py")
+    split = len(s.entries)
+    s.result(tid, DENIALS[0], is_error=True)
+    assert t.touched_dirs(s.entries[:split], (), s.entries) == ["/work/a"]
+    assert t.touched_dirs(s.entries[split:], (), s.entries) == ["/work/a"]
+
+
+def test_a_read_or_search_touches_nothing() -> None:
+    s = BuiltT(cwd="/work/a")
+    s.tool("Read", file_path="/work/c/README.md")
+    s.tool("Grep", pattern="x", path="/work/c")
+    assert t.touched_dirs(s.entries, ()) == ["/work/a"]
+
+
+def test_bogs_own_calls_and_skipped_tools_touch_nothing() -> None:
+    s = BuiltT(cwd="/work/a")
+    s.tool("Bash", command="bog search relay; cd /work/d")
+    s.tool("Edit", file_path="/work/d/x.py")
+    s.tool("Agent", subagent_type="bog:bog-recall", prompt="cd /work/d")
+    assert t.touched_dirs(s.entries, ("Edit",)) == ["/work/a"]

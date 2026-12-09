@@ -14,12 +14,13 @@ from typing import cast
 
 import pytest
 
-from bog import claude, config, extract, failures, render, state
+from bog import claude, config, context, extract, failures, render, state
 from bog.store.files import Memory
 from bog.store.store import Changes, Draft, Store, StoreError
 from bog.transcripts import parse_time
 from tests.conftest import StubClaude
 from tests.eval.builder import T
+from tests.test_context import repo
 
 SESSION = "aaaaaaaa-1111-2222-3333-444444444444"
 OTHER_SESSION = "bbbbbbbb-1111-2222-3333-444444444444"
@@ -150,7 +151,7 @@ def test_a_span_with_one_lesson_writes_one_memory_dated_to_its_last_entry(
         "generation": "1",
         "provenance": "user",
         "cites": (cause,),
-        "prompt": "extract-draft-2",
+        "prompt": "extract-draft-3",
     }
     assert store.get(memory.id) == memory
     assert watermark(store) == last["uuid"]
@@ -1298,3 +1299,122 @@ def test_a_write_stamps_the_generation_its_span_started_with(
     monkeypatch.setattr(extract, "reconcile", generation_moves_after_reconciling)
     [memory] = run(store, path, now).written
     assert memory.source["generation"] == str(started_with)
+
+
+# --- scopes of the repositories a span worked on -------------------------------
+
+ADMIN = ("repo:example-org/admin", "dir:~/w/admin")
+BOAT_OPS = ("repo:example-org/boat-ops", "dir:~/w/boat-ops")
+CHART = ("repo:example-org/chart", "dir:~/w/chart")
+
+
+@pytest.fixture
+def home(work: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A home holding the repos admin, boat-ops, chart and other, each with a remote."""
+    home = work / "home"
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test Author")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "author@example.com")
+    for name in ("admin", "boat-ops", "chart", "other"):
+        (repo(home / "w" / name, origin=f"git@git.example:example-org/{name}.git") / "src").mkdir()
+    return home
+
+
+def worked(cwd: Path, *calls: tuple[str, dict[str, object]]) -> T:
+    """The fixture's session, started in `cwd`, making the calls before its lesson."""
+    s = T(cwd=str(cwd), session=SESSION)
+    s.prompt("The bilge relay chatters whenever the pump starts")
+    for name, inp in calls:
+        s.tool(name, **inp)
+    s.text("The relay coil has no flyback diode, so the GPIO resets when the coil releases.")
+    return s
+
+
+def extracted_scope(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude, s: T, own: tuple[str, ...], **over: object
+) -> tuple[str, ...]:
+    claude_stub.queue(drafted(lesson([uuid_of(s, "flyback diode")], **over)))
+    out = extract.extract(store, transcript(work, s), own, SETTINGS, lambda: now, force=True)
+    return out.written[0].scope
+
+
+def test_a_repo_the_span_edited_from_another_repos_session_is_kept(
+    home: Path, work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = worked(home / "w" / "admin", ("Edit", {"file_path": str(home / "w" / "boat-ops" / "src" / "x.py")}))
+    found = extracted_scope(work, store, now, claude_stub, s, ADMIN, scope=["repo:Example-Org/boat-ops", "tool:relay"])
+    assert found == ("repo:example-org/boat-ops", "tool:relay")
+    message = stdin(claude_stub.calls()[0])
+    assert "The session's project: repo:example-org/admin, dir:~/w/admin\n" in message
+    assert "Repositories the span worked in: repo:example-org/boat-ops, dir:~/w/boat-ops\n" in message
+
+
+def test_a_lesson_from_a_session_with_no_scope_takes_the_repos_its_span_worked_in(
+    home: Path, work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = worked(home, ("Bash", {"command": "git -C ~/w/boat-ops commit -am relay"}))
+    assert extracted_scope(work, store, now, claude_stub, s, (), scope=[]) == BOAT_OPS
+    message = stdin(claude_stub.calls()[0])
+    assert "The session's project: none\n" in message
+
+
+def test_a_repo_the_span_only_read_about_is_dropped_for_the_sessions_scope(
+    home: Path, work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = worked(home / "w" / "admin", ("Read", {"file_path": str(home / "w" / "other" / "README.md")}))
+    assert extracted_scope(work, store, now, claude_stub, s, ADMIN, scope=["repo:example-org/other"]) == ADMIN
+    assert "Repositories the span worked in: none\n" in stdin(claude_stub.calls()[0])
+
+
+@pytest.mark.parametrize(("output", "is_error", "found"), [("ok", None, (*ADMIN, *BOAT_OPS)), ("denied", True, ADMIN)])
+def test_an_edit_whose_result_lands_in_the_next_span_counts_there_unless_denied(
+    home: Path, now: datetime, output: str, is_error: bool | None, found: tuple[str, ...]
+) -> None:
+    s = T(cwd=str(home / "w" / "admin"), session=SESSION)
+    s.prompt("Fit the diode across the relay coil")
+    tid = s.call("Edit", file_path=str(home / "w" / "boat-ops" / "src" / "relay.py"))
+    first = read(s, None, now)
+    assert first.end == s.entries[-1]["uuid"]
+    s.result(tid, output, is_error=is_error)
+    s.text("Fitted a 1N4007 across the coil.")
+    second = read(s, first.end, now)
+    projects, skip = context.ProjectScopes(SETTINGS), SETTINGS.extract.skip_tools
+    extract.touch(first, projects, skip)
+    extract.touch(second, projects, skip)
+    assert first.touched == ADMIN
+    assert second.touched == found
+
+
+def test_of_two_repos_the_span_worked_in_a_lesson_keeps_the_one_it_proposes(
+    home: Path, work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = worked(
+        home,
+        ("Bash", {"command": "cd ~/w/boat-ops && make"}),
+        ("Write", {"file_path": str(home / "w" / "chart" / "src" / "y.py")}),
+    )
+    assert extracted_scope(work, store, now, claude_stub, s, (), scope=["dir:~/w/chart"]) == ("dir:~/w/chart",)
+
+
+def test_a_lesson_proposing_nothing_usable_in_a_session_with_a_scope_takes_the_sessions(
+    home: Path, work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = worked(home / "w" / "admin", ("Bash", {"command": "cd ~/w/boat-ops && make"}))
+    assert extracted_scope(work, store, now, claude_stub, s, ADMIN, scope=[]) == ADMIN
+
+
+def test_a_tool_lesson_in_a_span_that_worked_elsewhere_trades_everywhere_for_the_sessions_and_spans_repos(
+    home: Path, work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    s = T(cwd=str(home / "w" / "admin"), session=SESSION)
+    s.prompt("Why does the relay chatter?")
+    s.tool("Bash", command="cd ~/w/boat-ops && make")
+    s.tool("WebFetch", "Relay coils need flyback diodes.", url="https://docs.example/relay")
+    claude_stub.queue(drafted(lesson([uuid_of(s, "need flyback diodes")], scope=["everywhere"])))
+    out = extract.extract(store, transcript(work, s), ADMIN, SETTINGS, lambda: now, force=True)
+    memory = out.written[0]
+    assert memory.source["provenance"] == "tool"
+    assert memory.scope == (*ADMIN, *BOAT_OPS)

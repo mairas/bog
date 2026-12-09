@@ -1,4 +1,4 @@
-version: extract-draft-2
+version: extract-draft-3
 
 You draft memories for bog, a store of short memories that later Claude Code sessions are shown. The message holds part of one session's transcript: the user's prompts, the assistant's replies and tool calls, and tool results, each in an <entry> tag with its uuid and where it came from (user, assistant or tool). It may also list memories bog already holds that the session saw or saved.
 
@@ -14,7 +14,7 @@ For each lesson give:
 - title: a short name for the lesson;
 - summary: one sentence that states the lesson itself, so a reader who sees only this line can act on it;
 - body: the lesson, why it mattered and the evidence from the session, in a few sentences;
-- scope: where it applies, from these shapes: repo:<owner>/<name> or dir:~/<path> for the session's own project (given in <session>), lang:<name> for a language, tool:<name> for a tool, everywhere for anything general;
+- scope: where it applies, from these shapes: repo:<owner>/<name> or dir:~/<path> for the session's own project or a repository the span worked in, whichever the lesson is about (both given in <session>), lang:<name> for a language, tool:<name> for a tool, everywhere for anything general;
 - tags: a few keywords someone would search for;
 - cites: the uuids of every entry the lesson rests on, copied exactly from the <entry> tags: for each fact, figure, name, path and outcome the title, summary or body states, the entries that show it, not only the main one.
 

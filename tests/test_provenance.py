@@ -42,6 +42,15 @@ def test_a_tool_lessons_everywhere_scope_is_narrowed_to_the_sessions_repo() -> N
     assert narrow(("everywhere",), tool, ()) == ()
 
 
+def test_a_tool_lessons_everywhere_scope_adds_the_repos_its_span_worked_in() -> None:
+    tool = Provenance(TOOL, ("WebFetch",))
+    chart = ("repo:example-org/chart", "dir:~/w/chart")
+    assert narrow(("everywhere",), tool, SESSION_SCOPE, chart) == (*SESSION_SCOPE, *chart)
+    assert narrow(("everywhere",), tool, (), chart) == chart
+    assert narrow(("everywhere",), tool, SESSION_SCOPE, ("repo:Example-Org/Boat-Ops",)) == SESSION_SCOPE
+    assert narrow(("everywhere", "tool:uv"), tool, (), chart) == ("tool:uv", *chart)
+
+
 def test_other_lessons_keep_their_scope() -> None:
     assert narrow(("everywhere",), Provenance(USER), SESSION_SCOPE) == ("everywhere",)
     assert narrow(("everywhere",), Provenance(SESSION), SESSION_SCOPE) == ("everywhere",)
