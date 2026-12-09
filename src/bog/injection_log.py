@@ -8,7 +8,8 @@ with nothing ready logs nothing.
 Each line holds the time, the session, the turn's prompt id, the position
 (the hook event, and for PostToolBatch the turn's batch number), the ids
 shown, how long the hook ran and, for recall, how long after the prompt the
-memories arrived.
+memories arrived. A delivery to a subagent also holds `agent`, its agent id,
+and `agent_type`, and no time since the prompt, which was the parent's.
 
 The log is a record, not the delivery: a line that cannot be written is
 dropped, since the session's ledger already holds what the block showed.
@@ -36,8 +37,11 @@ def append(
     hook_ms: int,
     since_prompt_ms: int | None = None,
     batch: int | None = None,
+    *,
+    agent: str | None = None,
+    agent_type: str | None = None,
 ) -> None:
-    line = {
+    line: dict[str, object] = {
         "at": at.isoformat(),
         "session": session,
         "prompt_id": prompt_id,
@@ -47,5 +51,7 @@ def append(
         "hook_ms": hook_ms,
         "since_prompt_ms": since_prompt_ms,
     }
+    if agent is not None:
+        line |= {"agent": agent, "agent_type": agent_type}
     with contextlib.suppress(OSError):
         append_json_line(root / LOG_DIR / INJECTION_LOG, line)

@@ -9,8 +9,12 @@ PostToolBatch, Stop, PreCompact and SessionEnd hooks.
 - UserPromptSubmit delivers what earlier turns' recall left undelivered, and
   in sync mode recalls for the prompt itself, model-free; in worker mode it
   cancels the session's older workers and starts one for this prompt.
-- PostToolBatch, in the main agent only, delivers what this turn's worker
-  has found, and starts a mid-turn re-query every N batches when N is set.
+- PostToolBatch, in the main agent, delivers what this turn's worker has
+  found, and starts a mid-turn re-query every N batches when N is set. In a
+  subagent whose type is on `recall.subagents`, in worker mode, the first
+  batch starts one worker on the subagent's task and later batches deliver
+  what it found, from the subagent's own state; any other subagent's batch
+  does nothing.
 - SessionStart and Stop start the summary sweep, detached, when the one
   stamp they share says it is due: at most once per `sweep.every_minutes`.
 - Live capture, when `extract.live` is on: Stop and the main agent's
@@ -72,6 +76,9 @@ EVENTS = (SESSION_START, USER_PROMPT_SUBMIT, POST_TOOL_BATCH, STOP, PRE_COMPACT,
 PRIVATE_UMASK = 0o077
 TURN_FILE = "turn.json"
 REQUEST_FILE = "request.json"
+# Under a session's directory: one directory per subagent run with recall,
+# holding its own turn, request, inbox, workers and ledger.
+AGENTS_DIR = "agents"
 SCOPES_FILE = "scopes.json"
 NOTICE_FILE = "notice"
 WORKER_LOG = "worker.log"
@@ -119,6 +126,8 @@ class Turn:
     live: bool = False
     span_chars: int = 0
     span_minutes: int = 0
+    # The agent types whose runs get recall; empty unless in worker mode.
+    subagents: tuple[str, ...] = ()
 
 
 def _turn(directory: Path) -> Turn | None:
@@ -136,6 +145,9 @@ def _turn(directory: Path) -> Turn | None:
     # A turn file without them, or with them unusable, captures nothing.
     if live is True and isinstance(chars, int) and isinstance(minutes, int) and chars > 0 and minutes > 0:
         turn.live, turn.span_chars, turn.span_minutes = True, chars, minutes
+    listed = data.get("subagents")
+    if isinstance(listed, list):
+        turn.subagents = tuple(t for t in cast(list[object], listed) if isinstance(t, str))
     return turn
 
 
@@ -219,13 +231,16 @@ def _deliver(
     candidates: Sequence[tuple[int, str]],
     started: float,
     batch: int | None = None,
+    *,
+    transcript: Path | None,
+    log_nothing: bool = True,
 ) -> str | None:
     """The block of candidates the ledger does not hold, within the cap and
     what is left of the turn's budget, recorded in the ledger, the turn and
-    the injection log."""
+    the injection log; a block that showed nothing is logged only when
+    `log_nothing` is set."""
     from bog import render
 
-    transcript = _transcript(payload)
     book = ledger.load(directory)
     book.scan(transcript)
     held = book.held()
@@ -242,7 +257,8 @@ def _deliver(
         turn.used_chars += len(text)
         _save_turn(directory, turn)
     ledger.save(directory, book)
-    _log(root, payload, event, turn, shown, started, batch)
+    if shown or log_nothing:
+        _log(root, payload, event, turn, shown, started, batch)
     return text or None
 
 
@@ -256,10 +272,24 @@ def _log(
     batch: int | None = None,
 ) -> None:
     """An injection-log line for a recall hook's run; one that showed nothing
-    has no ids, so a run that delivered nothing differs from one that never ran."""
-    since = round((time.time() - turn.submitted) * MS_PER_S)
+    has no ids, so a run that delivered nothing differs from one that never ran.
+    A subagent's line names the agent and has no time since the parent's prompt."""
+    agent = _text(payload, "agent_id")
+    since = None if agent else round((time.time() - turn.submitted) * MS_PER_S)
     session = cast(str, payload["session_id"])
-    injection_log.append(root, datetime.now(UTC), session, turn.prompt_id, event, shown, _ms(started), since, batch)
+    injection_log.append(
+        root,
+        datetime.now(UTC),
+        session,
+        turn.prompt_id,
+        event,
+        shown,
+        _ms(started),
+        since,
+        batch,
+        agent=agent,
+        agent_type=_text(payload, "agent_type"),
+    )
 
 
 def _load_settings(root: Path) -> Config:
@@ -292,15 +322,25 @@ def _new_turn(prompt_id: str, recall: Recall, rules: Extract) -> Turn:
         live=rules.live,
         span_chars=rules.span_chars,
         span_minutes=rules.span_minutes,
+        # Sync mode recalls inline, which a subagent's tool round would wait on.
+        subagents=recall.subagents if recall.mode == "worker" else (),
     )
 
 
 def _start_worker(root: Path, directory: Path, session: str, prompt_id: str, requery: bool) -> None:
+    argv = ["--prompt-id", prompt_id, *(["--requery"] if requery else [])]
+    _spawn_worker(root, directory, session, argv, prompt_id)
+
+
+def _spawn_worker(root: Path, directory: Path, session: str, args: Sequence[str], tag: str) -> None:
     from bog import spawn
 
-    argv = [sys.executable, "-m", "bog.recall_worker", "--root", str(root), "--session", session]
-    argv += ["--prompt-id", prompt_id, *(["--requery"] if requery else [])]
-    spawn.start(directory, argv, root / STATE_DIR, root / LOG_DIR / WORKER_LOG, prompt_id)
+    argv = [sys.executable, "-m", "bog.recall_worker", "--root", str(root), "--session", session, *args]
+    spawn.start(directory, argv, root / STATE_DIR, root / LOG_DIR / WORKER_LOG, tag)
+
+
+def agent_dir(root: Path, session: str, agent_id: str) -> Path:
+    return session_dir(root, session) / AGENTS_DIR / agent_id
 
 
 def _paused(root: Path) -> bool:
@@ -582,7 +622,9 @@ def user_prompt_submit(root: Path, payload: Payload) -> dict[str, object] | None
     if not candidates:
         _log(root, payload, USER_PROMPT_SUBMIT, turn, (), started)
         return None
-    text = _deliver(root, directory, payload, USER_PROMPT_SUBMIT, turn, candidates, started)
+    text = _deliver(
+        root, directory, payload, USER_PROMPT_SUBMIT, turn, candidates, started, transcript=_transcript(payload)
+    )
     return _output(USER_PROMPT_SUBMIT, text)
 
 
@@ -591,8 +633,10 @@ def user_prompt_submit(root: Path, payload: Payload) -> dict[str, object] | None
 
 def post_tool_batch(root: Path, payload: Payload) -> dict[str, object] | None:
     started = time.monotonic()
+    if payload.get("agent_id") is not None:
+        return _subagent_batch(root, payload, started)
     prompt_id = safe_name(payload.get("prompt_id"))
-    if payload.get("agent_id") is not None or prompt_id is None:
+    if prompt_id is None:
         return None
     session = cast(str, payload["session_id"])
     directory = session_dir(root, session)
@@ -619,8 +663,72 @@ def post_tool_batch(root: Path, payload: Payload) -> dict[str, object] | None:
     if not candidates:
         return None
     batch = turn.batches if turn.requery_every is not None else None
-    text = _deliver(root, directory, payload, POST_TOOL_BATCH, turn, candidates, started, batch)
+    text = _deliver(
+        root, directory, payload, POST_TOOL_BATCH, turn, candidates, started, batch, transcript=_transcript(payload)
+    )
     return _output(POST_TOOL_BATCH, text)
+
+
+def _subagent_batch(root: Path, payload: Payload, started: float) -> dict[str, object] | None:
+    """A subagent's batch: its first on the allowlist starts its one worker,
+    and later ones deliver what that worker found. Its turn file is the mark
+    that the worker started; until it exists every batch tries again. Live
+    capture and the parent's turn are left alone."""
+    agent_id = safe_name(payload.get("agent_id"))
+    if agent_id is None:
+        return None
+    session = cast(str, payload["session_id"])
+    directory = agent_dir(root, session, agent_id)
+    turn = _turn(directory)
+    if turn is None:
+        _start_subagent(root, payload, session, agent_id)
+        return None
+    candidates: list[tuple[int, str]] = []
+    for path in inbox.ready(directory):
+        item = inbox.claim(path)
+        if item is not None:
+            candidates += item.memories
+    if not candidates:
+        return None
+    transcript = _subagent_transcript(payload, agent_id)
+    text = _deliver(
+        root, directory, payload, POST_TOOL_BATCH, turn, candidates, started, transcript=transcript, log_nothing=False
+    )
+    return _output(POST_TOOL_BATCH, text)
+
+
+def _subagent_transcript(payload: Payload, agent_id: str) -> Path | None:
+    from bog.transcripts import subagent_transcript
+
+    parent = _transcript(payload)
+    return subagent_transcript(parent, agent_id) if parent is not None else None
+
+
+def _start_subagent(root: Path, payload: Payload, session: str, agent_id: str) -> None:
+    parent = _turn(session_dir(root, session))
+    if parent is None or _text(payload, "agent_type") not in parent.subagents or _paused(root):
+        return
+    from bog.transcripts import task_text
+
+    transcript = _subagent_transcript(payload, agent_id)
+    task = task_text(transcript) if transcript is not None else None
+    if task is None:
+        return
+    request = agent_dir(root, session, agent_id) / REQUEST_FILE
+    write_json(
+        request,
+        {"agent_id": agent_id, "prompt": task, "cwd": _text(payload, "cwd") or os.getcwd(),
+         "transcript_path": str(transcript)},
+    )  # fmt: skip
+    try:
+        _spawn_worker(root, request.parent, session, ["--agent", agent_id], agent_id)
+    except BaseException:
+        # The worker deletes the task once read; with no worker, nothing would.
+        request.unlink(missing_ok=True)
+        raise
+    # Last: a run whose worker did not start has no turn, and its next batch tries again.
+    turn = Turn(parent.prompt_id, time.time(), parent.cap, parent.budget_chars, requery_every=None, requery_max=0)
+    _save_turn(request.parent, turn)
 
 
 # --- entry --------------------------------------------------------------------

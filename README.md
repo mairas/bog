@@ -42,6 +42,7 @@ Restart Claude Code after either. At each session start the plugin's version is 
 
 - **At session start** the session gets its repo's open checkpoints, the memories that match its scopes and its repo's recent session summaries, within 9,000 characters.
 - **At each prompt**, in the default worker mode, a background worker runs the recall pipeline, model calls included, without delaying the prompt. What it finds is injected at the main agent's next tool boundary, or at the next prompt if the turn has ended. In sync mode the prompt hook searches the store itself, without a model, and injects before the model sees the prompt.
+- **In a subagent**, only when its type is on `recall.subagents`, which is empty by default; `subagents = ["general-purpose"]` is the intended setting. Such a subagent gets one recall per run, searched from its task message and injected at a later tool boundary, within its own cap and budget. It skips only what it has been shown itself, not what the parent holds. A result that arrives after the subagent has ended is dropped. Sync mode gives subagents nothing, and fork and workflow subagents are unsupported. A `general-purpose` subagent on the list gets recall whatever its task, so a review meant to start from a fresh context should run as `mairas-workflow:independent-reviewer`, which stays off the list.
 - A memory the session already holds is not injected again: what bog delivered, and every `bog:<id>` in the session's transcript since its last compaction or `/clear`.
 - Every injection is logged to `~/.bog/log/injections.jsonl`, and so is a session start or prompt that injected nothing, with no ids.
 
@@ -53,7 +54,7 @@ Hooks do nothing in bog's own background calls (`BOG_WORKER=1`) or under an Agen
 bog serve
 ```
 
-opens a read-only page on `127.0.0.1` that lists every interactive session, most recently active first, and shows one session's feed: what auto-recall injected at session start, at each prompt and after tool batches; what the session and its subagents asked for with `search`, `get` and `bog transcripts`; and the memories captured from it, saved, extracted or summarized. Every subagent run is listed, with "no recall" when it made none. A memory's id opens its body, scopes, provenance, chain and the sessions auto-recall delivered it to; the search box searches current memories. The feed follows a running session.
+opens a read-only page on `127.0.0.1` that lists every interactive session, most recently active first, and shows one session's feed: what auto-recall injected at session start, at each prompt and after tool batches; what the session and its subagents asked for with `search`, `get` and `bog transcripts`; and the memories captured from it, saved, extracted or summarized. Every subagent run is listed, with the auto-recall it was given and "no recall" when it made and got none. A memory's id opens its body, scopes, provenance, chain and the sessions auto-recall delivered it to; the search box searches current memories. The feed follows a running session.
 
 The link it prints carries a key that changes at each start; a tab left open shows a page asking for the new link. `--port` picks the port (default 26400, `0` for any free one), `--no-browser` only prints the link, and `--projects` reads transcripts from another directory than `~/.claude/projects`. It writes nothing but the index cache every reader refreshes.
 
@@ -104,6 +105,7 @@ requery_max = 2        # at most this many re-queries per turn
 cap = 5                # memories per injection
 budget_tokens = 500    # injected tokens per turn
 floor = -1.5           # relevance floor on the bm25 score; unset (the default): none
+subagents = []         # agent types that also get recall, once per run, in worker mode; e.g. ["general-purpose"]
 
 # Session summaries.
 [sweep]

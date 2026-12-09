@@ -34,6 +34,7 @@ requery_max = 4
 cap = 7
 budget_tokens = 600
 floor = -1.5
+subagents = ["general-purpose", "Explore"]
 
 [sweep]
 since = 2026-03-01T11:00:00+02:00
@@ -69,6 +70,7 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
         cap=5,
         budget_tokens=500,
         floor=None,
+        subagents=(),
     )
     assert (config.never_store, config.umbrellas) == ((), ())
     assert config.remote == "origin"
@@ -85,7 +87,7 @@ def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> N
         Umbrella("acme", (work / "home" / "work" / "acme", Path("/srv/acme")), ("acme-corp",)),
         Umbrella("hobby", (), ("my-handle",)),
     )
-    assert config.recall == Recall("sync", False, True, 3, 4, 7, 600, -1.5)
+    assert config.recall == Recall("sync", False, True, 3, 4, 7, 600, -1.5, ("general-purpose", "Explore"))
     assert config.remote == "upstream"
     assert config.sweep == Sweep(datetime(2026, 3, 1, 9, 0, tzinfo=UTC), 45, 10, 8)
     assert config.extract == Extract(("mcp__notes__*", "WebSearch"), 20, 50_000, 90, live=True)
@@ -179,6 +181,9 @@ def test_a_single_quoted_pattern_keeps_its_backslashes(work: Path) -> None:
         ('[recall]\nfloor = "low"\n', "recall.floor must be a number"),
         ("[recall]\nfloor = nan\n", "recall.floor must be a number"),
         ("[recall]\nfloor = -inf\n", "recall.floor must be a number"),
+        ('[recall]\nsubagents = "general-purpose"\n', "recall.subagents must be a list of non-empty strings"),
+        ('[recall]\nsubagents = [""]\n', "recall.subagents must be a list of non-empty strings"),
+        ("[recall]\nsubagents = [1]\n", "recall.subagents must be a list of non-empty strings"),
         ("[sweep]\nsince = 2026-03-01T09:00:00\n", "sweep.since must be a date and time with an offset"),
         ("[sweep]\nsince = 2026-03-01\n", "sweep.since must be a date and time with an offset"),
         ('[sweep]\nsince = "2026-03-01T09:00:00Z"\n', "sweep.since must be a date and time with an offset"),

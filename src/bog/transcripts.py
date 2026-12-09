@@ -721,6 +721,29 @@ TRANSCRIPT_SUFFIX = ".jsonl"
 META_SUFFIX = ".meta.json"
 
 
+def subagent_transcript(parent: Path, agent_id: str) -> Path:
+    """Where Claude Code writes a subagent run's transcript, beside its parent's."""
+    return parent.with_suffix("") / SUBAGENTS_DIR / f"{AGENT_PREFIX}{agent_id}{TRANSCRIPT_SUFFIX}"
+
+
+def task_text(path: Path) -> str | None:
+    """A subagent's task message, from its transcript's first line; None while
+    that line is not written whole, and for a fork, whose first line points
+    at its parent's context instead."""
+    try:
+        with path.open("rb") as f:
+            line = f.readline()
+    except OSError:
+        return None
+    if not line.endswith(b"\n"):
+        return None
+    try:
+        entry: object = json.loads(line)
+    except ValueError:
+        return None
+    return prompt_text(entry) if _is_object(entry) else None
+
+
 @dataclass
 class BogCall:
     """A search, get or save through bog's MCP tools, or a search, get or

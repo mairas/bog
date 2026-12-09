@@ -79,7 +79,7 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 - **Token budgets become characters at 2.5 a token** (`transcripts.CHARS_PER_TOKEN`).
 - **Every block of memories bog writes into a session goes through `render`**, which opens it with the frame and the warning line, once, and keeps stored text from starting a line of its own: summaries are folded onto the memory's line, bodies indented below it.
 - **A hook never fails a session and stays fast.** An error becomes a failure in `bog failures` and the hook exits 0 with no output. A hook exits before importing bog in a worker or an SDK run (entrypoint `sdk-*`); every other entrypoint, or none, gets injection. `hooks.py` imports what a path needs inside that path, so a tool batch with nothing to deliver costs little more than starting Python. Nothing on PostToolBatch's no-work path opens the store or reads a memory file, and a Stop with no sweep or extraction due reads the sweep stamp, the turn file and the session's capture record and nothing else, not even the config: the prompt hook keeps live capture's switch and span rules in the turn file.
-- **Every hook-written block skips what the session holds** (its ledger), keeps to the cap per injection and the turn's budget, and is appended to the injection log. Only the main agent gets recall: a PostToolBatch with an `agent_id` gets nothing.
+- **Every hook-written block skips what the session holds** (its ledger), keeps to the cap per injection and the turn's budget, and is appended to the injection log. A subagent gets recall only when its `agent_type` is on `recall.subagents` (empty by default) in worker mode: its first PostToolBatch starts one worker on its task message, and later batches deliver from its own state under `state/sessions/<session>/agents/<agent_id>/`, with its own ledger, inbox, cap and budget; it never claims the parent's items, nor the parent its. Every other PostToolBatch with an `agent_id` gets nothing and reads neither the config nor the store. Fork and workflow subagents are unsupported.
 - **The plugin's version is the package's.** Raise `plugin/.claude-plugin/plugin.json`'s version and the plugin's entry in `.claude-plugin/marketplace.json` with `pyproject.toml`'s; tests hold them equal. Any change under `plugin/` raises the version: Claude Code refreshes an installed plugin's copy only when its version changes.
 - **The MCP server takes the session's directory from `CLAUDE_PROJECT_DIR`**, which Claude Code sets for every MCP server it starts; its working directory is only the fallback, since Claude Code starts servers outside the project in some modes.
 
@@ -120,16 +120,16 @@ The server prints `http://127.0.0.1:<port>/#token=<token>`; open that link. `--p
 | Session list, empty | Serve an empty projects directory and a root that does not exist |
 | Session list, loading / error; feed loading; panel loading; search loading / error | No data reaches these: hold or fail the request in the browser (Playwright `page.route` on `/api/sessions?*`, `/api/sessions/<id>`, `/api/memories/*` or `/api/search*`) |
 | Feed, no selection | No `session` in the fragment |
-| Feed, populated and following | `#session=7f3c2a91-4b1d-4e0a-9c55-0d2f6a8b1c01` (harbor-api): auto at session start, at prompt and after tools; explicit search, get and transcripts; saved and extracted captures; a `bog-recall` run with nested recalls, a missing and a retired memory, a superseded one, a waiting search and a running subagent |
+| Feed, populated and following | `#session=7f3c2a91-4b1d-4e0a-9c55-0d2f6a8b1c01` (harbor-api): auto at session start, at prompt and after tools; explicit search, get and transcripts; saved and extracted captures; a `bog-recall` run with nested recalls, a `general-purpose` run given an auto-recall between its own calls (the header counts it "in subagents"), a missing and a retired memory, a superseded one, a waiting search and a running subagent |
 | Feed, "N new recalls" | In that session scroll up, then append a line with ids for it to `<root>/log/injections.jsonl` |
 | Feed, subagents with no recall shown | Add `&subs=1`; `#session=c0d1e5b4-2a6f-4b8c-9d1e-3f5a7b9c0d04&subs=1` (signal-dash) has 320 runs |
 | Feed, empty; row "nothing delivered" | `#session=3b9e0c77-8a2f-4c61-b0d4-5e7f9a1b2c02` (chart-tiles) |
 | Row "bog not active" | pcb-notes, `6d2e9a10-1c3b-4f5e-8a7d-9b0c2d4e6f03` |
 | Feed, captured summary | `#session=19ab44fe-5c7d-4e9f-a1b3-c5d7e9f1a305` (notes) |
-| Feed, partial (transcript gone) | `#session=0a0b0c0d-1e2f-4a3b-8c4d-5e6f7a8b9c07` |
+| Feed, partial (transcript gone) | `#session=0a0b0c0d-1e2f-4a3b-8c4d-5e6f7a8b9c07`, with a subagent delivery whose run is not found, labelled `· subagent general-purpose` |
 | Feed, error | `#session=0bad1d00` |
 | Feed, Disconnected | Stop the server while a session is open; start it again to resume (with a new token, so the page then shows the token banner) |
-| Memory panel, populated / retired / error | `&memory=6` (supersedes 5, auto-recalled twice), `&memory=4` (retired), `&memory=99999` |
+| Memory panel, populated / retired / error | `&memory=6` (supersedes 5, auto-recalled twice), `&memory=3` (delivered to a subagent; its link highlights the entry inside the run), `&memory=4` (retired), `&memory=99999` |
 | Search, populated / no results / empty query | `&q=tide`, `&q=windlasspump`, `&q=` |
 | Token page | Open `http://127.0.0.1:<port>/` in a fresh browser profile, or after restarting the server |
 

@@ -79,6 +79,11 @@ def logged(root: Path, at: datetime, sid: str, event: str, ids: tuple[int, ...] 
     injection_log.append(root, at, sid, "p1", event, ids, extra.get("hook_ms", 5), extra.get("since_prompt_ms"))
 
 
+def agent_logged(root: Path, at: datetime, sid: str, ids: tuple[int, ...], agent: str) -> None:
+    """A subagent's delivery after tools, as the hook logs it."""
+    injection_log.append(root, at, sid, "p1", "PostToolBatch", ids, 5, None, agent=agent, agent_type="general-purpose")
+
+
 def draft(title: str, **source: str) -> Draft:
     return Draft("learning", title, f"Summary of {title}", f"Body of {title}", source=source or {"type": "explicit"})
 
@@ -442,6 +447,58 @@ def test_a_subagent_run_sits_between_recalls_with_its_own_nested(root: Path, pro
     assert (second.entries, second.running) == ((), False)
 
 
+def test_a_subagent_delivery_sits_in_its_run_between_its_calls_with_no_latency(root: Path, projects: Path) -> None:
+    a, b = save(root, draft("Alpha")), save(root, draft("Beta"))
+    s = session(SESSION_A)
+    s.prompt("go")
+    s.call("Agent", description="Fix", subagent_type="general-purpose", prompt="p")
+    path = write(projects, s, NOW - timedelta(hours=1))
+    directory = path.with_suffix("")
+    run = subagent(directory, "a1", s.clock, {"agentType": "general-purpose", "description": "Fix"})
+    run.result(run.call(MCP + "search", query="first"), mcp_result("none"))
+    delivered_at = run.clock + timedelta(seconds=5)
+    run.result(run.call(MCP + "search", query="second"), mcp_result("none"))
+    run.write(directory / "subagents" / "agent-a1.jsonl")
+    logged(root, START, SESSION_A, "SessionStart", (a.id,))
+    agent_logged(root, delivered_at, SESSION_A, (b.id,), "a1")
+    logged(root, run.clock + timedelta(minutes=1), SESSION_A, "PostToolBatch", (a.id,), since_prompt_ms=900)
+    feed = observer(root, projects).feed(SESSION_A, NOW)
+    assert feed is not None
+    assert kinds(feed.items) == [("auto", "session-start"), ("run", "general-purpose"), ("auto", "tools")]
+    parent = feed.items[2]
+    assert isinstance(parent, observe.FeedEntry) and (parent.latency_ms, parent.agent_type) == (900, None)
+    [view] = [i for i in feed.items if isinstance(i, observe.RunView)]
+    assert kinds(view.entries) == [("explicit", "search"), ("auto", "tools"), ("explicit", "search")]
+    first, auto, second = view.entries
+    assert (first.argument, second.argument) == ("first", "second")
+    assert (auto.latency_ms, auto.agent_type, [m.id for m in auto.memories]) == (None, "general-purpose", [b.id])
+    assert stamp_of(auto.at) == delivered_at
+    header = feed.header
+    assert (header.auto_runs, header.auto_subagent_runs, header.auto_delivered) == (3, 1, 3)
+
+
+def test_a_subagent_delivery_whose_run_is_not_found_stays_on_the_timeline(root: Path, projects: Path) -> None:
+    memory = save(root, draft("Alpha"))
+    s = session(SESSION_A)
+    s.prompt("go")
+    write(projects, s, NOW - timedelta(hours=1))
+    agent_logged(root, s.clock + timedelta(seconds=30), SESSION_A, (memory.id,), "a1")
+    agent_logged(root, START, SESSION_B, (memory.id,), "a2")
+    o = observer(root, projects)
+    for sid in (SESSION_A, SESSION_B):
+        feed = o.feed(sid, NOW)
+        assert feed is not None
+        [entry] = feed.items
+        assert isinstance(entry, observe.FeedEntry)
+        assert (entry.badge, entry.action, entry.agent_type, entry.latency_ms) == (
+            "auto",
+            "tools",
+            "general-purpose",
+            None,
+        )
+        assert (feed.header.auto_runs, feed.header.auto_subagent_runs) == (1, 1)
+
+
 def test_a_call_argument_and_a_run_description_are_withheld_before_they_are_cut(root: Path, projects: Path) -> None:
     s = session(SESSION_A)
     s.prompt("go")
@@ -648,10 +705,24 @@ def test_a_memory_s_view_has_its_chain_deliveries_and_source_session(root: Path,
     assert view.source == {"type": "extracted", "session": SESSION_C, "span_end": "e4"}
     assert view.captured_from == SESSION_C
     assert [(c.id, c.status) for c in view.chain or ()] == [(first.id, "superseded"), (second.id, "current")]
-    assert [(d.session, d.event) for d in view.delivered] == [(SESSION_A, "session-start"), (SESSION_B, "tools")]
+    assert [(d.session, d.event, d.agent_type) for d in view.delivered] == [
+        (SESSION_A, "session-start", None),
+        (SESSION_B, "tools", None),
+    ]
     latest = o.memory(second.id)
     assert latest is not None and (latest.status, latest.captured_from, latest.delivered) == ("current", None, ())
     assert o.memory(999) is None
+
+
+def test_a_subagent_delivery_in_a_memory_s_view_names_the_subagent_type(root: Path, projects: Path) -> None:
+    memory = save(root, draft("Lesson"))
+    at = START + timedelta(minutes=3)
+    agent_logged(root, at, SESSION_A, (memory.id,), "a1")
+    view = observer(root, projects).memory(memory.id)
+    assert view is not None
+    [delivery] = view.delivered
+    assert (delivery.session, delivery.event, delivery.agent_type) == (SESSION_A, "tools", "general-purpose")
+    assert stamp_of(delivery.at) == at
 
 
 def test_a_retired_memory_has_a_view(root: Path, projects: Path) -> None:

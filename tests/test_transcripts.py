@@ -1171,3 +1171,43 @@ def test_a_run_appearing_later_is_added_and_existing_runs_are_read_from_their_of
     found.update()
     assert [r.agent_id for r in found.runs] == ["a8", "a9"]
     assert found.runs[0].calls.calls[0].ids == (3,)
+
+
+# --- a subagent's task --------------------------------------------------------------
+
+
+def test_a_subagents_transcript_is_beside_its_parents(work: Path) -> None:
+    parent = work / "proj" / f"{CALL_SESSION}.jsonl"
+    expected = work / "proj" / CALL_SESSION / "subagents" / "agent-a1b2.jsonl"
+    assert t.subagent_transcript(parent, "a1b2") == expected
+
+
+def test_a_subagents_task_is_its_first_lines_text(work: Path) -> None:
+    path = work / "agent-a1.jsonl"
+    first = {"type": "user", "isSidechain": True, "message": {"role": "user", "content": "Fix the pump driver."}}
+    reply = {"type": "assistant", "message": {"role": "assistant", "content": "On it."}}
+    path.write_text(json.dumps(first) + "\n" + json.dumps(reply) + "\n")
+    assert t.task_text(path) == "Fix the pump driver."
+
+
+def test_a_built_subagent_runs_task_is_read(work: Path) -> None:
+    run = subagent(work / "proj" / CALL_SESSION, "a1", NOW, None)
+    assert t.task_text(run.write(work / "agent-a1.jsonl")) == "the task"
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        None,
+        "",
+        '{"type": "user", "message": {"role": "user", "content": "half a li',
+        json.dumps({"type": "fork-context-ref", "agentId": "a1"}) + "\n",
+        json.dumps({"type": "user", "message": {"role": "user", "content": "  "}}) + "\n",
+    ],
+    ids=["missing", "empty", "partial-line", "fork", "blank"],
+)
+def test_a_subagent_with_no_task_line_yet_has_no_task(work: Path, text: str | None) -> None:
+    path = work / "agent-a1.jsonl"
+    if text is not None:
+        path.write_text(text)
+    assert t.task_text(path) is None
