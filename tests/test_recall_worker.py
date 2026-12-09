@@ -8,13 +8,14 @@ from pathlib import Path
 
 import pytest
 
-from bog import failures, inbox, ledger, recall, recall_worker, spawn
+from bog import context, failures, inbox, ledger, recall, recall_worker, spawn
 from bog.hooks import REQUEST_FILE, agent_dir
 from bog.spawn import WORKERS_DIR
 from bog.state import LOG_DIR, session_dir, write_json
 from bog.store.files import Memory
 from bog.store.store import Draft, Store
 from tests.conftest import StubClaude
+from tests.test_context import repo
 from tests.test_spawn import gone, wait_for
 
 SESSION, PROMPT = "s-1", "p-1"
@@ -47,12 +48,15 @@ def reply_entry(text: str) -> dict[str, object]:
     return {"type": "assistant", "uuid": f"a-{text[:8]}", "message": {"role": "assistant", "content": text}}
 
 
-def setup_turn(root: Path, work: Path, prompt: str, *entries: dict[str, object], register: bool = True) -> Path:
+def setup_turn(
+    root: Path, work: Path, prompt: str, *entries: dict[str, object], register: bool = True, cwd: Path | None = None
+) -> Path:
     directory = session_dir(root, SESSION)
     transcript = work / "transcript.jsonl"
     transcript.write_text("".join(json.dumps(e) + "\n" for e in entries))
-    cwd = work / "project"
-    cwd.mkdir(exist_ok=True)
+    if cwd is None:
+        cwd = work / "project"
+        cwd.mkdir(exist_ok=True)
     request = {"prompt_id": PROMPT, "prompt": prompt, "cwd": str(cwd), "transcript_path": str(transcript)}
     write_json(directory / REQUEST_FILE, request)
     # These tests queue the queries call's replies only.
@@ -385,3 +389,148 @@ def test_main_for_a_subagent_records_an_error_under_its_unit_and_unregisters(roo
 def test_main_needs_a_prompt_or_a_safe_agent_but_not_both(root: Path, args: list[str]) -> None:
     assert recall_worker.main(["--root", str(root), "--session", SESSION, *args]) == 1
     assert not root.exists()
+
+
+# --- repositories the session worked in ----------------------------------------
+
+BOAT_OPS = ("repo:example-org/boat-ops",)
+
+
+@pytest.fixture
+def repos(work: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A home holding the repos admin and boat-ops, each with a remote."""
+    home = work / "home"
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test Author")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "author@example.com")
+    for name in ("admin", "boat-ops"):
+        (repo(home / "w" / name, origin=f"git@git.example:example-org/{name}.git") / "src").mkdir()
+    return home
+
+
+def scoped(root: Path, now: datetime, title: str, summary: str, scope: tuple[str, ...], age: timedelta) -> Memory:
+    with Store(root) as store:
+        return store.save(Draft("learning", title, summary, scope=scope), now - age)
+
+
+def edit_entries(cwd: Path, path: Path) -> tuple[dict[str, object], dict[str, object]]:
+    """An Edit call and its result."""
+    call = {"type": "tool_use", "id": f"t-{path.name}", "name": "Edit", "input": {"file_path": str(path)}}
+    result = {"type": "tool_result", "tool_use_id": call["id"], "content": "ok"}
+    return (
+        {
+            "type": "assistant",
+            "uuid": f"a-{path.name}",
+            "cwd": str(cwd),
+            "message": {"role": "assistant", "content": [call]},
+        },
+        {"type": "user", "uuid": f"r-{path.name}", "cwd": str(cwd), "message": {"role": "user", "content": [result]}},
+    )
+
+
+def found_ids(directory: Path) -> list[int]:
+    return [i for item in items(directory) for i, _ in item.memories]
+
+
+def test_a_repo_the_session_edited_from_another_repo_ranks_at_the_repo_tier(
+    root: Path, repos: Path, work: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    admin, boat_ops = repos / "w" / "admin", repos / "w" / "boat-ops"
+    unscoped = scoped(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm", (), timedelta(days=1))
+    worked = scoped(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm", BOAT_OPS, timedelta(days=2))
+    prompt = "how tight should the gasket be?"
+    entries = (
+        prompt_entry("fix the pump driver"),
+        *edit_entries(admin, boat_ops / "src" / "pump.py"),
+        prompt_entry(prompt),
+    )
+    directory = setup_turn(root, work, prompt, *entries, cwd=admin)
+    claude_stub.queue('{"queries": ["pump gasket torque"]}')
+    recall_worker.run(root, SESSION, PROMPT, False, now)
+    assert found_ids(directory) == [worked.id, unscoped.id]
+
+
+def test_a_repo_only_a_rewound_branch_edited_is_not_boosted(
+    root: Path, repos: Path, work: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    admin, boat_ops = repos / "w" / "admin", repos / "w" / "boat-ops"
+    unscoped = scoped(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm", (), timedelta(days=1))
+    other = scoped(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm", BOAT_OPS, timedelta(days=2))
+    prompt = "how tight should the gasket be?"
+    abandoned, instead = prompt_entry("fix the pump driver"), prompt_entry(prompt)
+    edit, result = edit_entries(admin, boat_ops / "src" / "pump.py")
+    chain = ((abandoned, None), (edit, abandoned), (result, edit), (instead, None))
+    entries = tuple({**e, "parentUuid": None if parent is None else parent["uuid"]} for e, parent in chain)
+    directory = setup_turn(root, work, prompt, *entries, cwd=admin)
+    claude_stub.queue('{"queries": ["pump gasket torque"]}')
+    recall_worker.run(root, SESSION, PROMPT, False, now)
+    assert found_ids(directory) == [unscoped.id, other.id]
+
+
+def test_a_requery_after_the_turn_first_works_in_a_repo_boosts_it(
+    root: Path, repos: Path, work: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    admin, boat_ops = repos / "w" / "admin", repos / "w" / "boat-ops"
+    closer = scoped(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm", (), timedelta(days=1))
+    worked = scoped(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm", BOAT_OPS, timedelta(days=2))
+    prompt = "fix the pump gasket"
+    directory = setup_turn(root, work, prompt, prompt_entry(prompt), cwd=admin)
+    claude_stub.queue('{"queries": ["pump gasket"]}')
+    recall_worker.run(root, SESSION, PROMPT, True, now)
+    assert found_ids(directory) == [closer.id, worked.id]
+    with (work / "transcript.jsonl").open("a") as f:
+        f.write("".join(json.dumps(e) + "\n" for e in edit_entries(admin, boat_ops / "src" / "pump.py")))
+    claude_stub.queue('{"queries": ["pump gasket"]}')
+    recall_worker.run(root, SESSION, PROMPT, True, now)
+    assert found_ids(directory) == [worked.id, closer.id]
+
+
+def test_a_directory_resolved_once_is_not_resolved_again_on_the_next_prompt(
+    root: Path, repos: Path, work: Path, now: datetime, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    admin, boat_ops = repos / "w" / "admin", repos / "w" / "boat-ops"
+    worked = scoped(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm", BOAT_OPS, timedelta(days=2))
+    entries = (prompt_entry("fix it"), *edit_entries(admin, boat_ops / "src" / "pump.py"), prompt_entry("pump gasket"))
+    directory = setup_turn(root, work, "pump gasket", *entries, cwd=admin)
+    claude_stub.queue('{"queries": ["pump gasket"]}')
+    recall_worker.run(root, SESSION, PROMPT, False, now)
+    calls: list[tuple[str, ...]] = []
+    real = context._git  # pyright: ignore[reportPrivateUsage]
+
+    def counting(at: Path, *args: str) -> str | None:
+        calls.append(args)
+        return real(at, *args)
+
+    monkeypatch.setattr(context, "_git", counting)
+    claude_stub.queue('{"queries": ["pump gasket"]}')
+    recall_worker.run(root, SESSION, PROMPT, False, now)
+    assert calls == []
+    assert found_ids(directory) == [worked.id, worked.id]
+
+
+def test_an_unreadable_record_of_resolved_directories_is_resolved_again(
+    root: Path, repos: Path, work: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    admin, boat_ops = repos / "w" / "admin", repos / "w" / "boat-ops"
+    unscoped = scoped(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm", (), timedelta(days=1))
+    worked = scoped(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm", BOAT_OPS, timedelta(days=2))
+    entries = (prompt_entry("fix it"), *edit_entries(admin, boat_ops / "src" / "pump.py"), prompt_entry("pump gasket"))
+    directory = setup_turn(root, work, "pump gasket", *entries, cwd=admin)
+    write_json(directory / recall_worker.TOUCHED_FILE, {"dirs": {str(boat_ops / "src"): "not a list"}})
+    claude_stub.queue('{"queries": ["pump gasket"]}')
+    recall_worker.run(root, SESSION, PROMPT, False, now)
+    assert found_ids(directory) == [worked.id, unscoped.id]
+
+
+def test_a_subagent_ranks_the_repos_its_own_run_worked_in(
+    root: Path, repos: Path, work: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    admin, boat_ops = repos / "w" / "admin", repos / "w" / "boat-ops"
+    unscoped = scoped(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm", (), timedelta(days=1))
+    worked = scoped(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm", BOAT_OPS, timedelta(days=2))
+    directory = setup_agent(root, work, "pump gasket torque", *edit_entries(admin, boat_ops / "src" / "pump.py"))
+    claude_stub.queue('{"queries": ["pump gasket torque"]}')
+    recall_worker.run_agent(root, SESSION, AGENT, now)
+    assert found_ids(directory) == [worked.id, unscoped.id]
