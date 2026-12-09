@@ -63,7 +63,6 @@ session, pausing background work.
 
 from __future__ import annotations
 
-import fnmatch
 import re
 from collections.abc import Callable, Collection, Iterator
 from dataclasses import dataclass, field, replace
@@ -86,7 +85,6 @@ from bog.transcripts import (
     Entry,
     active,
     blocks,
-    bog_call,
     chunk,
     is_boundary,
     one_line,
@@ -95,6 +93,7 @@ from bog.transcripts import (
     prompt_text,
     read_entries,
     result_text,
+    skipped_call,
     strip_reminders,
     tool_line,
 )
@@ -214,13 +213,6 @@ class Outcome:
 
 
 # --- reading the span ---------------------------------------------------------
-
-
-def skipped_call(call: Entry, skip: tuple[str, ...]) -> bool:
-    """A tool call that is never read, nor its result: bog's own, by its MCP
-    tools, a shell command or its plugin agents, and those matching `skip`."""
-    name = str(call.get("name", ""))
-    return bog_call(call) or any(fnmatch.fnmatchcase(name, pattern) for pattern in skip)
 
 
 def _ids(text: str) -> set[int]:

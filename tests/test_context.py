@@ -617,3 +617,82 @@ def test_excluded_memories_are_dropped_before_the_cut(store: Store, now: datetim
     other = save(store, now, "Gasket", "everywhere", body="gasket")
     assert ids(search(store, "gasket torque", SESSION, limit=1)) == [held]
     assert ids(search(store, "gasket torque", SESSION, limit=1, exclude=lambda m: m.id == held)) == [other]
+
+
+# --- the scopes of directories a session touched ------------------------------
+
+
+def test_a_touched_directory_resolves_to_its_repo_and_dir_scopes_only(home: Path) -> None:
+    b = repo(home / "w" / "b", origin="git@git.example:example-org/b.git")
+    touch(b / "src" / "x.py")
+    touch(b / "pyproject.toml", "[tool.uv]\n")
+    config = Config(umbrellas=(Umbrella("work", paths=(home / "w",)),))
+    assert context.ProjectScopes(config).scopes(str(b / "src")) == ("repo:example-org/b", "dir:~/w/b")
+
+
+def test_a_touched_directory_outside_git_is_its_own_dir_scope(home: Path) -> None:
+    (home / "notes").mkdir()
+    assert context.ProjectScopes(Config()).scopes(str(home / "notes")) == ("dir:~/notes",)
+
+
+def test_touched_directories_that_detect_refuses_resolve_to_no_scopes(work: Path, home: Path) -> None:
+    config = Config(never_store=(re.compile("(?i)acme corp"),))
+    (work / "notes").mkdir()
+    repo(work / "widget")
+    (home / "Acme Corp" / "notes").mkdir(parents=True)
+    projects = context.ProjectScopes(config)
+    for d in (home / "gone", work / "notes", work / "widget", home, home / "Acme Corp" / "notes"):
+        assert projects.scopes(str(d)) == ()
+
+
+def test_touched_directories_resolve_to_their_scopes_in_order_without_repeats(home: Path) -> None:
+    a = repo(home / "w" / "a", origin="git@git.example:example-org/a.git")
+    b = repo(home / "w" / "b")
+    (a / "src").mkdir()
+    dirs = [str(a), str(home / "gone"), str(b), str(a / "src")]
+    assert context.ProjectScopes(Config()).union(dirs) == ("repo:example-org/a", "dir:~/w/a", "dir:~/w/b")
+
+
+def counted_git(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, ...]]:
+    calls: list[tuple[str, ...]] = []
+    real = context._git  # pyright: ignore[reportPrivateUsage]
+
+    def counting(directory: Path, *args: str) -> str | None:
+        calls.append(args)
+        return real(directory, *args)
+
+    monkeypatch.setattr(context, "_git", counting)
+    return calls
+
+
+def test_two_touches_inside_one_repository_resolve_it_once(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = repo(home / "w" / "b", origin="git@git.example:example-org/b.git")
+    (b / "src").mkdir()
+    (b / "tests").mkdir()
+    calls = counted_git(monkeypatch)
+    projects = context.ProjectScopes(Config())
+    assert projects.scopes(str(b / "src")) == projects.scopes(str(b / "tests")) == ("repo:example-org/b", "dir:~/w/b")
+    assert sum(1 for args in calls if args[0] == "worktree") == 1
+    before = len(calls)
+    projects.scopes(str(b / "src"))
+    assert len(calls) == before
+
+
+def test_resolved_directories_are_kept_for_a_later_run(home: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    b = repo(home / "w" / "b")
+    first = context.ProjectScopes(Config())
+    first.scopes(str(b))
+    calls = counted_git(monkeypatch)
+    assert context.ProjectScopes(Config(), dict(first.known)).scopes(str(b)) == ("dir:~/w/b",)
+    assert calls == []
+
+
+def test_a_directory_git_cannot_resolve_is_unknown_and_not_kept(
+    work: Path, home: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    b = repo(home / "w" / "b")
+    stub_git(work, monkeypatch, None)
+    projects = context.ProjectScopes(Config())
+    assert projects.scopes(str(b)) is None
+    assert projects.union([str(b)]) == ()
+    assert projects.known == {}
