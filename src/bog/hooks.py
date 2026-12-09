@@ -119,6 +119,8 @@ class Turn:
     live: bool = False
     span_chars: int = 0
     span_minutes: int = 0
+    # The agent types whose runs get recall; empty unless in worker mode.
+    subagents: tuple[str, ...] = ()
 
 
 def _turn(directory: Path) -> Turn | None:
@@ -136,6 +138,9 @@ def _turn(directory: Path) -> Turn | None:
     # A turn file without them, or with them unusable, captures nothing.
     if live is True and isinstance(chars, int) and isinstance(minutes, int) and chars > 0 and minutes > 0:
         turn.live, turn.span_chars, turn.span_minutes = True, chars, minutes
+    listed = data.get("subagents")
+    if isinstance(listed, list):
+        turn.subagents = tuple(t for t in cast(list[object], listed) if isinstance(t, str))
     return turn
 
 
@@ -292,6 +297,8 @@ def _new_turn(prompt_id: str, recall: Recall, rules: Extract) -> Turn:
         live=rules.live,
         span_chars=rules.span_chars,
         span_minutes=rules.span_minutes,
+        # Sync mode recalls inline, which a subagent's tool round would wait on.
+        subagents=recall.subagents if recall.mode == "worker" else (),
     )
 
 

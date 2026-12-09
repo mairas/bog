@@ -235,6 +235,17 @@ def test_a_subagents_batch_injects_nothing_and_leaves_the_inbox(env: Env, spawne
     assert ids_in(context(env.hook("PostToolBatch", env.payload("PostToolBatch", prompt_id="p-1")))) == {gasket.id}
 
 
+@pytest.mark.parametrize(("mode", "listed"), [("worker", ["general-purpose"]), ("sync", [])])
+def test_the_turn_carries_the_subagent_list_in_worker_mode(
+    env: Env, spawned: list[list[str]], mode: str, listed: list[str]
+) -> None:
+    env.config(f'[recall]\nmode = "{mode}"\nsubagents = ["general-purpose"]\n')
+    env.hook("UserPromptSubmit", env.payload("UserPromptSubmit", prompt_id="p-1", prompt="gasket"))
+    assert json.loads((env.directory() / hooks.TURN_FILE).read_text())["subagents"] == listed
+    turn = hooks._turn(env.directory())  # pyright: ignore[reportPrivateUsage]
+    assert turn is not None and list(turn.subagents) == listed
+
+
 def test_a_batch_with_nothing_ready_outputs_nothing(env: Env, spawned: list[list[str]]) -> None:
     env.hook("UserPromptSubmit", env.payload("UserPromptSubmit", prompt_id="p-1", prompt="gasket"))
     assert env.hook("PostToolBatch", env.payload("PostToolBatch", prompt_id="p-1")) is None
