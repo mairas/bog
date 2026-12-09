@@ -24,8 +24,9 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import json
 import sys
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from functools import partial
 from pathlib import Path
@@ -189,13 +190,19 @@ def _variant(args: argparse.Namespace, latency: str) -> inj.Variant:
     return inj.Variant(name(args.variant, "variant"), args.model, recall, not args.no_session_start, latency)
 
 
+def _settings_key(settings: Mapping[str, object]) -> str:
+    # Stored settings went through JSON, so tuples came back as lists; the
+    # replay never reads subagents, and records from before its default held [].
+    return json.dumps({k: v for k, v in settings.items() if k != "subagents"}, sort_keys=True)
+
+
 def cmd_inject(args: argparse.Namespace) -> int:
     run = Run.open(args.runs, args.run)
     latency_file = Path(args.latency)
     variant = _variant(args, hashlib.sha256(latency_file.read_bytes()).hexdigest())
     results = inj.inject_results(run.inject_path(variant.name))
-    recorded = {str(sorted(rec.settings.items())) for rec in results.records.values()}
-    if recorded and recorded != {str(sorted(variant.describe().items()))}:
+    recorded = {_settings_key(rec.settings) for rec in results.records.values()}
+    if recorded and recorded != {_settings_key(variant.describe())}:
         raise UsageError(f"variant {variant.name} was run with other settings: name this one differently")
     latency = inj.Latency.load(latency_file)
     priors = run.priors()
