@@ -75,7 +75,11 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
     assert (config.never_store, config.umbrellas) == ((), ())
     assert config.remote == "origin"
     assert config.sweep == Sweep(since=None, quiet_minutes=30, every_minutes=15, cap=20)
-    assert config.extract == Extract(skip_tools=(), quiet_minutes=30, span_chars=200_000, span_minutes=240, live=False)
+    assert config.extract == Extract(skip_tools=(), quiet_minutes=30, span_chars=200_000, span_minutes=240, live=True)
+
+
+def test_live_capture_can_be_turned_off(work: Path) -> None:
+    assert load(write(work, "[extract]\nlive = false\n")).extract == Extract(live=False)
 
 
 def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:

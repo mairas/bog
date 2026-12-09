@@ -41,8 +41,8 @@ of the wrong shape, is refused with the file and the key named.
     span_chars = 200000               # or its text is this long, at which turn
                                       # boundary it also ends,
     span_minutes = 240                # or its first entry is this old
-    live = false                      # live capture: hooks and the sweep extract
-                                      # as sessions go on; off, nothing does
+    live = true                       # live capture: hooks and the sweep extract
+                                      # as sessions go on; false turns it off
 """
 
 from __future__ import annotations
@@ -124,7 +124,7 @@ class Extract:
     quiet_minutes: int = DEFAULT_QUIET_MINUTES
     span_chars: int = DEFAULT_SPAN_CHARS
     span_minutes: int = DEFAULT_SPAN_MINUTES
-    live: bool = False
+    live: bool = True
 
 
 @dataclass(frozen=True)

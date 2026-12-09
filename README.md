@@ -6,7 +6,7 @@ The design is in [mairas/bog#1](https://github.com/mairas/bog/issues/1).
 
 ## Status
 
-Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. The recall pipeline, an MCP server (`bog mcp`, with `search`, `get` and `save`), the plugin's `bog-recall` agent and its hooks exist too: a session gets its memories at startup and recall in the background at each prompt. A background sweep writes a summary of each quiet interactive session. The plugin's `session-recall` skill answers a question about an earlier session from its transcript, found through those summaries or `bog transcripts search`, condensed by `bog transcripts condense` and read by its `transcript-reader` agent. Lessons are extracted from transcripts: over history with `bog extract-history`, and, once switched on, live as sessions go on.
+Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. The recall pipeline, an MCP server (`bog mcp`, with `search`, `get` and `save`), the plugin's `bog-recall` agent and its hooks exist too: a session gets its memories at startup and recall in the background at each prompt. A background sweep writes a summary of each quiet interactive session. The plugin's `session-recall` skill answers a question about an earlier session from its transcript, found through those summaries or `bog transcripts search`, condensed by `bog transcripts condense` and read by its `transcript-reader` agent. Lessons are extracted from transcripts: over history with `bog extract-history`, and live as sessions go on.
 
 ## Installing
 
@@ -121,7 +121,7 @@ skip_tools = ["mcp__notes__*"]  # these tools' calls and results are never read
 quiet_minutes = 30              # a span is due once its session is this quiet,
 span_chars = 200000             # or its text is this long,
 span_minutes = 240              # or its first entry is this old
-live = false                    # live capture; off (the default), only `bog extract`
+live = true                     # live capture, the default; false: only `bog extract`
                                 # and `bog extract-history` extract
 ```
 
@@ -228,12 +228,12 @@ The whole file is checked before any model call, and a bad line is refused by it
 
 ## Live capture
 
-With `live = true` under `[extract]`, sessions are extracted as they go on, after `bog extract-history` has caught up on history:
+Sessions are extracted as they go on, unless `live = false` under `[extract]` turns it off. The sweep extracts only sessions whose last message is no earlier than its watermark start; history before that is `bog extract-history`'s. Where there is history, run that first: each reconcile searches the store as of its span's end, so a history run after live capture cannot see the newer live lessons and may write one they already hold. On a fresh install, or an upgrade from a config with no `live` line, set `live = false` under `[extract]` until `bog extract-history` has finished, then remove the line.
 
 - **During a session.** The Stop hook, and the main agent's tool batches, start a background `bog extract --live --due` for the session once its transcript has grown by `extract.span_chars` since the last one started, or that growth is `extract.span_minutes` old. It extracts the spans the span rules call due, never splitting a turn. Before a compaction and when the session ends, one starts for every span left. The hooks never wait for it.
 - **Afterwards.** The sweep extracts the quiet interactive sessions' spans not yet extracted, oldest first, at most `sweep.cap` sessions per run.
 - **One at a time.** A session is extracted by one process at a time; a hook starts none while one runs, and the spans it leaves are picked up next time.
-- **When nothing runs.** Live capture is off by default. Nothing is extracted during a rebuild of the extracted layer, while background work is paused, or from a session no person ran.
+- **When nothing runs.** Nothing is extracted during a rebuild of the extracted layer, while background work is paused, or from a session no person ran.
 - **Failures.** A span that fails is shown at the next session start and stays outstanding until the session's next span succeeds; a quota, auth or availability failure pauses background work. Extractors log their errors to `~/.bog/log/extract.log`.
 
 ## Development

@@ -193,7 +193,7 @@ def every_hook(env: Env) -> None:
 
 
 def test_with_live_capture_off_no_hook_starts_an_extractor(env: Env, started: list[list[str]]) -> None:
-    env.config(f"[extract]\nspan_chars = {SPAN_CHARS}\n")
+    env.config(f"[extract]\nlive = false\nspan_chars = {SPAN_CHARS}\n")
     every_hook(env)
     assert started == []
 
@@ -302,7 +302,7 @@ def test_a_capture_failure_ends_at_the_next_prompt_once_live_capture_is_switched
     env: Env, started: list[list[str]]
 ) -> None:
     failures.record(env.root, "hook", hooks.CAPTURE, "OSError: cannot start the extractor", datetime.now(UTC))
-    env.config(f"[extract]\nspan_chars = {SPAN_CHARS}\n")
+    env.config(f"[extract]\nlive = false\nspan_chars = {SPAN_CHARS}\n")
     env.prompt()
     assert failures.outstanding(env.root) == [] and started == []
 
