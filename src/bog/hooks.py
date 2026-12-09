@@ -9,8 +9,12 @@ PostToolBatch, Stop, PreCompact and SessionEnd hooks.
 - UserPromptSubmit delivers what earlier turns' recall left undelivered, and
   in sync mode recalls for the prompt itself, model-free; in worker mode it
   cancels the session's older workers and starts one for this prompt.
-- PostToolBatch, in the main agent only, delivers what this turn's worker
-  has found, and starts a mid-turn re-query every N batches when N is set.
+- PostToolBatch, in the main agent, delivers what this turn's worker has
+  found, and starts a mid-turn re-query every N batches when N is set. In a
+  subagent whose type is on `recall.subagents`, in worker mode, the first
+  batch starts one worker on the subagent's task and later batches deliver
+  what it found, from the subagent's own state; any other subagent's batch
+  does nothing.
 - SessionStart and Stop start the summary sweep, detached, when the one
   stamp they share says it is due: at most once per `sweep.every_minutes`.
 - Live capture, when `extract.live` is on: Stop and the main agent's
