@@ -523,7 +523,7 @@ def test_bog_serve_hands_its_sessions_directory_to_the_observer(monkeypatch: pyt
     assert seen == [work / "sessions"]
 
 
-def test_the_list_and_the_feed_say_whether_an_instance_runs_the_session(work: Path) -> None:
+def test_the_list_and_the_feed_say_whether_instances_run_and_are_seen(work: Path) -> None:
     root, projects, instances = work / "bog", work / "projects", work / "sessions"
     projects.mkdir()
     instances.mkdir()
@@ -537,6 +537,8 @@ def test_the_list_and_the_feed_say_whether_an_instance_runs_the_session(work: Pa
         fed = json.loads(r.request(f"/api/sessions/{SESSION_A}").body)
     assert dig(listed, "rows", 0, "running") == "busy"
     assert dig(fed, "header", "running") == "busy"
+    assert dig(listed, "sees_instances") is True
+    assert dig(fed, "header", "sees_instances") is True
 
 
 def test_the_browser_opens_through_a_private_redirect_file_and_ctrl_c_stops_the_server(
@@ -619,7 +621,10 @@ def test_the_synthetic_data_reaches_every_state_of_the_page(work: Path) -> None:
     labels = {row.session: row.label for row in page.rows}
     assert labels[serve_data.CHART] == "nothing-delivered" and labels[serve_data.PCB] == "not-active"
     live = {row.session: row.running for row in page.rows if row.running}
-    assert live == {serve_data.PCB: "idle", serve_data.SIGNAL: "busy"}
+    assert live == {serve_data.HARBOR: "idle", serve_data.PCB: "idle", serve_data.SIGNAL: "busy"}
+    assert page.sees_instances
+    chart = next(row for row in page.rows if row.session == serve_data.CHART)
+    assert NOW - datetime.fromisoformat(chart.last_active) < timedelta(minutes=5)
 
     harbor = o.feed(serve_data.HARBOR, NOW)
     assert harbor is not None

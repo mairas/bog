@@ -137,6 +137,7 @@ class Header:
     auto_delivered: int
     transcript: bool  # False: explicit recalls, saves and runs are not known
     running: str | None  # busy or idle while a Claude Code instance holds the session
+    sees_instances: bool  # False: `running` is unknown, so recent activity stands in for it
 
 
 @dataclass(frozen=True)
@@ -187,6 +188,7 @@ class SessionPage:
     total: int
     offset: int
     projects: str  # the directory read, home shortened to ~
+    sees_instances: bool  # False: no row's `running` is known, so recent activity stands in for it
 
 
 @dataclass(frozen=True)
@@ -465,7 +467,7 @@ class Observer:
         for row in page:
             if (listed := listing.get(row.session)) is not None and self._stale(listed):
                 self._counter.submit(listed.session, lambda listed=listed: self._count(listed))
-        return SessionPage(page, len(rows), offset, self.shown_projects)
+        return SessionPage(page, len(rows), offset, self.shown_projects, bool(live))
 
     def sessions_version(self, now: datetime) -> str:
         listing = self._list(fresh=True)
@@ -703,18 +705,32 @@ class Observer:
                 except OSError:
                     continue
                 files.append((path.name, stat.st_size, stat.st_mtime_ns))
-        return _digest(session, files, log_size, self._store_version(), _minute(now), self._instances().get(session))
+        live = self._instances()
+        return _digest(session, files, log_size, self._store_version(), _minute(now), live.get(session), bool(live))
 
     def _header(
         self, session: str, listed: _Listed | None, lines: list[_LogLine], snapshot: _Snapshot | None
     ) -> Header:
         delivered = sum(1 for line in lines if line.ids)
         in_subagents = sum(1 for line in lines if line.agent is not None)
-        live = self._instances().get(session)
+        instances = self._instances()
+        live = instances.get(session)
         if listed is None:
             first, last = (_stamp(lines[0].at), _stamp(lines[-1].at)) if lines else (None, None)
             return Header(
-                session, None, None, None, None, first, last, len(lines), in_subagents, delivered, False, live
+                session,
+                None,
+                None,
+                None,
+                None,
+                first,
+                last,
+                len(lines),
+                in_subagents,
+                delivered,
+                False,
+                live,
+                bool(instances),
             )
         name = listed.name
         written = snapshot.written_at if snapshot is not None and snapshot.written_at else _from_ns(listed.mtime_ns)
@@ -731,6 +747,7 @@ class Observer:
             delivered,
             snapshot is not None,
             live,
+            bool(instances),
         )
 
     def _find(self, session: str) -> _Listed | None:
@@ -745,7 +762,9 @@ class Observer:
 
     def _instances(self) -> dict[str, str]:
         """The sessions a Claude Code instance runs, read again at most every
-        `RECONCILE_EVERY_S`, so a list or feed poll and its version share one `ps`."""
+        `RECONCILE_EVERY_S`, so a list or feed poll and its version share one `ps`.
+        Empty means none is seen: no directory, no instance open, or a format
+        `running` no longer reads; the page then falls back to recent activity."""
         if self._sessions is None:
             return {}
         with self._running_lock:
