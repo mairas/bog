@@ -224,17 +224,6 @@ def test_a_new_prompt_cancels_the_older_turns_worker(env: Env) -> None:
     wait_for(lambda: gone(sleeper), "the old worker to die")
 
 
-def test_a_subagents_batch_injects_nothing_and_leaves_the_inbox(env: Env, spawned: list[list[str]]) -> None:
-    env.config("[recall]\nqueries = false\n")
-    gasket = env.save("Pump gasket torque", "Torque the pump gasket to 12 Nm")
-    env.hook("UserPromptSubmit", env.payload("UserPromptSubmit", prompt_id="p-1", prompt="gasket"))
-    inbox.put(env.directory(), item(gasket, "p-1"))
-    payload = env.payload("PostToolBatch", prompt_id="p-1", agent_id="agent-7", tool_calls=[])
-    assert env.hook("PostToolBatch", payload) is None
-    assert len(inbox.ready(env.directory())) == 1
-    assert ids_in(context(env.hook("PostToolBatch", env.payload("PostToolBatch", prompt_id="p-1")))) == {gasket.id}
-
-
 @pytest.mark.parametrize(("mode", "listed"), [("worker", ["general-purpose"]), ("sync", [])])
 def test_the_turn_carries_the_subagent_list_in_worker_mode(
     env: Env, spawned: list[list[str]], mode: str, listed: list[str]
@@ -601,6 +590,291 @@ def test_a_turns_deliveries_keep_to_its_budget(env: Env, spawned: list[list[str]
     assert env.hook("PostToolBatch", env.payload("PostToolBatch", prompt_id="p-1")) is None, "the budget is spent"
     out = env.hook("UserPromptSubmit", env.payload("UserPromptSubmit", prompt_id="p-2", prompt="more"))
     assert out is None, "the spent item was claimed, not left for later"
+
+
+# --- subagents ------------------------------------------------------------------
+
+AGENT, OTHER_AGENT = "a1f2e3d4c5b6a7980", "a0b1c2d3e4f5a6b7c"
+LISTED = '[recall]\nqueries = false\nsubagents = ["general-purpose"]\n'
+TASK = "Implement the pump driver's torque limit."
+
+
+@dataclass
+class Start:
+    directory: Path
+    argv: list[str]
+    tag: str
+
+
+@pytest.fixture
+def starts(monkeypatch: pytest.MonkeyPatch) -> list[Start]:
+    """Subagent workers the hooks would start, with where and under what tag, recorded instead of started."""
+    calls: list[Start] = []
+
+    def record(directory: Path, argv: list[str], cwd: Path, log: Path, tag: str) -> int:
+        # The parent's own prompt worker is not under test here.
+        if "--agent" in argv:
+            calls.append(Start(directory, list(argv), tag))
+        return 0
+
+    monkeypatch.setattr(spawn, "start", record)
+    return calls
+
+
+def subagent_transcript(env: Env, agent: str = AGENT) -> Path:
+    return env.work / "transcripts" / SESSION / "subagents" / f"agent-{agent}.jsonl"
+
+
+def give_task(env: Env, text: str = TASK, agent: str = AGENT) -> Path:
+    path = subagent_transcript(env, agent)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write(path, {"type": "user", "isSidechain": True, "agentId": agent, "message": {"role": "user", "content": text}})
+    return path
+
+
+def agent_dir(env: Env, agent: str = AGENT) -> Path:
+    return env.directory() / hooks.AGENTS_DIR / agent
+
+
+def sub_batch(env: Env, agent: str = AGENT, agent_type: str = "general-purpose") -> Out:
+    payload = env.payload("PostToolBatch", prompt_id="p-1", agent_id=agent, agent_type=agent_type, tool_calls=[])
+    return env.hook("PostToolBatch", payload)
+
+
+def prompt(env: Env, prompt_id: str = "p-1") -> None:
+    env.hook("UserPromptSubmit", env.payload("UserPromptSubmit", prompt_id=prompt_id, prompt="gasket"))
+
+
+@pytest.mark.parametrize(
+    ("setting", "agent_type"),
+    [("[recall]\nqueries = false\n", "general-purpose"), (LISTED, "Explore")],
+    ids=["empty-list", "not-listed"],
+)
+def test_an_unlisted_subagents_batch_does_nothing_and_leaves_the_inbox(
+    env: Env, starts: list[Start], setting: str, agent_type: str
+) -> None:
+    env.config(setting)
+    gasket = env.save("Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    prompt(env)
+    give_task(env)
+    inbox.put(env.directory(), item(gasket, "p-1"))
+    assert sub_batch(env, agent_type=agent_type) is None
+    assert sub_batch(env, agent_type=agent_type) is None
+    assert starts == [] and not (env.directory() / hooks.AGENTS_DIR).exists()
+    assert len(inbox.ready(env.directory())) == 1
+    assert ids_in(context(env.hook("PostToolBatch", env.payload("PostToolBatch", prompt_id="p-1")))) == {gasket.id}
+
+
+def test_an_unlisted_subagents_batch_reads_no_config(env: Env, starts: list[Start]) -> None:
+    env.config(LISTED)
+    prompt(env)
+    give_task(env)
+    env.config("not = [valid")
+    assert sub_batch(env, agent_type="Explore") is None
+    assert failures.outstanding(env.root) == [], "a config read would have failed"
+    assert starts == []
+
+
+def test_a_listed_subagents_first_batch_starts_one_worker_on_its_task(env: Env, starts: list[Start]) -> None:
+    env.config('[recall]\ncap = 3\nbudget_tokens = 400\nrequery_every = 2\nsubagents = ["general-purpose"]\n')
+    prompt(env)
+    transcript = give_task(env)
+    assert sub_batch(env) is None
+    [start] = starts
+    assert (start.directory, start.tag) == (agent_dir(env), AGENT)
+    assert start.argv[start.argv.index("--agent") + 1] == AGENT
+    assert start.argv[start.argv.index("--session") + 1] == SESSION
+    request = json.loads((agent_dir(env) / hooks.REQUEST_FILE).read_text())
+    assert request == {
+        "agent_id": AGENT,
+        "prompt": TASK,
+        "cwd": str(env.cwd),
+        "transcript_path": str(transcript),
+    }
+    turn = hooks._turn(agent_dir(env))  # pyright: ignore[reportPrivateUsage]
+    assert turn is not None
+    assert (turn.prompt_id, turn.cap, turn.budget_chars) == ("p-1", 3, int(400 * CHARS_PER_TOKEN))
+    assert (turn.requery_every, turn.requery_max, turn.live) == (None, 0, False)
+    assert sub_batch(env) is None
+    assert len(starts) == 1, "one worker per run"
+
+
+def test_a_listed_subagents_later_batch_delivers_from_its_own_inbox(env: Env, starts: list[Start]) -> None:
+    env.config(LISTED)
+    gasket = env.save("Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    prompt(env)
+    give_task(env)
+    sub_batch(env)
+    inbox.put(agent_dir(env), item(gasket, AGENT))
+    text = context(sub_batch(env))
+    assert text.startswith(render.PREAMBLE) and ids_in(text) == {gasket.id}
+    assert ledger.load(agent_dir(env)).held() == {gasket.id}
+    assert ledger.load(env.directory()).held() == set(), "the parent's ledger is the parent's"
+    turn = hooks._turn(agent_dir(env))  # pyright: ignore[reportPrivateUsage]
+    assert turn is not None and turn.used_chars == len(text)
+    assert [(e["event"], e["ids"]) for e in env.log()] == [("UserPromptSubmit", []), ("PostToolBatch", [gasket.id])]
+    assert inbox.ready(agent_dir(env)) == []
+
+
+def test_two_listed_subagents_each_claim_only_their_own(env: Env, starts: list[Start]) -> None:
+    env.config(LISTED)
+    gasket = env.save("Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    fuse = env.save("Bilge pump fuse", "The bilge pump fuse is 15 A")
+    prompt(env)
+    give_task(env)
+    give_task(env, "Check the bilge wiring.", OTHER_AGENT)
+    sub_batch(env)
+    sub_batch(env, OTHER_AGENT)
+    assert [(s.directory, s.tag) for s in starts] == [
+        (agent_dir(env), AGENT),
+        (agent_dir(env, OTHER_AGENT), OTHER_AGENT),
+    ]
+    inbox.put(agent_dir(env), item(gasket, AGENT))
+    inbox.put(agent_dir(env, OTHER_AGENT), item(fuse, OTHER_AGENT))
+    assert ids_in(context(sub_batch(env, OTHER_AGENT))) == {fuse.id}
+    assert ids_in(context(sub_batch(env))) == {gasket.id}
+
+
+def test_a_subagent_never_claims_the_parents_item(env: Env, starts: list[Start]) -> None:
+    env.config(LISTED)
+    gasket = env.save("Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    prompt(env)
+    give_task(env)
+    inbox.put(env.directory(), item(gasket, "p-1"))
+    sub_batch(env)
+    assert sub_batch(env) is None
+    assert ids_in(context(env.hook("PostToolBatch", env.payload("PostToolBatch", prompt_id="p-1")))) == {gasket.id}
+
+
+def test_the_parent_never_claims_a_subagents_item(env: Env, starts: list[Start]) -> None:
+    env.config(LISTED)
+    gasket = env.save("Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    prompt(env)
+    give_task(env)
+    sub_batch(env)
+    inbox.put(agent_dir(env), item(gasket, AGENT))
+    assert env.hook("PostToolBatch", env.payload("PostToolBatch", prompt_id="p-1")) is None
+    assert prompt(env, "p-2") is None and len(inbox.ready(agent_dir(env))) == 1
+
+
+@pytest.mark.parametrize("written", [False, True], ids=["no-transcript", "no-task-line"])
+def test_a_subagent_with_no_task_yet_starts_on_a_later_batch(env: Env, starts: list[Start], written: bool) -> None:
+    env.config(LISTED)
+    prompt(env)
+    if written:
+        subagent_transcript(env).parent.mkdir(parents=True)
+        subagent_transcript(env).write_text('{"type": "user", "message": {"content": "half')
+    assert sub_batch(env) is None
+    assert starts == [] and not (env.directory() / hooks.AGENTS_DIR).exists()
+    assert failures.outstanding(env.root) == []
+    subagent_transcript(env).unlink(missing_ok=True)
+    give_task(env)
+    sub_batch(env)
+    assert [s.tag for s in starts] == [AGENT]
+
+
+def test_a_failed_worker_start_writes_no_turn_and_the_next_batch_starts_it(
+    env: Env, starts: list[Start], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env.config(LISTED)
+    prompt(env)
+    give_task(env)
+    recording = spawn.start
+
+    def broken(directory: Path, argv: list[str], cwd: Path, log: Path, tag: str) -> int:
+        raise OSError("fork failed")
+
+    monkeypatch.setattr(spawn, "start", broken)
+    assert sub_batch(env) is None
+    assert not (agent_dir(env) / hooks.TURN_FILE).exists()
+    assert not (agent_dir(env) / hooks.REQUEST_FILE).exists(), "the task is not kept"
+    assert [(f.job, f.unit) for f in failures.outstanding(env.root)] == [("hook", "PostToolBatch")]
+    monkeypatch.setattr(spawn, "start", recording)
+    sub_batch(env)
+    assert [s.tag for s in starts] == [AGENT]
+    assert (agent_dir(env) / hooks.TURN_FILE).exists()
+    assert failures.outstanding(env.root) == [], "the next batch ended the hook's failure"
+
+
+def test_a_listed_subagent_gets_nothing_in_sync_mode(env: Env, starts: list[Start]) -> None:
+    env.config('[recall]\nmode = "sync"\nsubagents = ["general-purpose"]\n')
+    prompt(env)
+    give_task(env)
+    assert sub_batch(env) is None
+    assert starts == [] and not (env.directory() / hooks.AGENTS_DIR).exists()
+
+
+def test_a_listed_subagent_gets_nothing_while_paused(env: Env, starts: list[Start]) -> None:
+    env.config(LISTED)
+    prompt(env)
+    give_task(env)
+    failures.pause(env.root, datetime.now(UTC), "quota")
+    assert sub_batch(env) is None
+    assert starts == [] and not (env.directory() / hooks.AGENTS_DIR).exists()
+
+
+def test_a_ready_item_the_subagent_holds_shows_and_logs_nothing(env: Env, starts: list[Start]) -> None:
+    env.config(LISTED)
+    gasket = env.save("Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    prompt(env)
+    transcript = give_task(env)
+    sub_batch(env)
+    write(transcript, tool_result("u1", f"bog:{gasket.id} learning, 2d: from a search"))
+    inbox.put(agent_dir(env), item(gasket, AGENT))
+    assert sub_batch(env) is None
+    assert sub_batch(env) is None, "nothing claimed"
+    assert [e["event"] for e in env.log()] == ["UserPromptSubmit"]
+
+
+def test_a_subagent_over_its_budget_logs_nothing(env: Env, starts: list[Start]) -> None:
+    env.config('[recall]\nbudget_tokens = 1\nsubagents = ["general-purpose"]\n')
+    gasket = env.save("Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    prompt(env)
+    give_task(env)
+    sub_batch(env)
+    inbox.put(agent_dir(env), item(gasket, AGENT))
+    assert sub_batch(env) is None
+    assert [e["event"] for e in env.log()] == ["UserPromptSubmit"]
+
+
+def test_a_listed_subagent_without_a_prompt_id_still_starts(env: Env, starts: list[Start]) -> None:
+    env.config(LISTED)
+    prompt(env)
+    give_task(env)
+    payload = env.payload("PostToolBatch", agent_id=AGENT, agent_type="general-purpose", tool_calls=[])
+    env.hook("PostToolBatch", payload)
+    assert [s.tag for s in starts] == [AGENT]
+
+
+@pytest.mark.parametrize("agent", ["../a1", "a/b", "", 7])
+def test_an_unsafe_agent_id_does_nothing(env: Env, starts: list[Start], agent: object) -> None:
+    env.config(LISTED)
+    prompt(env)
+    give_task(env)
+    payload = env.payload("PostToolBatch", prompt_id="p-1", agent_id=agent, agent_type="general-purpose")
+    assert env.hook("PostToolBatch", payload) is None
+    assert starts == [] and not (env.directory() / hooks.AGENTS_DIR).exists()
+
+
+def test_a_subagent_gets_what_the_parent_was_shown_within_the_parents_cap(env: Env, starts: list[Start]) -> None:
+    env.config('[recall]\ncap = 2\nsubagents = ["general-purpose"]\n')
+    lines = notes(env, 3)
+    prompt(env)
+    give_task(env)
+    inbox.put(env.directory(), inbox.Item("p-1", time.time(), lines[:1]))
+    assert ids_in(context(env.hook("PostToolBatch", env.payload("PostToolBatch", prompt_id="p-1")))) == {lines[0][0]}
+    sub_batch(env)
+    inbox.put(agent_dir(env), inbox.Item(AGENT, time.time(), lines))
+    assert ids_in(context(sub_batch(env))) == {lines[0][0], lines[1][0]}
+
+
+def test_a_new_prompt_does_not_cancel_a_subagents_worker(env: Env) -> None:
+    env.config(LISTED)
+    directory = agent_dir(env)
+    sleep = [sys.executable, "-c", "import time; time.sleep(60)"]
+    sleeper = spawn.start(directory, sleep, env.work, env.work / "w.log", AGENT)
+    prompt(env, "p-2")
+    assert spawn.registered(directory, sleeper) and not gone(sleeper)
 
 
 # --- inert runs ---------------------------------------------------------------
