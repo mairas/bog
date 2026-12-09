@@ -72,6 +72,7 @@ from typing import TypeVar, cast
 
 from bog import claude, failures, state
 from bog.config import Config
+from bog.context import ProjectScopes
 from bog.mask import scrub
 from bog.prompts import REGISTRY_FILE, Prompt, bundled
 from bog.provenance import SESSION, TOOL, USER, Cited, Provenance, derive, narrow
@@ -96,6 +97,7 @@ from bog.transcripts import (
     skipped_call,
     strip_reminders,
     tool_line,
+    touched_dirs,
 )
 
 JOB = "extract"
@@ -156,6 +158,11 @@ class Span:
     known: set[int]  # ids the span names
     compacted: bool
     chars: int = 0  # the items as the model sees them
+    # The repo and dir scopes of the directories its tool calls worked in, once resolved (`touch`).
+    touched: tuple[str, ...] = ()
+    # The active entries of the whole transcript as read, where `touch` finds a call or result
+    # the span holds only one of.
+    transcript: list[Entry] = field(default_factory=list[Entry])
 
     @property
     def end(self) -> str:
@@ -291,7 +298,8 @@ def read_span(
     start = max((i for i, e in enumerate(entries) if after is not None and e.get("uuid") == after), default=-1)
     seen: set[str] = set()
     current: list[Entry] = []
-    for e in active(entries):
+    live = list(active(entries))
+    for e in live:
         uuid = e.get("uuid")
         if position[id(e)] <= start or uuid in seen:
             continue
@@ -331,7 +339,13 @@ def read_span(
             items.append(item)
             chars += len(render_item(item))
     kept = [m for m in messages if position[id(m)] <= end]
-    return Span(kept, items, known, compacted, chars) if kept else Span([], [], set(), False)
+    return Span(kept, items, known, compacted, chars, transcript=live) if kept else Span([], [], set(), False)
+
+
+def touch(span: Span, projects: ProjectScopes, skip: tuple[str, ...]) -> None:
+    """Resolve the scopes of the directories the span's tool calls worked in.
+    Git runs here, so a caller drafting spans at once does it before."""
+    span.touched = projects.union(touched_dirs(span.entries, skip, span.transcript or None))
 
 
 def finished_span(entries: list[Entry], after: str | None, now: datetime, settings: Config) -> Span:
@@ -405,9 +419,14 @@ def known_lines(store: Store, span: Span) -> str:
     return "\n".join(lines)
 
 
-def draft_message(scope: tuple[str, ...], known: str, text: str, part: int, parts: int) -> str:
+def draft_message(
+    scope: tuple[str, ...], touched: tuple[str, ...], known: str, text: str, part: int, parts: int
+) -> str:
+    own = {fold(s) for s in scope}
+    elsewhere = [s for s in touched if fold(s) not in own]
     return (
-        f"<session>\nThe session's project: {', '.join(scope) or 'none'}\n</session>\n\n"
+        f"<session>\nThe session's project: {', '.join(scope) or 'none'}\n"
+        f"Repositories the span worked in: {', '.join(elsewhere) or 'none'}\n</session>\n\n"
         f"<already-in-bog>\n{known}\n</already-in-bog>\n\n"
         f'<span part="{part} of {parts}">\n{text}</span>\n'
     )
@@ -535,12 +554,18 @@ def _plan(
 
 
 def _scope(
-    lesson: Lesson, provenance: Provenance, session_scope: tuple[str, ...], never_store: tuple[re.Pattern[str], ...]
+    lesson: Lesson,
+    provenance: Provenance,
+    session_scope: tuple[str, ...],
+    touched: tuple[str, ...],
+    never_store: tuple[re.Pattern[str], ...],
 ) -> tuple[str, ...]:
-    """The lesson's scopes that fit a shape, the session's when none does. A
-    repo or dir scope must be the session's own: the draft is told only those,
-    and anything else came from the transcript's text."""
-    own = {fold(s): s for s in session_scope}
+    """The lesson's scopes that fit a shape; when none does, the session's,
+    or for a session without one, those its span worked in. A repo or dir
+    scope must be the session's own or one the span's tool calls worked in:
+    the draft is told only those, and anything else came from the
+    transcript's text, while working somewhere is what the session did."""
+    own = {fold(s): s for s in (*session_scope, *touched)}
     proposed: list[str] = []
     for s in (normalize(s) for s in lesson.scope):
         if not SCOPE_RE.fullmatch(s) or scrub(s, never_store) != s:
@@ -551,7 +576,7 @@ def _scope(
             s = own[fold(s)]
         if s not in proposed:
             proposed.append(s)
-    return narrow(tuple(proposed), provenance, session_scope) or session_scope
+    return narrow(tuple(proposed), provenance, session_scope, touched) or session_scope or touched
 
 
 def _draft(
@@ -697,6 +722,7 @@ def _extract(
     )
     if due is None and not force:
         return Outcome(NOT_DUE)
+    touch(span, ProjectScopes(settings), rules.skip_tools)
     prompt = draft_prompt(store)
     known = known_lines(store, span)
     return settle(
@@ -883,7 +909,7 @@ def draft(span: Span, scope: tuple[str, ...], known: str, prompt: Prompt, settin
     found = Drafts()
     try:
         for part, text in enumerate(chunks, 1):
-            message = draft_message(scope, known, text, part, len(chunks))
+            message = draft_message(scope, span.touched, known, text, part, len(chunks))
             lessons, off_shape = _ask(prompt.text, message, parse_lessons, settings, found.made)
             found.lessons += lessons
             found.dropped += off_shape
@@ -919,7 +945,7 @@ def reconcile(
         if provenance is None:
             out.dropped += 1
             continue
-        lesson_scope = _scope(lesson, provenance, scope, store.never_store)
+        lesson_scope = _scope(lesson, provenance, scope, span.touched, store.never_store)
         drafted = _draft(lesson, provenance, lesson_scope, span, session, generation, prompt, store.never_store)
         query = " ".join([lesson.title, lesson.summary, *lesson.tags])
         candidates = [hit.memory for hit in store.search(query, at=span.end_at, limit=CANDIDATES, hide=hide)]

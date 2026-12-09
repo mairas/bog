@@ -81,7 +81,7 @@ from typing import cast
 
 from bog import claude, extract, failures, older, state, sweep
 from bog.config import Config
-from bog.context import home_scope
+from bog.context import ProjectScopes, home_scope
 from bog.extract import Drafts, Span
 from bog.mask import scrub
 from bog.state import STATE_DIR
@@ -599,6 +599,7 @@ class _Run:
         self.rebuilding = rebuilding
         self.hidden = frozenset[int]() if rebuilding is None else rebuilding.hidden
         self.prompt = extract.draft_prompt(store)
+        self.projects = ProjectScopes(settings)  # the run's: each directory resolved once
         self.waiting: set[str] = set()  # sessions whose later units wait for the next run
         self.last: Unit | None = None  # the last unit completed
         self.processed = self.written = self.failed = 0
@@ -652,12 +653,14 @@ class _Run:
         unit = stream[i]
         if unit.done or not unit.span.items or unit.session in self.waiting:
             return
+        extract.touch(unit.span, self.projects, self.settings.extract.skip_tools)
         known = extract.known_lines(self.store, unit.span)
         drafts[i] = pool.submit(extract.draft, unit.span, unit.scope, known, self.prompt, self.settings)
 
     def _drafts(self, unit: Unit, future: Future[Drafts] | None) -> Callable[[], Drafts]:
         if future is not None:
             return future.result
+        extract.touch(unit.span, self.projects, self.settings.extract.skip_tools)
         known = extract.known_lines(self.store, unit.span)
         return lambda: extract.draft(unit.span, unit.scope, known, self.prompt, self.settings)
 

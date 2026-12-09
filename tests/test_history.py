@@ -12,12 +12,13 @@ from typing import cast
 
 import pytest
 
-from bog import claude, cli, config, failures, history, older, state
+from bog import claude, cli, config, extract, failures, history, older, state
 from bog.store.files import Memory
 from bog.store.store import Draft, Store
 from bog.transcripts import Entry, parse_time
 from tests.conftest import StubClaude
 from tests.eval.builder import T
+from tests.test_context import repo
 
 SID_A = "aaaaaaaa-1111-2222-3333-444444444444"
 SID_B = "bbbbbbbb-1111-2222-3333-444444444444"
@@ -1311,3 +1312,29 @@ def test_a_rebuild_with_an_unreadable_plan_stops(
     claude_stub.queue()
     assert run(store, projects, now, older_file=fixture.older) == 1
     assert claude_stub.calls() == []
+
+
+def test_history_and_live_extraction_give_a_span_the_repos_it_worked_in(
+    home: Path, work: Path, projects: Path, now: datetime, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test Author")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "author@example.com")
+    repo(home / "w" / "boat-ops", origin="git@git.example:example-org/boat-ops.git")
+    s = session(home, SID_A, "2026-03-02T09:00:00Z", place="")
+    s.prompt("alpha-one: the anchor drags in soft mud")
+    s.tool("Bash", command="git -C ~/w/boat-ops commit -am relay")
+    s.text("A heavier anchor holds.")
+    path = save(projects, s)
+    reply = ("alpha-one", drafted(lesson("Anchors drag", [uuid_of(s, "alpha-one")])))
+    claude_stub.queue_keyed(reply)
+    with Store(work / "history-store") as by_history:
+        run(by_history, projects, now)
+        from_history = [m.scope for m in extracted(by_history)]
+    claude_stub.queue_keyed(reply)
+    with Store(work / "live-store") as live:
+        extract.extract(live, path, (), SETTINGS, lambda: now, complete=True, force=True)
+        from_live = [m.scope for m in extracted(live)]
+    assert from_history == from_live == [("repo:example-org/boat-ops", "dir:~/w/boat-ops")]
