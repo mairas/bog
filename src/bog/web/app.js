@@ -58,13 +58,16 @@
   const sameDay = (a, b) => midnight(a) === midnight(b);
   const date = (iso) => (iso ? new Date(iso) : null);
   const recent = (iso) => Boolean(iso) && Date.now() - Date.parse(iso) < ACTIVE_MS;
-  /** A turn running now or activity in the last 5 minutes; the dot beats the ring. */
-  const isLive = (s) => s.running === "busy" || recent(s.last_active);
+  /**
+   * A turn running now, or activity in the last 5 minutes in a session still open; the dot beats the ring.
+   * With no instance seen anywhere, whether a session is open is unknown and recent activity alone counts.
+   */
+  const isLive = (s, seen) => s.running === "busy" || (recent(s.last_active) && (s.running === "idle" || !seen));
 
-  function marker(s) {
+  function marker(s, seen) {
     let label = null;
     if (s.running === "busy") label = "Working now";
-    else if (recent(s.last_active)) label = "Active in the last 5 minutes";
+    else if (isLive(s, seen)) label = "Active in the last 5 minutes";
     else if (s.running === "idle") label = "Open, idle";
     if (!label) return null;
     const ring = label === "Open, idle";
@@ -247,7 +250,7 @@
 
   // --- the session list -----------------------------------------------------------------
 
-  const list = { rows: [], total: 0, etag: null, q: "", status: "loading", error: "", unreadable: false, filter: "", projects: "" };
+  const list = { rows: [], total: 0, etag: null, q: "", status: "loading", error: "", unreadable: false, filter: "", projects: "", seen: false };
   const rowEls = new Map();
   let filterTimer = 0;
 
@@ -266,9 +269,10 @@
           rows = rows.concat(more.data.rows);
         }
         if (q !== list.filter) return;
-        Object.assign(list, { rows, total: first.data.total, etag: first.etag, q, status: "ok", projects: first.data.projects });
+        Object.assign(list, { rows, total: first.data.total, etag: first.etag, q, status: "ok", projects: first.data.projects, seen: first.data.sees_instances });
         renderSessions();
         renderFeedNames();
+        if (!feed.session) renderFeed();
       }
     } catch (e) {
       if (!handled(e)) {
@@ -330,7 +334,7 @@
       h(
         "span",
         { class: "top" },
-        marker(r),
+        marker(r, list.seen),
         h("span", { text: rowName(r) })
       ),
       h("span", { class: r.first_prompt ? "p" : "p none", text: prompt }),
@@ -582,7 +586,9 @@
     if (!feed.session) {
       return box.replaceChildren(msg(
           "Select a session.",
-          "Sessions working now or active in the last 5 minutes have an orange dot; sessions open in Claude Code but idle have an orange ring."
+          list.seen
+            ? "Sessions working now, or open in Claude Code and active in the last 5 minutes, have an orange dot; sessions open but idle longer have an orange ring."
+            : "Sessions active in the last 5 minutes have an orange dot."
         ));
     }
     if (feed.status === "loading") return box.replaceChildren(...skeleton(5));
@@ -637,7 +643,7 @@
     if (target) {
       feed.following = false;
       target.scrollIntoView({ block: "center" });
-    } else if (isLive(feed.data.header)) {
+    } else if (isLive(feed.data.header, feed.data.header.sees_instances)) {
       feed.following = true;
       box.scrollTop = box.scrollHeight;
     } else {
@@ -873,7 +879,7 @@
     else if (disconnected) state = ["disc", "Disconnected"];
     else if (!feed.data) state = null;
     else if (feed.fresh) state = ["live", `${feed.fresh} new`];
-    else if (isLive(feed.data.header)) state = ["live", "Live"];
+    else if (isLive(feed.data.header, feed.data.header.sees_instances)) state = ["live", "Live"];
     else if (feed.data.header.running === "idle") state = ["open", "Open, idle"];
     else state = ["idle", "Idle"];
     live.hidden = state === null;
