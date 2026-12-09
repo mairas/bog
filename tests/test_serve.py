@@ -594,6 +594,14 @@ def test_the_synthetic_data_reaches_every_state_of_the_page(work: Path) -> None:
         ("captured", "extracted"),
     }
     assert "waiting" in {e.state for e in entries}
+    failed = {e.action: e.reason for e in entries if e.state == "error"}
+    assert {(e.badge, e.action) for e in entries if e.state == "error"} == {
+        ("explicit", "save"),
+        ("explicit", "search"),
+        ("explicit", "get"),
+    }
+    assert all(failed.values())
+    assert (failed["search"] or "").endswith("…")
     assert {m.status for e in entries for m in e.memories} == {"current", "superseded", "retired", "missing"}
     runs = [item for item in harbor.items if isinstance(item, observe.RunView)]
     assert [r.running for r in runs if not r.entries] == [False, False, True]

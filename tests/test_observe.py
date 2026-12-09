@@ -25,7 +25,7 @@ from tests.conftest import NOW
 from tests.eval.builder import START
 from tests.eval.builder import T as BuiltT
 from tests.test_mask import GITHUB_TOKEN
-from tests.test_transcripts import MCP, cli_search_output, mcp_result, subagent
+from tests.test_transcripts import MCP, VALIDATION_ERROR, cli_search_output, mcp_result, subagent
 
 SESSION_A = "aaaaaaaa-0000-4000-8000-000000000001"
 SESSION_B = "bbbbbbbb-0000-4000-8000-000000000002"
@@ -531,6 +531,36 @@ def test_an_unanswered_call_waits_while_its_transcript_is_fresh(root: Path, proj
         "no-result",
         "error",
     ]
+
+
+def test_a_failed_call_shows_why_and_a_retried_save_does_not(root: Path, projects: Path) -> None:
+    kept = save(root, draft("Kept"))
+    s = session(SESSION_A)
+    s.prompt("go")
+    s.result(s.call(MCP + "save", kind="learning"), VALIDATION_ERROR, is_error=True)
+    s.result(s.call(MCP + "save", kind="learning", title="T", scope="repo:a/b"), mcp_result(f"bog:{kept.id} saved"))
+    s.result(s.call(MCP + "search", query="x"), "", is_error=True)
+    write(projects, s, NOW)
+    feed = observer(root, projects).feed(SESSION_A, NOW)
+    assert feed is not None
+    assert [(e.badge, e.action, e.state, e.reason) for e in feed.items if isinstance(e, observe.FeedEntry)] == [
+        ("explicit", "save", "error", "title: Field required; scope: Input should be a valid list"),
+        ("captured", "saved", "done", None),
+        ("explicit", "search", "error", None),
+    ]
+
+
+def test_a_failed_calls_reason_is_withheld_then_cut_at_its_cap(root: Path, projects: Path) -> None:
+    s = session(SESSION_A)
+    s.prompt("go")
+    s.result(s.call(MCP + "get", id=9), spanning(observe.REASON_MAX_CHARS), is_error=True)
+    s.result(s.call(MCP + "get", id=8), "y" * (observe.REASON_MAX_CHARS + 50), is_error=True)
+    write(projects, s, NOW)
+    feed = observer(root, projects, never_store=(SECRET_PATTERN,)).feed(SESSION_A, NOW)
+    assert feed is not None
+    withheld, long = [e.reason for e in feed.items if isinstance(e, observe.FeedEntry)]
+    assert_withheld(withheld)
+    assert long == "y" * observe.REASON_MAX_CHARS + "…"
 
 
 def test_delivered_memories_since_superseded_retired_or_missing_say_so(root: Path, projects: Path) -> None:

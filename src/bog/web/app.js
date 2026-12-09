@@ -22,6 +22,7 @@
     tools: "After tools",
     search: "Search",
     get: "Get",
+    save: "Save",
     transcripts: "Transcripts",
     saved: "Saved",
     extracted: "Extracted",
@@ -709,13 +710,14 @@
   function nothing(e) {
     if (e.state === "waiting") return "Waiting for result.";
     if (e.state === "no-result") return "No result.";
-    if (e.state === "error") return "The call failed.";
+    // The reason keeps its own final punctuation.
+    if (e.state === "error") return e.reason ? `The call failed: ${e.reason}` : "The call failed.";
     if (e.action === "transcripts") return "Transcript text only; no memories.";
     return "Nothing found.";
   }
 
   function memories(e, expanded) {
-    if (!e.memories.length) return h("p", { class: "none", text: nothing(e) });
+    if (!e.memories.length) return h("p", { class: e.state === "error" ? "none fail" : "none", text: nothing(e) });
     return h("ul", { class: "mems" }, e.memories.map((m) => memLine(m, e.at, `${e.key}|${m.id}`, expanded)));
   }
 

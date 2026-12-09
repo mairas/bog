@@ -873,6 +873,108 @@ def test_a_failed_get_or_save_recalls_nothing(work: Path) -> None:
     assert (save.action, save.ids, save.error) == ("save", (), True)
 
 
+VALIDATION_ERROR = (
+    "Error executing tool save: 2 validation errors for saveArguments\n"
+    "title\n"
+    "  Field required [type=missing, input_value={'kind': 'learning'}, input_type=dict]\n"
+    "    For further information visit https://errors.pydantic.dev/2.14/v/missing\n"
+    "scope\n"
+    "  Input should be a valid list [type=list_type, input_value='repo:a/b', input_type=str]\n"
+    "    For further information visit https://errors.pydantic.dev/2.14/v/list_type\n"
+    "\n"
+    "This tool's input schema was not in your prompt, so check it before retrying.\n"
+)
+
+
+@pytest.mark.parametrize(
+    ("text", "reason"),
+    [
+        (VALIDATION_ERROR, "title: Field required; scope: Input should be a valid list"),
+        (
+            "1 validation error for getArguments\nid\n  Input should be a valid integer [type=int_type]\n",
+            "id: Input should be a valid integer",
+        ),
+        ("store locked", "store locked"),
+        ("Error executing tool get: no memory bog:99", "no memory bog:99"),
+        ("\n\n  Error executing tool search: index busy, try again.\nTraceback follows\n", "index busy, try again."),
+        ("", ""),
+        ("  \n ", ""),
+    ],
+)
+def test_a_failed_call_keeps_why_in_one_line(work: Path, text: str, reason: str) -> None:
+    s = BuiltT()
+    s.result(s.call(MCP + "save", kind="learning"), text, is_error=True)
+    [call] = calls_of(s.write(work / "s.jsonl"))
+    assert (call.error, call.reason) == (True, reason)
+
+
+@pytest.mark.parametrize(
+    ("command", "output", "reason"),
+    [
+        ("bog get 54", "Exit code 1\nbog: no memory bog:54", "no memory bog:54"),
+        ("cd /tmp/x && bog get 9", "Exit code 1\nstarting\nbog: no memory bog:9\nmore", "no memory bog:9"),
+        (
+            "bog search tide && false",
+            "Exit code 1\nbog:12  2026-11-02  learning  Tide tables\n    Read them at dawn",
+            "",
+        ),
+        ("env | sort; bog get 5", "Exit code 1\nACME_CRED=Zx9qk2LmPw\nHOME=/home/u", ""),
+    ],
+)
+def test_a_failed_bash_calls_reason_is_bogs_own_error_line(work: Path, command: str, output: str, reason: str) -> None:
+    s = BuiltT()
+    s.result(s.call("Bash", command=command), output, is_error=True)
+    [call] = calls_of(s.write(work / "s.jsonl"))
+    assert (call.error, call.reason) == (True, reason)
+
+
+def test_bash_takes_the_last_error_line_not_a_memorys_or_a_warning(work: Path) -> None:
+    s = BuiltT()
+    output = "Exit code 1\nbog: quoted in a memory body\nbog: no memory bog:999\nbog: warning: index rebuilt"
+    s.result(s.call("Bash", command="bog get 999"), output, is_error=True)
+    [call] = calls_of(s.write(work / "s.jsonl"))
+    assert call.reason == "no memory bog:999"
+
+
+def test_several_bog_commands_in_one_bash_call_get_no_reason(work: Path) -> None:
+    s = BuiltT()
+    output = "Exit code 1\nbog:5 learning 2026-01-01 Tide cache\nbog: no memory bog:9"
+    s.result(s.call("Bash", command="bog get 5; bog get 9"), output, is_error=True)
+    calls = calls_of(s.write(work / "s.jsonl"))
+    assert [(c.error, c.reason) for c in calls] == [(True, ""), (True, "")]
+
+
+def test_a_bash_error_line_is_masked(work: Path) -> None:
+    s = BuiltT()
+    s.result(s.call("Bash", command="bog get 5"), f"Exit code 1\nbog: token={GITHUB_TOKEN} refused", is_error=True)
+    [call] = calls_of(s.write(work / "s.jsonl"))
+    assert call.reason.startswith("token=") and GITHUB_TOKEN not in call.reason
+
+
+def test_a_failed_calls_reason_is_masked_and_uncut(work: Path) -> None:
+    s = BuiltT()
+    long = "x" * 400
+    text = f"Error executing tool save: token={GITHUB_TOKEN} refused {long}"
+    s.result(s.call(MCP + "save", kind="learning"), [{"type": "text", "text": text}], is_error=True)
+    [call] = calls_of(s.write(work / "s.jsonl"))
+    assert GITHUB_TOKEN not in call.reason and call.reason.endswith(long)
+
+
+def test_a_validation_reason_never_repeats_the_input(work: Path) -> None:
+    s = BuiltT()
+    text = VALIDATION_ERROR.replace("'repo:a/b'", "'private words'")
+    s.result(s.call(MCP + "save", kind="learning"), text, is_error=True)
+    [call] = calls_of(s.write(work / "s.jsonl"))
+    assert "input_value" not in call.reason and "private words" not in call.reason
+
+
+def test_a_successful_call_has_no_reason(work: Path) -> None:
+    s = BuiltT()
+    s.result(s.call(MCP + "save", kind="learning", title="T", summary="S"), mcp_result("bog:31 saved"))
+    [call] = calls_of(s.write(work / "s.jsonl"))
+    assert (call.error, call.reason) == (False, "")
+
+
 def test_a_save_names_the_memory_it_wrote(work: Path) -> None:
     s = BuiltT()
     s.result(s.call(MCP + "save", kind="learning", title="T", summary="S"), mcp_result("bog:31 supersedes bog:30"))
