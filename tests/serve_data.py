@@ -28,7 +28,8 @@ from tests.eval.builder import STEP
 from tests.eval.builder import T as Transcript
 
 MCP = "mcp__plugin_bog_bog__"
-# What the MCP server answers a save missing its title with its scope a string.
+# What the MCP server answered a save missing its title with its scope a string,
+# from before save took one scope as a string.
 VALIDATION_ERROR = (
     "Error executing tool save: 2 validation errors for saveArguments\n"
     "title\n"
