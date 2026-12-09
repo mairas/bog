@@ -169,14 +169,14 @@ def test_the_current_sessions_own_summary_waits_for_a_compaction(store: Store, n
 def test_ids_the_session_holds_are_not_recalled_and_do_not_use_the_cap(store: Store, now: datetime) -> None:
     saved = [save(store, now, f"Gasket note {i}") for i in range(3)]
     held = Held(ids=frozenset({saved[0].id, saved[1].id}))
-    found = recall(store, Request("gasket"), SESSION, Recall(queries=False, cap=1), MODEL, held)
+    found = recall(store, Request("gasket"), SESSION, Recall(queries=False, pick=False, cap=1), MODEL, held)
     assert ids(found.memories) == [saved[2].id]
 
 
 def test_the_cap_holds_when_thirty_memories_match(store: Store, now: datetime) -> None:
     for i in range(30):
         save(store, now, f"Gasket note {i}")
-    found = recall(store, Request("gasket"), SESSION, Recall(queries=False, cap=5), MODEL)
+    found = recall(store, Request("gasket"), SESSION, Recall(queries=False, pick=False, cap=5), MODEL)
     assert len(found.memories) == 5
 
 
@@ -188,7 +188,7 @@ def test_a_memory_below_the_floor_is_not_returned(store: Store, now: datetime) -
     assert sorted(ids(recall(store, Request("gasket"), SESSION, MODEL_FREE, MODEL).memories)) == sorted(
         [strong.id, weak.id]
     )
-    floored = recall(store, Request("gasket"), SESSION, Recall(queries=False, floor=floor), MODEL)
+    floored = recall(store, Request("gasket"), SESSION, Recall(queries=False, pick=False, floor=floor), MODEL)
     assert ids(floored.memories) == [strong.id]
 
 
