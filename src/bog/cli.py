@@ -18,6 +18,7 @@ from bog import config, failures, state, transcripts
 from bog.importer import ImportFileError, Result, import_file
 from bog.mask import mask
 from bog.render import written
+from bog.running import SESSIONS_ROOT
 from bog.store.files import MAX_ID, Memory, parse_time, render
 from bog.store.index import SEARCH_LIMIT
 from bog.store.store import Changes, Draft, Store, StoreError, StoreWarning
@@ -135,6 +136,12 @@ def parser() -> argparse.ArgumentParser:
     serving.add_argument("--port", type=port, default=SERVE_PORT, help=f"default: {SERVE_PORT}; 0 for any free port")
     serving.add_argument("--no-browser", action="store_true", help="print the link without opening a browser")
     serving.add_argument("--projects", type=Path, default=PROJECTS_ROOT, help="default: ~/.claude/projects")
+    serving.add_argument(
+        "--sessions",
+        type=Path,
+        default=SESSIONS_ROOT,
+        help="Claude Code's running instances; default: ~/.claude/sessions",
+    )
     extracting = commands.add_parser(
         "extract", help="draft lessons from a session's spans after the last one extracted, due or not"
     )
@@ -421,7 +428,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if args.command == "serve":
                 from bog import serve as web
 
-                return web.run(root, args.projects, args.port, browser=not args.no_browser)
+                return web.run(root, args.projects, args.port, browser=not args.no_browser, sessions=args.sessions)
             if args.command == "failures":
                 return failures_command(root, args.action)
             if args.command == "transcripts":

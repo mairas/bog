@@ -16,6 +16,7 @@ header input{flex:0 1 380px;padding:6px 10px;border:1px solid var(--rule);border
 .dot{width:8px;height:8px;border-radius:50%;background:var(--mute);flex:none}
 .live[data-s=live] .dot,.row .dot{background:var(--acc)}
 .live[data-s=disc] .dot{background:transparent;border:1.5px solid var(--mute)}
+.live[data-s=open] .dot,.row .dot.ring{background:transparent;border:2px solid var(--acc-ink)}
 .alert{flex:none}
 main{flex:1;display:grid;grid-template-columns:300px minmax(0,1fr) auto;min-height:0;position:relative}
 aside.sessions{border-right:1px solid var(--rule);display:grid;grid-template-rows:auto minmax(0,1fr);min-height:0}

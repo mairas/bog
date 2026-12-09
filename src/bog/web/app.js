@@ -58,6 +58,18 @@
   const sameDay = (a, b) => midnight(a) === midnight(b);
   const date = (iso) => (iso ? new Date(iso) : null);
   const recent = (iso) => Boolean(iso) && Date.now() - Date.parse(iso) < ACTIVE_MS;
+  /** A turn running now or activity in the last 5 minutes; the dot beats the ring. */
+  const isLive = (s) => s.running === "busy" || recent(s.last_active);
+
+  function marker(s) {
+    let label = null;
+    if (s.running === "busy") label = "Working now";
+    else if (recent(s.last_active)) label = "Active in the last 5 minutes";
+    else if (s.running === "idle") label = "Open, idle";
+    if (!label) return null;
+    const ring = label === "Open, idle";
+    return h("span", { class: ring ? "dot ring" : "dot", role: "img", title: label, "aria-label": label });
+  }
 
   function dayName(d) {
     const days = Math.round((midnight(new Date()) - midnight(d)) / DAY_MS);
@@ -318,7 +330,7 @@
       h(
         "span",
         { class: "top" },
-        recent(r.last_active) && h("span", { class: "dot", title: "Active in the last 5 minutes" }),
+        marker(r),
         h("span", { text: rowName(r) })
       ),
       h("span", { class: r.first_prompt ? "p" : "p none", text: prompt }),
@@ -568,7 +580,10 @@
     const box = $("feed");
     box.classList.toggle("stale", disconnected);
     if (!feed.session) {
-      return box.replaceChildren(msg("Select a session.", "Sessions active in the last 5 minutes have a dot."));
+      return box.replaceChildren(msg(
+          "Select a session.",
+          "Sessions working now or active in the last 5 minutes have an orange dot; sessions open in Claude Code but idle have an orange ring."
+        ));
     }
     if (feed.status === "loading") return box.replaceChildren(...skeleton(5));
     if (feed.status === "error") {
@@ -622,7 +637,7 @@
     if (target) {
       feed.following = false;
       target.scrollIntoView({ block: "center" });
-    } else if (recent(feed.data.header.last_active)) {
+    } else if (isLive(feed.data.header)) {
       feed.following = true;
       box.scrollTop = box.scrollHeight;
     } else {
@@ -858,8 +873,9 @@
     else if (disconnected) state = ["disc", "Disconnected"];
     else if (!feed.data) state = null;
     else if (feed.fresh) state = ["live", `${feed.fresh} new`];
-    else if (!recent(feed.data.header.last_active)) state = ["idle", "Idle"];
-    else state = ["live", "Live"];
+    else if (isLive(feed.data.header)) state = ["live", "Live"];
+    else if (feed.data.header.running === "idle") state = ["open", "Open, idle"];
+    else state = ["idle", "Idle"];
     live.hidden = state === null;
     if (state) {
       live.dataset.s = state[0];

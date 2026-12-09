@@ -47,7 +47,8 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 | `src/bog/provenance.py` | An extracted lesson's provenance from the entries it cites, and what a tool lesson may not do |
 | `src/bog/ledger.py` | A session's ledger: the memory ids its context holds, from deliveries and the transcript |
 | `src/bog/inbox.py` | A session's inbox: what workers found, claimed by an atomic rename |
-| `src/bog/observe.py` | The read model behind `bog serve`: the interactive sessions with their counts, one session's feed of auto-recall, explicit recall, captures and subagent runs, a memory's view and a search, each with the version an ETag needs; keeps opening lines, parsed transcripts and the log per process, and reconciles the index at most every 2 s |
+| `src/bog/observe.py` | The read model behind `bog serve`: the interactive sessions with their counts and whether an instance runs them (read at most every 2 s), one session's feed of auto-recall, explicit recall, captures and subagent runs, a memory's view and a search, each with the version an ETag needs; keeps opening lines, parsed transcripts and the log per process, and reconciles the index at most every 2 s |
+| `src/bog/running.py` | Which sessions a live interactive Claude Code instance holds, busy or idle, from Claude Code's undocumented `~/.claude/sessions/<pid>.json` files, read defensively; a file whose pid is gone or now names a process started at another time is stale, and one `ps` checks every pid |
 | `src/bog/serve.py` | `bog serve`: the read model as JSON routes and the page's assets from a fixed map, on 127.0.0.1 only; the Host allowlist, Fetch Metadata and Origin checks, the per-launch bearer token the page carries in its URL fragment, ETags from the read model's versions, and the browser opened through a private redirect file |
 | `src/bog/web/` | The page `bog serve` serves: `index.html`, `app.js` and `app.css`, plain files with no build step. Data reaches the DOM only as text; the CSP allows no inline script or style. The script moves the token from the fragment to `localStorage` under the port, keeps the view (session, memory, search, subagent toggle) in the fragment, and polls the feed every 3 s and the list every 10 s with ETags, pausing while the tab is hidden |
 | `src/bog/injection_log.py` | `log/injections.jsonl`: every block a hook injected, and every session start or prompt that injected nothing, with no ids |
@@ -108,14 +109,16 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 ```sh
 ./run sync
 .venv/bin/python -m tests.serve_data /tmp/bog-ui      # a new directory; prints the serve command
-.venv/bin/bog --root /tmp/bog-ui/bog serve --no-browser --port 0 --projects /tmp/bog-ui/projects
+.venv/bin/bog --root /tmp/bog-ui/bog serve --no-browser --port 0 --projects /tmp/bog-ui/projects --sessions /tmp/bog-ui/sessions
 ```
 
-The server prints `http://127.0.0.1:<port>/#token=<token>`; open that link. `--port 0` picks a free port, the default is 26400. The data's times are relative to the build, so the running session shows Live, "waiting for result" and a running subagent for five minutes after it; build into a new directory to get them back. The fragment holds the view: `#session=<id>`, `&memory=<id>`, `&q=<query>`, `&subs=1`. The sessions, from `tests/serve_data.py`:
+The server prints `http://127.0.0.1:<port>/#token=<token>`; open that link. `--port 0` picks a free port, the default is 26400. The data's times are relative to the build, so the running session shows Live, "waiting for result" and a running subagent for five minutes after it; build into a new directory to get them back. The sessions directory's instances name pid 1 with its start time, so they stay running for as long as the machine is up. The fragment holds the view: `#session=<id>`, `&memory=<id>`, `&q=<query>`, `&subs=1`. The sessions, from `tests/serve_data.py`:
 
 | State | How to reach it |
 |---|---|
 | Session list, populated | Any load: 67 sessions, the newest 50 shown |
+| Orange dot, orange ring, no marker | harbor-api and chart-tiles (active in the last 5 minutes) and signal-dash (busy) have the dot, pcb-notes (open, idle) the ring, notes none |
+| Feed header "Open, idle" | `#session=6d2e9a10-1c3b-4f5e-8a7d-9b0c2d4e6f03` (pcb-notes) |
 | Session list, Show older | The button below the 50th row |
 | Session list, filtering / filtered to nothing | Type in "Filter sessions"; `windlass pump` matches nothing |
 | Session list, empty | Serve an empty projects directory and a root that does not exist |

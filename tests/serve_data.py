@@ -3,7 +3,9 @@ state of its page: a running session with auto, explicit and captured
 entries and subagent runs, one of them given an auto-recall, one where bog delivered nothing, one where bog was
 not active, one with hundreds of subagent runs, one whose transcript is gone
 and whose subagent delivery has no run, a summary, a superseded, a retired and a missing memory, and enough sessions
-for "Show older".
+for "Show older". A sessions directory holds a Claude Code instance busy in
+one session and one idle in another; from the command line both name pid 1,
+which is always alive, with its start time, so they count as running.
 
 Times are relative to the moment it runs, so the running session shows Live
 and its pending search "waiting for result" for five minutes after a build:
@@ -22,6 +24,7 @@ from pathlib import Path
 
 from bog import injection_log, render
 from bog.cli import line as cli_line
+from bog.running import process_starts
 from bog.store.files import Memory
 from bog.store.store import Draft, Store
 from tests.eval.builder import STEP
@@ -49,6 +52,9 @@ SIGNAL = "c0d1e5b4-2a6f-4b8c-9d1e-3f5a7b9c0d04"
 NOTES = "19ab44fe-5c7d-4e9f-a1b3-c5d7e9f1a305"
 STATION = "5e6f7a8b-9c0d-4e1f-a2b3-c4d5e6f7a806"
 GONE = "0a0b0c0d-1e2f-4a3b-8c4d-5e6f7a8b9c07"
+# The instances' process in a test, which stubs the process table.
+INSTANCE_PID = 4242
+INSTANCE_START = "Wed Dec  9 17:36:20 2026"
 FILLER_SESSIONS = 60
 SIGNAL_RUNS = 320
 SIGNAL_RECALL_EVERY = 40
@@ -58,12 +64,17 @@ SIGNAL_RECALL_EVERY = 40
 class Built:
     root: Path
     projects: Path
+    sessions: Path
     memories: dict[str, int]
 
 
-def build(directory: Path, now: datetime) -> Built:
-    root, projects = directory / "bog", directory / "projects"
+def build(directory: Path, now: datetime, process: tuple[int, str] = (INSTANCE_PID, INSTANCE_START)) -> Built:
+    """`process` is the pid and start time the running instances name."""
+    root, projects, sessions = directory / "bog", directory / "projects", directory / "sessions"
     projects.mkdir(parents=True)
+    sessions.mkdir()
+    _instance(sessions, process, 1, PCB, "/work/example/pcb-notes", "idle")
+    _instance(sessions, process, 2, SIGNAL, "/work/example/signal-dash", "busy")
     m = _memories(root, now)
     _harbor(root, projects, now, m)
     _chart(root, projects, now)
@@ -75,7 +86,13 @@ def build(directory: Path, now: datetime) -> Built:
     _filler(projects, now)
     with Store(root) as store:
         store.retire([m["paging"].id])
-    return Built(root, projects, {name: memory.id for name, memory in m.items()})
+    return Built(root, projects, sessions, {name: memory.id for name, memory in m.items()})
+
+
+def _instance(sessions: Path, process: tuple[int, str], n: int, sid: str, cwd: str, status: str) -> None:
+    pid, started = process
+    data = {"pid": pid, "sessionId": sid, "cwd": cwd, "entrypoint": "cli", "procStart": started, "status": status}
+    (sessions / f"{n}.json").write_text(json.dumps(data))
 
 
 # --- the store -------------------------------------------------------------------------
@@ -489,8 +506,9 @@ def main(argv: list[str]) -> int:
     if directory.exists():
         print(f"{directory} exists; give a new directory", file=sys.stderr)
         return 1
-    built = build(directory, datetime.now(UTC))
-    print(f"bog --root {built.root} serve --no-browser --projects {built.projects}")
+    started = process_starts([1]).get(1, INSTANCE_START)
+    built = build(directory, datetime.now(UTC), (1, started))
+    print(f"bog --root {built.root} serve --no-browser --projects {built.projects} --sessions {built.sessions}")
     return 0
 
 

@@ -25,6 +25,7 @@ from tests.conftest import NOW
 from tests.eval.builder import START
 from tests.eval.builder import T as BuiltT
 from tests.test_mask import GITHUB_TOKEN
+from tests.test_running import STARTED, Processes, instance
 from tests.test_transcripts import MCP, VALIDATION_ERROR, cli_search_output, mcp_result, subagent
 
 SESSION_A = "aaaaaaaa-0000-4000-8000-000000000001"
@@ -55,10 +56,17 @@ class Clock:
 
 
 def observer(
-    root: Path, projects: Path, never_store: tuple[str, ...] = (), clock: Clock | None = None
+    root: Path,
+    projects: Path,
+    never_store: tuple[str, ...] = (),
+    clock: Clock | None = None,
+    sessions: Path | None = None,
+    processes: Processes | None = None,
 ) -> observe.Observer:
     patterns = tuple(re.compile(p) for p in never_store)
-    return observe.Observer(root, projects, patterns, monotonic=clock or Clock())
+    return observe.Observer(
+        root, projects, patterns, monotonic=clock or Clock(), sessions=sessions, starts=processes or Processes({})
+    )
 
 
 def pin(path: Path, written: datetime) -> None:
@@ -711,6 +719,74 @@ def test_the_feed_version_follows_the_transcript_the_log_the_store_and_the_minut
     run = subagent(path.with_suffix(""), "a1", s.clock, {"agentType": "general-purpose"})
     run.write(path.with_suffix("") / "subagents" / "agent-a1.jsonl")
     assert o.feed_version(SESSION_A, NOW) != after_log
+
+
+# --- running instances ------------------------------------------------------------------
+
+
+def prompted(sid: str) -> BuiltT:
+    s = session(sid)
+    s.prompt("go")
+    return s
+
+
+@pytest.fixture
+def instances(work: Path) -> Path:
+    path = work / "sessions"
+    path.mkdir()
+    return path
+
+
+def test_a_row_and_its_header_say_whether_an_instance_runs_it(root: Path, projects: Path, instances: Path) -> None:
+    for sid in (SESSION_A, SESSION_B, SESSION_C):
+        write(projects, prompted(sid), NOW - timedelta(hours=1))
+    instance(instances, 101, session=SESSION_A, status="idle")
+    instance(instances, 102, session=SESSION_B, status="busy")
+    o = observer(root, projects, sessions=instances, processes=Processes({101: STARTED, 102: STARTED}))
+    by_session = {row.session: row.running for row in o.sessions(NOW).rows}
+    assert by_session == {SESSION_A: "idle", SESSION_B: "busy", SESSION_C: None}
+    headers = {sid: o.feed(sid, NOW) for sid in (SESSION_A, SESSION_B, SESSION_C)}
+    assert {sid: feed.header.running for sid, feed in headers.items() if feed} == by_session
+
+
+def test_without_a_sessions_directory_nothing_runs_and_no_process_is_asked(root: Path, projects: Path) -> None:
+    write(projects, prompted(SESSION_A), NOW)
+    processes = Processes({})
+    o = observer(root, projects, processes=processes)
+    assert [row.running for row in o.sessions(NOW).rows] == [None]
+    assert processes.asked == []
+
+
+def test_running_state_changes_both_versions_once_it_is_read_again(root: Path, projects: Path, instances: Path) -> None:
+    write(projects, prompted(SESSION_A), NOW - timedelta(hours=1))
+    clock = Clock()
+    processes = Processes({101: STARTED})
+    o = observer(root, projects, clock=clock, sessions=instances, processes=processes)
+    listed, fed = o.sessions_version(NOW), o.feed_version(SESSION_A, NOW)
+    instance(instances, 101, session=SESSION_A, status="idle")
+    clock.at += observe.RECONCILE_EVERY_S
+    idle_list, idle_feed = o.sessions_version(NOW), o.feed_version(SESSION_A, NOW)
+    assert idle_list != listed and idle_feed != fed
+    instance(instances, 101, session=SESSION_A, status="busy")
+    clock.at += observe.RECONCILE_EVERY_S
+    assert o.sessions_version(NOW) != idle_list
+    assert o.feed_version(SESSION_A, NOW) != idle_feed
+
+
+def test_the_process_table_is_read_at_most_once_per_interval(root: Path, projects: Path, instances: Path) -> None:
+    write(projects, prompted(SESSION_A), NOW)
+    instance(instances, 101, session=SESSION_A)
+    clock = Clock()
+    processes = Processes({101: STARTED})
+    o = observer(root, projects, clock=clock, sessions=instances, processes=processes)
+    o.sessions_version(NOW)
+    o.sessions(NOW)
+    o.feed_version(SESSION_A, NOW)
+    o.feed(SESSION_A, NOW)
+    assert len(processes.asked) == 1
+    clock.at += observe.RECONCILE_EVERY_S
+    o.sessions(NOW)
+    assert len(processes.asked) == 2
 
 
 # --- memories and search ----------------------------------------------------------------

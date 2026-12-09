@@ -27,6 +27,7 @@ from tests import serve_data
 from tests.conftest import NOW
 from tests.eval.builder import START
 from tests.test_observe import SESSION_A, Clock, draft, logged, observer, save, session, unreadable, write
+from tests.test_running import STARTED, Processes, instance
 
 TOKEN = "t" + "o" * 10 + "ken-" + "x" * 20
 OTHER = "f" * 43
@@ -501,6 +502,43 @@ def test_the_default_port_is_fixed() -> None:
     assert parser().parse_args(["serve"]).port == SERVE_PORT == 26400
 
 
+def test_the_running_instances_are_read_from_claude_codes_sessions_directory_by_default() -> None:
+    assert parser().parse_args(["serve"]).sessions == Path.home() / ".claude" / "sessions"
+
+
+class Loaded(Exception):
+    pass
+
+
+def test_bog_serve_hands_its_sessions_directory_to_the_observer(monkeypatch: pytest.MonkeyPatch, work: Path) -> None:
+    seen: list[Path | None] = []
+
+    def load(root: Path, projects: Path, sessions: Path | None = None) -> observe.Observer:
+        seen.append(sessions)
+        raise Loaded
+
+    monkeypatch.setattr(observe, "load", load)
+    with pytest.raises(Loaded):
+        main(["--root", str(work / "bog"), "serve", "--sessions", str(work / "sessions"), "--no-browser"])
+    assert seen == [work / "sessions"]
+
+
+def test_the_list_and_the_feed_say_whether_an_instance_runs_the_session(work: Path) -> None:
+    root, projects, instances = work / "bog", work / "projects", work / "sessions"
+    projects.mkdir()
+    instances.mkdir()
+    s = session(SESSION_A)
+    s.prompt("fix the parser")
+    write(projects, s, NOW - timedelta(hours=1))
+    instance(instances, 101, session=SESSION_A, status="busy")
+    o = observer(root, projects, clock=Clock(), sessions=instances, processes=Processes({101: STARTED}))
+    with serving(o) as r:
+        listed = json.loads(r.request("/api/sessions").body)
+        fed = json.loads(r.request(f"/api/sessions/{SESSION_A}").body)
+    assert dig(listed, "rows", 0, "running") == "busy"
+    assert dig(fed, "header", "running") == "busy"
+
+
 def test_the_browser_opens_through_a_private_redirect_file_and_ctrl_c_stops_the_server(
     work: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -572,13 +610,16 @@ def entries_of(feed: observe.Feed) -> list[observe.FeedEntry]:
 
 def test_the_synthetic_data_reaches_every_state_of_the_page(work: Path) -> None:
     built = serve_data.build(work / "ui", NOW)
-    o = observe.Observer(built.root, built.projects)
+    processes = Processes({serve_data.INSTANCE_PID: serve_data.INSTANCE_START})
+    o = observe.Observer(built.root, built.projects, sessions=built.sessions, starts=processes)
     o.sessions(NOW)
     o.settle()
     page = o.sessions(NOW)
     assert page.total > observe.PAGE_SIZE
     labels = {row.session: row.label for row in page.rows}
     assert labels[serve_data.CHART] == "nothing-delivered" and labels[serve_data.PCB] == "not-active"
+    live = {row.session: row.running for row in page.rows if row.running}
+    assert live == {serve_data.PCB: "idle", serve_data.SIGNAL: "busy"}
 
     harbor = o.feed(serve_data.HARBOR, NOW)
     assert harbor is not None
