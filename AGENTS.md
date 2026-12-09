@@ -117,8 +117,10 @@ The server prints `http://127.0.0.1:<port>/#token=<token>`; open that link. `--p
 | State | How to reach it |
 |---|---|
 | Session list, populated | Any load: 67 sessions, the newest 50 shown |
-| Orange dot, orange ring, no marker | harbor-api and chart-tiles (active in the last 5 minutes) and signal-dash (busy) have the dot, pcb-notes (open, idle) the ring, notes none |
+| Orange dot, orange ring, no marker | harbor-api (open, active in the last 5 minutes) and signal-dash (busy) have the dot, pcb-notes (open, idle) the ring; chart-tiles (active in the last 5 minutes but closed) and notes none |
 | Feed header "Open, idle" | `#session=6d2e9a10-1c3b-4f5e-8a7d-9b0c2d4e6f03` (pcb-notes) |
+| Feed header "Idle" for a session closed minutes ago | `#session=3b9e0c77-8a2f-4c61-b0d4-5e7f9a1b2c02` (chart-tiles) |
+| Dot from recent activity alone (no instance seen) | Serve with `--sessions` naming an empty directory: harbor-api and chart-tiles have the dot, pcb-notes no ring |
 | Session list, Show older | The button below the 50th row |
 | Session list, filtering / filtered to nothing | Type in "Filter sessions"; `windlass pump` matches nothing |
 | Session list, empty | Serve an empty projects directory and a root that does not exist |
