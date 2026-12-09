@@ -109,14 +109,16 @@ Run the tests on the project's interpreter, as `./run test` does. `uv run pytest
 ```sh
 ./run sync
 .venv/bin/python -m tests.serve_data /tmp/bog-ui      # a new directory; prints the serve command
-.venv/bin/bog --root /tmp/bog-ui/bog serve --no-browser --port 0 --projects /tmp/bog-ui/projects
+.venv/bin/bog --root /tmp/bog-ui/bog serve --no-browser --port 0 --projects /tmp/bog-ui/projects --sessions /tmp/bog-ui/sessions
 ```
 
-The server prints `http://127.0.0.1:<port>/#token=<token>`; open that link. `--port 0` picks a free port, the default is 26400. The data's times are relative to the build, so the running session shows Live, "waiting for result" and a running subagent for five minutes after it; build into a new directory to get them back. The fragment holds the view: `#session=<id>`, `&memory=<id>`, `&q=<query>`, `&subs=1`. The sessions, from `tests/serve_data.py`:
+The server prints `http://127.0.0.1:<port>/#token=<token>`; open that link. `--port 0` picks a free port, the default is 26400. The data's times are relative to the build, so the running session shows Live, "waiting for result" and a running subagent for five minutes after it; build into a new directory to get them back. The sessions directory's instances name pid 1 with its start time, so they stay running for as long as the machine is up. The fragment holds the view: `#session=<id>`, `&memory=<id>`, `&q=<query>`, `&subs=1`. The sessions, from `tests/serve_data.py`:
 
 | State | How to reach it |
 |---|---|
 | Session list, populated | Any load: 67 sessions, the newest 50 shown |
+| Orange dot, orange ring, no marker | harbor-api and chart-tiles (active in the last 5 minutes) and signal-dash (busy) have the dot, pcb-notes (open, idle) the ring, notes none |
+| Feed header "Open, idle" | `#session=6d2e9a10-1c3b-4f5e-8a7d-9b0c2d4e6f03` (pcb-notes) |
 | Session list, Show older | The button below the 50th row |
 | Session list, filtering / filtered to nothing | Type in "Filter sessions"; `windlass pump` matches nothing |
 | Session list, empty | Serve an empty projects directory and a root that does not exist |
