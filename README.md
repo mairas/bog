@@ -6,7 +6,7 @@ The design is in [mairas/bog#1](https://github.com/mairas/bog/issues/1).
 
 ## Status
 
-Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. The recall pipeline, an MCP server (`bog mcp`, with `search`, `get` and `save`), the plugin's `bog-recall` agent and its hooks exist too: a session gets its memories at startup and recall in the background at each prompt. A background sweep writes a summary of each quiet interactive session. The plugin's `session-recall` skill answers a question about an earlier session from its transcript, found through those summaries or `bog transcripts search`, condensed by `bog transcripts condense` and read by its `transcript-reader` agent. Lessons are extracted from transcripts: over history with `bog extract-history`, and, once switched on, live as sessions go on.
+Under construction. The shared core exists: transcript reading, the background model-call wrapper, credential masking and never-store filtering, frozen prompts and the configuration schema. So does the store, with a `bog` command that saves, supersedes, restores and searches memories, current or as of a time (`bog --help`), and a session context that turns a working directory into scopes and ranks search results by them. `bog import` imports memories with their history from a file, once, into an empty store. The recall pipeline, an MCP server (`bog mcp`, with `search`, `get` and `save`), the plugin's `bog-recall` agent and its hooks exist too: a session gets its memories at startup and recall in the background at each prompt. A background sweep writes a summary of each quiet interactive session. The plugin's `session-recall` skill answers a question about an earlier session from its transcript, found through those summaries or `bog transcripts search`, condensed by `bog transcripts condense` and read by its `transcript-reader` agent. Lessons are extracted from transcripts: over history with `bog extract-history`, and live as sessions go on.
 
 ## Installing
 
@@ -42,7 +42,7 @@ Restart Claude Code after either. At each session start the plugin's version is 
 
 - **At session start** the session gets its repo's open checkpoints, the memories that match its scopes and its repo's recent session summaries, within 9,000 characters.
 - **At each prompt**, in the default worker mode, a background worker runs the recall pipeline, model calls included, without delaying the prompt. What it finds is injected at the main agent's next tool boundary, or at the next prompt if the turn has ended. In sync mode the prompt hook searches the store itself, without a model, and injects before the model sees the prompt.
-- **In a subagent**, only when its type is on `recall.subagents`, which is empty by default; `subagents = ["general-purpose"]` is the intended setting. Such a subagent gets one recall per run, searched from its task message and injected at a later tool boundary, within its own cap and budget. It skips only what it has been shown itself, not what the parent holds. A result that arrives after the subagent has ended is dropped. Sync mode gives subagents nothing, and fork and workflow subagents are unsupported. A `general-purpose` subagent on the list gets recall whatever its task, so a review meant to start from a fresh context should run as `mairas-workflow:independent-reviewer`, which stays off the list.
+- **In a subagent**, only when its type is on `recall.subagents`, which holds `general-purpose` by default; `subagents = []` turns it off. Such a subagent gets one recall per run, searched from its task message and injected at a later tool boundary, within its own cap and budget. It skips only what it has been shown itself, not what the parent holds. A result that arrives after the subagent has ended is dropped. Sync mode gives subagents nothing, and fork and workflow subagents are unsupported. A `general-purpose` subagent on the list gets recall whatever its task, so a review meant to start from a fresh context should run as `mairas-workflow:independent-reviewer`, which stays off the list.
 - A memory the session already holds is not injected again: what bog delivered, and every `bog:<id>` in the session's transcript since its last compaction or `/clear`.
 - Every injection is logged to `~/.bog/log/injections.jsonl`, and so is a session start or prompt that injected nothing, with no ids.
 
@@ -95,17 +95,18 @@ extract = "haiku"
 paths = ["~/work/acme"]
 owners = ["acme-corp"]
 
-# Background recall. The defaults come from the evaluation harness's replay of recorded sessions.
+# Background recall. The search and budget defaults come from the evaluation harness's replay of recorded sessions.
 [recall]
 mode = "worker"        # worker: a background worker per prompt; sync: model-free, in the prompt hook
 queries = true         # the worker's queries call
 pick = true            # the worker's pick call
-requery_every = 3      # recall again every N tool batches in a turn; unset (the default): never
+requery_every = 3      # recall again every N tool batches in a turn, the default; 0: never
 requery_max = 2        # at most this many re-queries per turn
 cap = 5                # memories per injection
 budget_tokens = 500    # injected tokens per turn
 floor = -1.5           # relevance floor on the bm25 score; unset (the default): none
-subagents = []         # agent types that also get recall, once per run, in worker mode; e.g. ["general-purpose"]
+subagents = ["general-purpose"]  # agent types that also get recall, once per run, in worker mode;
+                                # the default; [] turns it off
 
 # Session summaries.
 [sweep]
@@ -121,7 +122,7 @@ skip_tools = ["mcp__notes__*"]  # these tools' calls and results are never read
 quiet_minutes = 30              # a span is due once its session is this quiet,
 span_chars = 200000             # or its text is this long,
 span_minutes = 240              # or its first entry is this old
-live = false                    # live capture; off (the default), only `bog extract`
+live = true                     # live capture, the default; false: only `bog extract`
                                 # and `bog extract-history` extract
 ```
 
@@ -228,12 +229,12 @@ The whole file is checked before any model call, and a bad line is refused by it
 
 ## Live capture
 
-With `live = true` under `[extract]`, sessions are extracted as they go on, after `bog extract-history` has caught up on history:
+Sessions are extracted as they go on, unless `live = false` under `[extract]` turns it off. The sweep extracts only sessions whose last message is no earlier than its watermark start; history before that is `bog extract-history`'s. Where there is history, run that first: each reconcile searches the store as of its span's end, so a history run after live capture cannot see the newer live lessons and may write one they already hold. On a fresh install, or an upgrade from a config with no `live` line, set `live = false` under `[extract]` until `bog extract-history` has finished, then remove the line.
 
 - **During a session.** The Stop hook, and the main agent's tool batches, start a background `bog extract --live --due` for the session once its transcript has grown by `extract.span_chars` since the last one started, or that growth is `extract.span_minutes` old. It extracts the spans the span rules call due, never splitting a turn. Before a compaction and when the session ends, one starts for every span left. The hooks never wait for it.
 - **Afterwards.** The sweep extracts the quiet interactive sessions' spans not yet extracted, oldest first, at most `sweep.cap` sessions per run.
 - **One at a time.** A session is extracted by one process at a time; a hook starts none while one runs, and the spans it leaves are picked up next time.
-- **When nothing runs.** Live capture is off by default. Nothing is extracted during a rebuild of the extracted layer, while background work is paused, or from a session no person ran.
+- **When nothing runs.** Nothing is extracted during a rebuild of the extracted layer, while background work is paused, or from a session no person ran.
 - **Failures.** A span that fails is shown at the next session start and stays outstanding until the session's next span succeeds; a quota, auth or availability failure pauses background work. Extractors log their errors to `~/.bog/log/extract.log`.
 
 ## Development

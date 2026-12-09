@@ -10,7 +10,7 @@ PostToolBatch, Stop, PreCompact and SessionEnd hooks.
   in sync mode recalls for the prompt itself, model-free; in worker mode it
   cancels the session's older workers and starts one for this prompt.
 - PostToolBatch, in the main agent, delivers what this turn's worker has
-  found, and starts a mid-turn re-query every N batches when N is set. In a
+  found, and starts a mid-turn re-query every N batches unless re-query is off. In a
   subagent whose type is on `recall.subagents`, in worker mode, the first
   batch starts one worker on the subagent's task and later batches deliver
   what it found, from the subagent's own state; any other subagent's batch

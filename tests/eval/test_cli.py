@@ -184,6 +184,37 @@ def test_inject_refuses_a_variant_name_with_other_settings(setup: Setup, claude_
     assert main(setup.args(*base)) == EXIT_USAGE, "another latency file would mix two distributions"
 
 
+def test_inject_resumes_a_variant_with_the_same_settings(setup: Setup, claude_stub: StubClaude) -> None:
+    assert new(setup) == EXIT_OK
+    claude_stub.queue()
+    inject = ["inject", "r1", "--variant", "v", "--mode", "sync", "--latency", str(setup.latency), "--half", "all"]
+    assert main(setup.args(*inject)) == EXIT_OK
+    assert main(setup.args(*inject)) == EXIT_OK
+
+
+def test_inject_resumes_records_made_with_no_subagents(setup: Setup, claude_stub: StubClaude) -> None:
+    assert new(setup) == EXIT_OK
+    claude_stub.queue()
+    inject = ["inject", "r1", "--variant", "v", "--mode", "sync", "--latency", str(setup.latency), "--half", "all"]
+    assert main(setup.args(*inject)) == EXIT_OK
+    path = Run.open(setup.runs, "r1").inject_path("v")
+    records = [json.loads(line) for line in path.read_text().splitlines()]
+    for record in records:
+        record["settings"]["subagents"] = []
+    path.write_text("".join(json.dumps(record) + "\n" for record in records))
+    assert main(setup.args(*inject)) == EXIT_OK, "the replay never reads subagents"
+
+
+def test_inject_replays_with_no_requery_unless_asked(setup: Setup, claude_stub: StubClaude) -> None:
+    assert new(setup) == EXIT_OK
+    claude_stub.queue()
+    inject = ["inject", "r1", "--variant", "v", "--mode", "sync", "--latency", str(setup.latency), "--half", "all"]
+    assert main(setup.args(*inject)) == EXIT_OK
+    lines = Run.open(setup.runs, "r1").inject_path("v").read_text().splitlines()
+    assert lines
+    assert all(json.loads(line)["settings"]["requery_every"] is None for line in lines)
+
+
 def test_a_quota_failure_stops_the_run(setup: Setup, claude_stub: StubClaude) -> None:
     assert new(setup) == EXIT_OK
     claude_stub.queue({"result": "limited", "is_error": True, "exit": 1, "extra": {"api_error_status": 429}})

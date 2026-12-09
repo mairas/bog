@@ -26,6 +26,8 @@ from tests.test_summarize import FIRST, QUOTA_REPLY, SECOND
 from tests.test_transcripts import T, ts
 
 BAD_REPLY = "not a summary"
+# Live capture is on by default; the summary tests keep the sweep to summaries.
+LIVE_OFF = "[extract]\nlive = false\n"
 
 
 @dataclass
@@ -66,7 +68,7 @@ def env(work: Path, monkeypatch: pytest.MonkeyPatch) -> Env:
     monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
     e = Env(work / "bog", work / "projects", home, project)
     e.root.mkdir()
-    e.config(f"[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\n")
+    e.config(f"[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\n{LIVE_OFF}")
     return e
 
 
@@ -155,7 +157,7 @@ def test_a_session_from_a_deleted_worktree_is_scoped_by_its_repo(
 def test_sessions_go_oldest_first_and_the_cap_leaves_the_rest_for_the_next_run(
     env: Env, claude_stub: StubClaude
 ) -> None:
-    env.config(f"[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\ncap = 2\n")
+    env.config(f"[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\ncap = 2\n{LIVE_OFF}")
     env.session("s-newest", conversation(env.project, last=40))
     env.session("s-oldest", conversation(env.project, last=200))
     env.session("s-middle", conversation(env.project, last=100))
@@ -191,7 +193,7 @@ def test_active_non_interactive_and_pre_watermark_sessions_are_skipped(env: Env,
 
 
 def test_with_no_watermark_configured_the_first_run_sets_it(env: Env, claude_stub: StubClaude) -> None:
-    env.config("")
+    env.config(LIVE_OFF)
     env.session("s-before", conversation(env.project, last=40))
     claude_stub.queue()
     env.run()
@@ -207,7 +209,7 @@ def test_with_no_watermark_configured_the_first_run_sets_it(env: Env, claude_stu
 
 
 def test_a_lost_state_keeps_the_watermark_the_first_run_set(env: Env, claude_stub: StubClaude) -> None:
-    env.config("")
+    env.config(LIVE_OFF)
     claude_stub.queue()
     env.run()
     (env.root / STATE_DIR / sweep.STATE_FILE).unlink(missing_ok=True)
@@ -219,11 +221,11 @@ def test_a_lost_state_keeps_the_watermark_the_first_run_set(env: Env, claude_stu
 
 
 def test_a_configured_since_wins_over_the_watermark(env: Env, claude_stub: StubClaude) -> None:
-    env.config("")
+    env.config(LIVE_OFF)
     env.session("s-before", conversation(env.project, last=40))
     claude_stub.queue()
     env.run()
-    env.config(f"[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\n")
+    env.config(f"[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\n{LIVE_OFF}")
     claude_stub.queue(FIRST)
     env.run(NOW + timedelta(minutes=30))
     assert [str(m.source["session"]) for m in env.summaries()] == ["s-before"]
@@ -400,7 +402,7 @@ def test_a_session_resumed_while_the_sweep_runs_is_summarized_through_its_new_en
 def test_a_store_error_in_one_session_is_its_failed_attempt_and_the_run_goes_on(
     env: Env, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    env.config(f"never_store = ['(?i)acme corp']\n[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\n")
+    env.config(f"never_store = ['(?i)acme corp']\n[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\n{LIVE_OFF}")
     env.session("s-broken", conversation(env.project, last=100))
     env.session("s-fine", conversation(env.project, last=40))
     summarizing = summarize.summarize
@@ -569,7 +571,7 @@ def test_a_transcript_removed_after_the_listing_is_skipped(
 def test_an_error_that_ends_the_run_is_recorded_with_never_store_text_withheld(
     env: Env, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    env.config("never_store = ['(?i)acme corp']\n")
+    env.config(f"never_store = ['(?i)acme corp']\n{LIVE_OFF}")
 
     def unreadable(root: Path) -> sweep.State:
         raise RuntimeError("cannot read the state kept for Acme Corp")
@@ -607,7 +609,7 @@ def test_an_unreadable_state_file_stops_the_sweep_and_is_left_as_it_is(env: Env,
 
 
 def test_an_unreadable_watermark_stops_the_sweep_and_is_left_as_it_is(env: Env, claude_stub: StubClaude) -> None:
-    env.config("")
+    env.config(LIVE_OFF)
     env.session("s-quiet", conversation(env.project))
     path = env.root / STATE_DIR / sweep.WATERMARK_FILE
     path.parent.mkdir(exist_ok=True)

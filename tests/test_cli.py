@@ -494,7 +494,7 @@ def test_a_live_extract_with_live_capture_off_does_nothing(
 ) -> None:
     path, _ = extract_fixture(work)
     claude_stub.queue()
-    assert bog(root, capsys, "extract", str(path), "--live") == (0, "", "")
+    assert bog(live_root(root, "[extract]\nlive = false\n"), capsys, "extract", str(path), "--live") == (0, "", "")
     assert claude_stub.calls() == [] and state.load_span(root, SESSION).through is None
 
 

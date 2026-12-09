@@ -169,7 +169,8 @@ def test_stop_starts_a_detached_sweep_that_summarizes_a_quiet_session(
     from bog.transcripts import parse_time
     from tests.test_transcripts import ts
 
-    env.config(f"[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\n")
+    # Live capture would go on to extract the session after the summary.
+    env.config(f"[sweep]\nsince = {(NOW - timedelta(days=1)).isoformat()}\n\n[extract]\nlive = false\n")
     conversation(env.project).write(env.transcripts / "-w-boat-ops" / "s-quiet.jsonl")
     claude_stub.queue(FIRST)
     started = time.monotonic()

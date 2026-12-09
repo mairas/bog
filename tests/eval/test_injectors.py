@@ -26,7 +26,7 @@ from tests.eval.builder import START, T
 REPO = "repo:example-org/widget"
 CONTEXT = Context((REPO,))
 LATENCY = 25.0  # seconds a call takes: more than one batch, less than two
-WORKER = Recall(mode="worker", queries=True, pick=False, cap=5, budget_tokens=500)
+WORKER = Recall(mode="worker", queries=True, pick=False, cap=5, budget_tokens=500, requery_every=None)
 SYNC = Recall(mode="sync", cap=5, budget_tokens=500)
 
 
