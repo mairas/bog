@@ -19,6 +19,7 @@ import os
 import secrets
 import shutil
 import socketserver
+import subprocess
 import sys
 import tempfile
 import threading
@@ -297,12 +298,35 @@ def redirect_file(directory: Path, url: str) -> Path:
     return path
 
 
+# The app LaunchServices gives an https URL, as webbrowser's MacOSXOSAScript finds it.
+_DEFAULT_BROWSER = """
+use framework "AppKit"
+use scripting additions
+set http_url to current application's NSURL's URLWithString:"https://example.com"
+set app_url to (current application's NSWorkspace's sharedWorkspace())'s URLForApplicationToOpenURL:http_url
+return (app_url's |path|()) as text
+"""
+
+
+def open_page(page: Path) -> bool:
+    """Opens the redirect file in the default browser. On macOS it opens as a
+    document of the default http browser: webbrowser asks the browser to `open
+    location` a file URL, which Firefox ignores."""
+    if sys.platform != "darwin":
+        return webbrowser.open(page.as_uri())
+    found = subprocess.run(["/usr/bin/osascript"], input=_DEFAULT_BROWSER, capture_output=True, text=True, check=False)
+    app = found.stdout.strip()
+    if found.returncode or not app:
+        return False
+    return subprocess.run(["/usr/bin/open", "-a", app, str(page)], check=False).returncode == 0
+
+
 def run(
     root: Path,
     projects: Path,
     port: int,
     browser: bool,
-    opener: Callable[[str], bool] = webbrowser.open,
+    opener: Callable[[Path], bool] = open_page,
     sessions: Path | None = None,
 ) -> int:
     """Serves until Ctrl-C. A port in use is an error, not a fallback: a tab
@@ -322,7 +346,7 @@ def run(
         if browser:
             private = Path(tempfile.mkdtemp(prefix="bog-serve-"))
             page = redirect_file(private, url)
-            threading.Thread(target=opener, args=(page.as_uri(),), daemon=True).start()
+            threading.Thread(target=opener, args=(page,), daemon=True).start()
         server.serve_forever()
     except KeyboardInterrupt:
         pass
