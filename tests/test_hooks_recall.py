@@ -653,7 +653,7 @@ def prompt(env: Env, prompt_id: str = "p-1") -> None:
 
 @pytest.mark.parametrize(
     ("setting", "agent_type"),
-    [("[recall]\nqueries = false\n", "general-purpose"), (LISTED, "Explore")],
+    [("[recall]\nqueries = false\nsubagents = []\n", "general-purpose"), (LISTED, "Explore")],
     ids=["empty-list", "not-listed"],
 )
 def test_an_unlisted_subagents_batch_does_nothing_and_leaves_the_inbox(

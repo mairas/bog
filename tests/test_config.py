@@ -70,7 +70,7 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
         cap=5,
         budget_tokens=500,
         floor=None,
-        subagents=(),
+        subagents=("general-purpose",),
     )
     assert (config.never_store, config.umbrellas) == ((), ())
     assert config.remote == "origin"
@@ -80,6 +80,10 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
 
 def test_live_capture_can_be_turned_off(work: Path) -> None:
     assert load(write(work, "[extract]\nlive = false\n")).extract == Extract(live=False)
+
+
+def test_subagent_recall_can_be_turned_off(work: Path) -> None:
+    assert load(write(work, "[recall]\nsubagents = []\n")).recall == Recall(subagents=())
 
 
 def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:

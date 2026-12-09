@@ -25,7 +25,7 @@ of the wrong shape, is refused with the file and the key named.
     budget_tokens = 500               # injected tokens per turn
     floor = -1.5                      # relevance floor on the bm25 score; unset: none
     subagents = ["general-purpose"]   # agent types that get recall too, once per run
-                                      # in worker mode; unset: none
+                                      # in worker mode; [] turns it off
 
     [sweep]                           # session summaries
     since = 2026-03-01T09:00:00Z      # sessions whose last message is earlier are
@@ -105,7 +105,7 @@ class Recall:
     cap: int = DEFAULT_CAP
     budget_tokens: int = DEFAULT_BUDGET_TOKENS
     floor: float | None = DEFAULT_FLOOR
-    subagents: tuple[str, ...] = ()
+    subagents: tuple[str, ...] = ("general-purpose",)
 
 
 @dataclass(frozen=True)
@@ -301,7 +301,7 @@ def _recall(value: object) -> Recall:
         cap=_positive_int(table.get("cap", default.cap), "recall.cap"),
         budget_tokens=_positive_int(table.get("budget_tokens", default.budget_tokens), "recall.budget_tokens"),
         floor=None if floor is None else float(floor),
-        subagents=_strings(table.get("subagents", []), "recall.subagents"),
+        subagents=_strings(table.get("subagents", list(default.subagents)), "recall.subagents"),
     )
 
 
