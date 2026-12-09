@@ -101,6 +101,17 @@ GIT_TAG_READ_OPTIONS = frozenset(
 # check's denial, whose wording varies) is a command that never ran.
 RAN_WITH_EXIT_CODE_RE = re.compile(r"Exit code -?\d+")
 ENV_ASSIGNMENT_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*=")
+# The MCP server's prefix on a failed tool's text, and pydantic's argument errors:
+# a header, then each field on its own line and its indented message.
+TOOL_ERROR_PREFIX_RE = re.compile(r"Error executing tool \w+: ")
+VALIDATION_HEADER_RE = re.compile(r"\d+ validation errors? for \w+$")
+VALIDATION_DETAIL_RE = re.compile(r"\s*\[type=.*\]$")
+VALIDATION_LINK = "For further information"
+# The `bog` command's prefix on its own errors. A Bash call's other output may come
+# from any command chained with it, so only this line explains a failed bog call;
+# a memory line, `bog:<id>`, has no space.
+CLI_ERROR_PREFIX = "bog: "
+CLI_WARNING_PREFIX = CLI_ERROR_PREFIX + "warning: "
 
 Entry = dict[str, object]
 Resolver = Callable[[str, str], str | None]
@@ -782,7 +793,8 @@ class BogCall:
     transcript lookup through the `bog` command. `ids` are the memories it
     recalled, for a save the one it wrote; a transcript lookup recalls none.
     `argument` is the query, the id, or a lookup's subcommand and argument,
-    masked and uncut, so a reader withholds before it cuts."""
+    and `reason` why a failed call failed, in one line; both masked and
+    uncut, so a reader withholds before it cuts."""
 
     tool_use_id: str
     at: str
@@ -792,6 +804,7 @@ class BogCall:
     ids: tuple[int, ...] = ()
     pending: bool = True
     error: bool = False
+    reason: str = ""
 
 
 def _without_heredocs(command: str) -> str:
@@ -891,10 +904,53 @@ def _recalled(call: BogCall, text: str) -> tuple[int, ...]:
     return (int(asked.group()),) if printed else ()
 
 
-def _settle(call: BogCall, block: Entry) -> None:
+def _validation_errors(lines: list[str]) -> list[str]:
+    """`field: message` for each of pydantic's errors, without the input it
+    repeats; none unless the lines start with its header."""
+    if not lines or not VALIDATION_HEADER_RE.match(lines[0]):
+        return []
+    found: list[str] = []
+    field = ""
+    for line in lines[1:]:
+        if not line[0].isspace():
+            field = line.strip()
+        elif field and not line.strip().startswith(VALIDATION_LINK):
+            found.append(f"{field}: {VALIDATION_DETAIL_RE.sub('', line.strip())}")
+            field = ""
+    return found
+
+
+def failure_reason(text: str, via: str) -> str:
+    """Why a failed call failed, in one line. Through Bash, the `bog`
+    command's own error, without its prefix, or none: its last `bog: ` line
+    that is not a warning, since the CLI prints it just before it exits,
+    after any memory it printed; through MCP,
+    pydantic's errors as `field: message; ...`, else the first line that is
+    not an exit code."""
+    lines = [line for line in mask(text).splitlines() if line.strip()]
+    if via == BASH:
+        errors = [
+            line.removeprefix(CLI_ERROR_PREFIX)
+            for line in lines
+            if line.startswith(CLI_ERROR_PREFIX) and not line.startswith(CLI_WARNING_PREFIX)
+        ]
+        return masked(errors[-1].strip()) if errors else ""
+    if lines and RAN_WITH_EXIT_CODE_RE.fullmatch(lines[0].strip()):
+        lines = lines[1:]
+    if not lines:
+        return ""
+    lines[0] = TOOL_ERROR_PREFIX_RE.sub("", lines[0].strip(), count=1)
+    return masked("; ".join(_validation_errors(lines)) or lines[0])
+
+
+def _settle(call: BogCall, block: Entry, alone: bool) -> None:
+    """`alone` is false when the tool call holds other bog calls: its one
+    result cannot say which of them failed, so none gets a reason."""
     call.pending = False
     call.error = block.get("is_error") is True
-    call.ids = () if call.error else _recalled(call, result_text(block))
+    text = result_text(block)
+    call.reason = failure_reason(text, call.via) if call.error and alone else ""
+    call.ids = () if call.error else _recalled(call, text)
 
 
 class TranscriptCalls:
@@ -958,9 +1014,10 @@ class TranscriptCalls:
             if calls := _calls_in(b, at):
                 self._calls[tool_use_id] = calls
         for tool_use_id, b in tool_results(entry):
-            for call in self._calls.get(tool_use_id, ()):
+            calls = self._calls.get(tool_use_id, [])
+            for call in calls:
                 if call.pending:
-                    _settle(call, b)
+                    _settle(call, b, len(calls) == 1)
 
 
 @dataclass

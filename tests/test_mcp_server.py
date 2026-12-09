@@ -190,6 +190,19 @@ def test_save_keeps_a_given_scope_and_tags(server: MCPServer, store: Store) -> N
     assert memory is not None and memory.scope == ("everywhere",) and memory.tags == ("git",)
 
 
+def test_save_takes_one_scope_as_a_string(server: MCPServer, store: Store) -> None:
+    reply = ok(server, "save", kind="learning", title="Gasket torque", scope=REPO)
+    memory = store.get(saved_id(reply))
+    assert memory is not None and memory.scope == (REPO,)
+
+
+@pytest.mark.parametrize("scope", ["", [""]])
+def test_an_empty_scope_is_refused_as_a_string_or_in_a_list(server: MCPServer, store: Store, scope: object) -> None:
+    result = call(server, "save", kind="learning", title="x", scope=scope)
+    assert result.is_error and "scope" in text(result)
+    assert store.status().memories == 0
+
+
 def test_save_masks_credentials(server: MCPServer, store: Store) -> None:
     token = "ghp_" + "a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8"
     reply = ok(server, "save", kind="note", title="Token", body=f"export GITHUB_TOKEN={token}")

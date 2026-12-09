@@ -58,6 +58,7 @@ __all__ = ["SEARCH_LIMIT"]
 RECONCILE_EVERY_S = 2.0
 PAGE_SIZE = 50
 PATH_MAX_CHARS = 500
+REASON_MAX_CHARS = 160  # about one line of the feed
 
 AUTO, EXPLICIT, CAPTURED = "auto", "explicit", "captured"
 SAVED, EXTRACTED, SUMMARY = "saved", "extracted", "summary"
@@ -87,19 +88,21 @@ class MemoryLine:
 @dataclass(frozen=True)
 class FeedEntry:
     """A recall or a capture. `key` names it across polls; `state` is done,
-    waiting (no result yet, its transcript written lately), no-result or error.
-    `agent_type` is set on an auto-recall delivered to a subagent."""
+    waiting (no result yet, its transcript written lately), no-result or error,
+    with `reason` saying why when the result said. `agent_type` is set on an
+    auto-recall delivered to a subagent."""
 
     key: str
     at: str
     badge: str  # auto, explicit or captured
-    action: str  # session-start, prompt, tools; search, get, transcripts; saved, extracted, summary
+    action: str  # session-start, prompt, tools; search, get, transcripts, save; saved, extracted, summary
     argument: str | None
     latency_ms: int | None
     state: str
     memories: tuple[MemoryLine, ...]
     type: str = "entry"
     agent_type: str | None = None
+    reason: str | None = None
 
 
 @dataclass(frozen=True)
@@ -654,16 +657,19 @@ class Observer:
     def _explicit(self, copied: _CallCopy, resolved: dict[int, Stored]) -> FeedEntry:
         call = copied.call
         state = ERROR if call.error else (WAITING if copied.fresh else NO_RESULT) if call.pending else DONE
-        saved = call.action == SAVE
+        save = call.action == SAVE
+        # A failed save captured nothing, so it shows as the explicit call it was.
+        saved = save and not call.error
         return FeedEntry(
             f"call:{call.tool_use_id}:{copied.n}",
             _stamp(copied.at),
             CAPTURED if saved else EXPLICIT,
             SAVED if saved else call.action,
-            None if saved else self._cut(call.argument, TARGET_MAX_CHARS),
+            None if save else self._cut(call.argument, TARGET_MAX_CHARS),
             None,
             state,
             tuple(_line(i, resolved) for i in call.ids),
+            reason=self._cut(call.reason, REASON_MAX_CHARS) if call.reason else None,
         )
 
     def feed_version(self, session: str, now: datetime) -> str | None:

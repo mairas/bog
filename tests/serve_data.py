@@ -28,6 +28,19 @@ from tests.eval.builder import STEP
 from tests.eval.builder import T as Transcript
 
 MCP = "mcp__plugin_bog_bog__"
+# What the MCP server answered a save missing its title with its scope a string,
+# from before save took one scope as a string.
+VALIDATION_ERROR = (
+    "Error executing tool save: 2 validation errors for saveArguments\n"
+    "title\n"
+    "  Field required [type=missing, input_value={'kind': 'decision'}, input_type=dict]\n"
+    "    For further information visit https://errors.pydantic.dev/2.14/v/missing\n"
+    "scope\n"
+    "  Input should be a valid list [type=list_type, input_value='repo:example/harbor-api', input_type=str]\n"
+    "    For further information visit https://errors.pydantic.dev/2.14/v/list_type\n"
+)
+# Longer than the feed's cap, with no break to wrap at.
+LONG_PATH = "/work/example/harbor-api/" + "-".join(["tide-table-cache-shard"] * 12) + ".sqlite"
 
 HARBOR = "7f3c2a91-4b1d-4e0a-9c55-0d2f6a8b1c01"
 CHART = "3b9e0c77-8a2f-4c61-b0d4-5e7f9a1b2c02"
@@ -318,11 +331,15 @@ def _harbor(root: Path, projects: Path, now: datetime, m: dict[str, Memory]) -> 
     run.text("Fetched in tides/client.py.")
     _end_run(run, path, explore_start + timedelta(minutes=2))
 
+    _at(s, now - timedelta(hours=4, minutes=15))
+    s.result(s.call(MCP + "save", kind="decision", scope="repo:example/harbor-api"), VALIDATION_ERROR, is_error=True)
     _at(s, now - timedelta(hours=4, minutes=14))
     s.result(
         s.call(MCP + "save", kind="decision", title="Invalidate"),
         [{"type": "text", "text": f"bog:{m['saved'].id} saved"}],
     )
+    _at(s, now - timedelta(hours=4, minutes=12))
+    s.result(s.call(MCP + "search", query="tide table path"), f"index unreadable: {LONG_PATH}", is_error=True)
     _at(s, now - timedelta(hours=4, minutes=10))
     tid = s.call(MCP + "get", id=str(m["tide_int"].id))
     s.result(tid, _get_result(m["tide_int"], now, m["tide_text"].id))
@@ -343,6 +360,7 @@ def _harbor(root: Path, projects: Path, now: datetime, m: dict[str, Memory]) -> 
     run.result(tid, _search_result([m["paging"], ghost], now))
     tid = run.call(MCP + "get", id=str(m["paging"].id))
     run.result(tid, _get_result(m["paging"], now, None))
+    run.result(run.call(MCP + "get", id="77777"), "Error executing tool get: no memory bog:77777", is_error=True)
     _end_run(run, path, recall_start + timedelta(seconds=50))
 
     review_start = now - timedelta(hours=3, minutes=52)

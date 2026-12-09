@@ -68,6 +68,7 @@ aside.sessions{border-right:1px solid var(--rule);display:grid;grid-template-row
 .body{grid-column:2/-1;margin:6px 0 4px;padding:8px 10px;background:var(--pane);border-left:2px solid var(--rule);white-space:pre-wrap;cursor:text}
 .none{color:var(--mute);font-style:italic}
 p.none{margin:4px 0 0}
+p.none.fail{color:var(--ink);font-style:normal;overflow-wrap:anywhere}
 .msg{padding:40px 24px;color:var(--mute);max-width:520px}
 .msg strong{color:var(--ink);display:block;font-size:15px;margin-bottom:4px}
 .msg .mono{overflow-wrap:anywhere}

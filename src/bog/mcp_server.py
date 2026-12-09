@@ -94,17 +94,17 @@ def build(root: Path, directory: Path, clock: Callable[[], datetime] = lambda: d
         summary: str = "",
         body: str = "",
         status: str = "",
-        scope: list[str] | None = None,
+        scope: list[str] | str | None = None,
         tags: list[str] | None = None,
         supersedes: int | str | None = None,
     ) -> str:
         """Save a memory: a lesson (learning), a decision, a preference, a checkpoint of unfinished work
-        (status open or done) or a note. The summary is the one line later sessions see. A scope is
-        repo:<owner>/<name>, dir:~/<path>, umbrella:<name>, lang:<name>, tool:<name> or everywhere. With
-        `supersedes` set to a memory's id, the save replaces the current version of that memory and keeps
-        its scope unless one is given; without it, the save is a new memory with the session's scope unless
-        one is given. Returns the new memory's id."""
-        given = None if scope is None else tuple(scope)
+        (status open or done) or a note. The summary is the one line later sessions see. `scope` is a list
+        of scopes or one scope; a scope is repo:<owner>/<name>, dir:~/<path>, umbrella:<name>, lang:<name>,
+        tool:<name> or everywhere. With `supersedes` set to a memory's id, the save replaces the current
+        version of that memory and keeps its scope unless one is given; without it, the save is a new memory
+        with the session's scope unless one is given. Returns the new memory's id."""
+        given = None if scope is None else (scope,) if isinstance(scope, str) else tuple(scope)
         target = None if supersedes is None else memory_id(supersedes)
         with warnings.catch_warnings(record=True) as caught, store() as s:
             warnings.simplefilter("always", StoreWarning)
