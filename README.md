@@ -95,12 +95,12 @@ extract = "haiku"
 paths = ["~/work/acme"]
 owners = ["acme-corp"]
 
-# Background recall. The defaults come from the evaluation harness's replay of recorded sessions.
+# Background recall. The search and budget defaults come from the evaluation harness's replay of recorded sessions.
 [recall]
 mode = "worker"        # worker: a background worker per prompt; sync: model-free, in the prompt hook
 queries = true         # the worker's queries call
 pick = true            # the worker's pick call
-requery_every = 3      # recall again every N tool batches in a turn; unset (the default): never
+requery_every = 3      # recall again every N tool batches in a turn, the default; 0: never
 requery_max = 2        # at most this many re-queries per turn
 cap = 5                # memories per injection
 budget_tokens = 500    # injected tokens per turn

@@ -341,7 +341,8 @@ def test_a_resumed_session_rebuilds_its_ledger_from_the_transcript(env: Env) -> 
     assert env.hook("SessionStart", env.payload("SessionStart", source="resume")) is None
 
 
-def test_without_n_no_requery_runs(env: Env, spawned: list[list[str]]) -> None:
+def test_with_n_zero_no_requery_runs(env: Env, spawned: list[list[str]]) -> None:
+    env.config("[recall]\nrequery_every = 0\n")
     env.hook("UserPromptSubmit", env.payload("UserPromptSubmit", prompt_id="p-1", prompt="gasket"))
     for _ in range(100):
         env.hook("PostToolBatch", env.payload("PostToolBatch", prompt_id="p-1"))

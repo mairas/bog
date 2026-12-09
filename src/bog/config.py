@@ -19,7 +19,7 @@ of the wrong shape, is refused with the file and the key named.
     mode = "worker"                   # worker or sync
     queries = true                    # the queries call
     pick = true                       # the pick call
-    requery_every = 3                 # tool batches; unset: no mid-turn re-query
+    requery_every = 3                 # tool batches; 0: no mid-turn re-query
     requery_max = 2                   # mid-turn re-queries per turn
     cap = 5                           # memories per injection
     budget_tokens = 500               # injected tokens per turn
@@ -69,6 +69,7 @@ DEFAULT_RECALL_MODEL = "haiku"
 DEFAULT_RECALL_MODE: RecallMode = "worker"
 DEFAULT_QUERIES = True
 DEFAULT_PICK = True
+DEFAULT_REQUERY_EVERY = 3
 DEFAULT_REQUERY_MAX = 2
 DEFAULT_CAP = 5
 DEFAULT_BUDGET_TOKENS = 500
@@ -100,7 +101,8 @@ class Recall:
     mode: RecallMode = DEFAULT_RECALL_MODE
     queries: bool = DEFAULT_QUERIES
     pick: bool = DEFAULT_PICK
-    requery_every: int | None = None
+    # None is off, which the file spells 0: TOML has no null.
+    requery_every: int | None = DEFAULT_REQUERY_EVERY
     requery_max: int = DEFAULT_REQUERY_MAX
     cap: int = DEFAULT_CAP
     budget_tokens: int = DEFAULT_BUDGET_TOKENS
@@ -291,18 +293,26 @@ def _recall(value: object) -> Recall:
         not isinstance(floor, (int, float)) or isinstance(floor, bool) or not math.isfinite(floor)
     ):
         raise ConfigError("recall.floor must be a number")
-    every = table.get("requery_every")
+    every = table.get("requery_every", default.requery_every)
     return Recall(
         mode=mode,
         queries=flags["queries"],
         pick=flags["pick"],
-        requery_every=None if every is None else _positive_int(every, "recall.requery_every"),
+        requery_every=_requery_every(every),
         requery_max=_positive_int(table.get("requery_max", default.requery_max), "recall.requery_max"),
         cap=_positive_int(table.get("cap", default.cap), "recall.cap"),
         budget_tokens=_positive_int(table.get("budget_tokens", default.budget_tokens), "recall.budget_tokens"),
         floor=None if floor is None else float(floor),
         subagents=_strings(table.get("subagents", list(default.subagents)), "recall.subagents"),
     )
+
+
+def _requery_every(value: object) -> int | None:
+    if value is None or (value == 0 and isinstance(value, int) and not isinstance(value, bool)):
+        return None
+    if not isinstance(value, int) or isinstance(value, bool) or value < 1:
+        raise ConfigError("recall.requery_every must be a positive integer, or 0 for off")
+    return value
 
 
 def _sweep(value: object) -> Sweep:

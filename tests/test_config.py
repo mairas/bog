@@ -65,7 +65,7 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
         mode="worker",
         queries=True,
         pick=True,
-        requery_every=None,
+        requery_every=3,
         requery_max=2,
         cap=5,
         budget_tokens=500,
@@ -80,6 +80,10 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
 
 def test_live_capture_can_be_turned_off(work: Path) -> None:
     assert load(write(work, "[extract]\nlive = false\n")).extract == Extract(live=False)
+
+
+def test_mid_turn_requery_can_be_turned_off(work: Path) -> None:
+    assert load(write(work, "[recall]\nrequery_every = 0\n")).recall == Recall(requery_every=None)
 
 
 def test_subagent_recall_can_be_turned_off(work: Path) -> None:
@@ -185,7 +189,9 @@ def test_a_single_quoted_pattern_keeps_its_backslashes(work: Path) -> None:
         ("[recall]\ncap = 0\n", "recall.cap must be a positive integer"),
         ('[recall]\ncap = "5"\n', "recall.cap must be a positive integer"),
         ("[recall]\ncap = true\n", "recall.cap must be a positive integer"),
-        ("[recall]\nrequery_every = -1\n", "recall.requery_every must be a positive integer"),
+        ("[recall]\nrequery_every = -1\n", "recall.requery_every must be a positive integer, or 0 for off"),
+        ("[recall]\nrequery_every = false\n", "recall.requery_every must be a positive integer, or 0 for off"),
+        ("[recall]\nrequery_every = 0.0\n", "recall.requery_every must be a positive integer, or 0 for off"),
         ('[recall]\nfloor = "low"\n', "recall.floor must be a number"),
         ("[recall]\nfloor = nan\n", "recall.floor must be a number"),
         ("[recall]\nfloor = -inf\n", "recall.floor must be a number"),

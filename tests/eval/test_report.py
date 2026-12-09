@@ -353,7 +353,7 @@ def test_calls_per_turn_count_only_the_runs_the_turn_started(work: Path, store: 
     s.tool("Bash", "ok", command="ls")
     session = r.load_session(s.write(work / "s1.jsonl"))
     adapter = Adapter(store)
-    worker = Recall(mode="worker", queries=True, pick=False, cap=5, budget_tokens=500)
+    worker = Recall(mode="worker", queries=True, pick=False, cap=5, budget_tokens=500, requery_every=None)
     unlanded = 25.0  # seconds: past the turn's one batch, before the next prompt
     claude_stub.queue(json.dumps({"queries": ["pump gasket"]}), json.dumps({"queries": ["what next"]}))
     replaying = inj.Replay(

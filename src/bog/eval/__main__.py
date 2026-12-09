@@ -375,7 +375,8 @@ def parser() -> argparse.ArgumentParser:
     inject.add_argument("--floor", type=_floor, default=defaults.floor)
     inject.add_argument("--cap", type=positive_int, default=defaults.cap)
     inject.add_argument("--budget-tokens", type=positive_int, default=defaults.budget_tokens)
-    inject.add_argument("--requery-every", type=positive_int, default=defaults.requery_every)
+    # Off unless asked for, so replays stay comparable with runs made before re-query was the default.
+    inject.add_argument("--requery-every", type=positive_int, default=None)
     inject.add_argument("--requery-max", type=positive_int, default=defaults.requery_max)
     inject.add_argument("--no-session-start", action="store_true", help="leave the SessionStart arm out")
     inject.add_argument("--half", choices=HALVES, default=r.TUNING)
