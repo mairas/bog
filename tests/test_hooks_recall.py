@@ -101,7 +101,12 @@ def env(work: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Env]:
     cwd = work / "project"
     cwd.mkdir()
     yield Env(work / "bog", work, cwd, monkeypatch)
-    for path in (work / "bog" / "state" / "sessions").glob(f"*/{spawn.WORKERS_DIR}/*"):
+    sessions = work / "bog" / "state" / "sessions"
+    workers = [
+        *sessions.glob(f"*/{spawn.WORKERS_DIR}/*"),
+        *sessions.glob(f"*/{hooks.AGENTS_DIR}/*/{spawn.WORKERS_DIR}/*"),
+    ]
+    for path in workers:
         if path.name.isdigit():
             with contextlib.suppress(ProcessLookupError, PermissionError):
                 os.killpg(int(path.name), signal.SIGKILL)
@@ -663,6 +668,19 @@ def test_an_unlisted_subagents_batch_does_nothing_and_leaves_the_inbox(
     assert starts == [] and not (env.directory() / hooks.AGENTS_DIR).exists()
     assert len(inbox.ready(env.directory())) == 1
     assert ids_in(context(env.hook("PostToolBatch", env.payload("PostToolBatch", prompt_id="p-1")))) == {gasket.id}
+
+
+def test_a_listed_subagents_worker_runs_and_a_later_batch_delivers(env: Env, claude_stub: StubClaude) -> None:
+    gasket = env.save("Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    env.save("Log rotation", "Rotate the logs weekly")
+    env.config('[recall]\nsubagents = ["general-purpose"]\npick = false\n')
+    env.hook("UserPromptSubmit", env.payload("UserPromptSubmit", prompt_id="p-1", prompt=""))
+    give_task(env, "Check how tight the pump gasket must be.")
+    claude_stub.queue('{"queries": ["pump gasket torque"]}')
+    assert sub_batch(env) is None
+    wait_for(lambda: workers_done(agent_dir(env)), "the subagent's worker")
+    assert not (agent_dir(env) / hooks.REQUEST_FILE).exists()
+    assert ids_in(context(sub_batch(env))) == {gasket.id}
 
 
 def test_an_unlisted_subagents_batch_reads_no_config(env: Env, starts: list[Start]) -> None:

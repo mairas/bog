@@ -8,8 +8,8 @@ from pathlib import Path
 
 import pytest
 
-from bog import failures, inbox, ledger, recall_worker, spawn
-from bog.hooks import REQUEST_FILE
+from bog import failures, inbox, ledger, recall, recall_worker, spawn
+from bog.hooks import REQUEST_FILE, agent_dir
 from bog.spawn import WORKERS_DIR
 from bog.state import LOG_DIR, session_dir, write_json
 from bog.store.files import Memory
@@ -239,3 +239,149 @@ def test_recent_from_entries_drops_the_prompts_own_turn_unless_requerying() -> N
     entries = [prompt_entry("first"), reply_entry("done"), prompt_entry("second"), reply_entry("working")]
     assert recall_worker.recent(entries, "second", requery=False) == ["## User\nfirst\n\n## Assistant\ndone"]
     assert len(recall_worker.recent(entries, "second", requery=True)) == 2
+
+
+# --- a subagent's run -----------------------------------------------------------
+
+AGENT = "a1f2e3d4c5b6a7980"
+TASK = "Implement the pump driver's torque limit."
+
+
+def setup_agent(
+    root: Path, work: Path, task: str, *later: dict[str, object], agent: str = AGENT, register: bool = True
+) -> Path:
+    directory = agent_dir(root, SESSION, AGENT)
+    transcript = work / SESSION / "subagents" / f"agent-{AGENT}.jsonl"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    transcript.write_text("".join(json.dumps(e) + "\n" for e in (prompt_entry(task), *later)))
+    cwd = work / "project"
+    cwd.mkdir(exist_ok=True)
+    request = {"agent_id": agent, "prompt": task, "cwd": str(cwd), "transcript_path": str(transcript)}
+    write_json(directory / REQUEST_FILE, request)
+    (root / "config.toml").write_text("[recall]\npick = false\n")
+    if register:
+        (directory / WORKERS_DIR).mkdir(parents=True, exist_ok=True)
+        (directory / WORKERS_DIR / str(os.getpid())).write_text(AGENT)
+    return directory
+
+
+def test_a_subagent_worker_writes_to_the_agents_inbox_through_both_calls(
+    root: Path, work: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    gasket = save(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    save(root, now, "Log rotation", "Rotate the logs weekly")
+    directory = setup_agent(root, work, TASK, reply_entry("Reading the driver first."))
+    (root / "config.toml").write_text("[recall]\npick = true\n")
+    claude_stub.queue('{"queries": ["pump gasket torque"]}', json.dumps({"ids": [gasket.id]}))
+    recall_worker.run_agent(root, SESSION, AGENT, now)
+    [item] = items(directory)
+    assert item.prompt_id == AGENT and [i for i, _ in item.memories] == [gasket.id]
+    assert items(session_dir(root, SESSION)) == [], "nothing in the parent's inbox"
+    queries, _ = claude_stub.calls()
+    stdin = str(queries["stdin"])
+    assert TASK in stdin and "Reading the driver first." not in stdin, "the task alone is the query"
+
+
+def test_a_subagent_is_offered_what_the_parent_saved_since_its_context_started(
+    root: Path, work: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    with Store(root) as store:
+        source = {"type": "explicit", "session": SESSION}
+        draft = Draft(
+            "learning", "Pump gasket torque", "Torque the pump gasket to 12 Nm", scope=("everywhere",), source=source
+        )
+        mine = store.save(draft, now - timedelta(minutes=5))
+    ledger.save(session_dir(root, SESSION), ledger.Ledger(context_started=(now - timedelta(hours=1)).isoformat()))
+    directory = setup_agent(root, work, "pump gasket torque")
+    claude_stub.queue('{"queries": ["pump gasket torque"]}')
+    recall_worker.run_agent(root, SESSION, AGENT, now)
+    [item] = items(directory)
+    assert [i for i, _ in item.memories] == [mine.id]
+
+
+@pytest.mark.parametrize(
+    ("agent", "register"), [("a0b1c2d3e4f5a6b7c", True), (AGENT, False)], ids=["tag", "unregistered"]
+)
+def test_a_subagent_worker_for_another_run_or_cancelled_writes_nothing(
+    root: Path, work: Path, now: datetime, claude_stub: StubClaude, agent: str, register: bool
+) -> None:
+    save(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    directory = setup_agent(root, work, "pump gasket", agent=agent, register=register)
+    claude_stub.queue('{"queries": ["pump gasket"]}')
+    recall_worker.run_agent(root, SESSION, AGENT, now)
+    assert items(directory) == []
+    assert not (directory / REQUEST_FILE).exists()
+
+
+def test_a_subagent_worker_removes_its_request_once_read(
+    root: Path, work: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    directory = setup_agent(root, work, TASK)
+    claude_stub.queue('{"queries": ["pump driver"]}')
+    recall_worker.run_agent(root, SESSION, AGENT, now)
+    assert not (directory / REQUEST_FILE).exists()
+
+
+def test_a_long_task_keeps_its_start_and_its_end(
+    root: Path, work: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    task = "Shared preamble. " + "Rules for every implementer. " * 400 + "Your unit: the pump driver."
+    assert len(task) > recall.PROMPT_CHARS
+    setup_agent(root, work, task)
+    claude_stub.queue('{"queries": ["pump driver"]}')
+    recall_worker.run_agent(root, SESSION, AGENT, now)
+    stdin = str(claude_stub.calls()[0]["stdin"])
+    assert "Shared preamble." in stdin and "Your unit: the pump driver." in stdin
+
+
+def test_a_paused_subagent_worker_makes_no_call(root: Path, work: Path, now: datetime, claude_stub: StubClaude) -> None:
+    directory = setup_agent(root, work, TASK)
+    failures.pause(root, now, "quota")
+    claude_stub.queue('{"queries": ["pump driver"]}')
+    recall_worker.run_agent(root, SESSION, AGENT, now)
+    assert claude_stub.calls() == [] and items(directory) == []
+
+
+def test_a_subagent_failure_is_its_own_and_leaves_the_parents_alone(
+    root: Path, work: Path, now: datetime, claude_stub: StubClaude
+) -> None:
+    save(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    failures.record(root, "recall", "turn", "bad request", now)
+    setup_agent(root, work, "pump gasket")
+    claude_stub.queue({"result": "bad request", "is_error": True, "exit": 1, "extra": {"api_error_status": 400}})
+    recall_worker.run_agent(root, SESSION, AGENT, now)
+    assert sorted((f.job, f.unit) for f in failures.outstanding(root)) == [("recall", "subagent"), ("recall", "turn")]
+    setup_agent(root, work, "pump gasket")
+    claude_stub.queue('{"queries": ["pump gasket"]}')
+    recall_worker.run_agent(root, SESSION, AGENT, now)
+    assert [(f.job, f.unit) for f in failures.outstanding(root)] == [("recall", "turn")], (
+        "a subagent success ends only its own"
+    )
+
+
+def test_a_subagent_abort_pauses_every_worker(root: Path, work: Path, now: datetime, claude_stub: StubClaude) -> None:
+    save(root, now, "Pump gasket torque", "Torque the pump gasket to 12 Nm")
+    setup_agent(root, work, "pump gasket")
+    claude_stub.queue(QUOTA_REPLY)
+    recall_worker.run_agent(root, SESSION, AGENT, now)
+    assert [(f.job, f.unit) for f in failures.outstanding(root)] == [("recall", "subagent")]
+    assert failures.paused_until(root, now) is not None
+
+
+def test_main_for_a_subagent_records_an_error_under_its_unit_and_unregisters(root: Path, work: Path) -> None:
+    directory = setup_agent(root, work, TASK)
+    (root / "config.toml").write_text("not = [valid")
+    assert recall_worker.main(["--root", str(root), "--session", SESSION, "--agent", AGENT]) == 1
+    [failure] = failures.outstanding(root)
+    assert (failure.unit, failure.detail.split(":")[0]) == ("subagent", "worker error")
+    assert not (directory / WORKERS_DIR / str(os.getpid())).exists()
+
+
+@pytest.mark.parametrize(
+    "args",
+    [[], ["--prompt-id", PROMPT, "--agent", AGENT], ["--agent", "../x"]],
+    ids=["neither", "both", "unsafe"],
+)
+def test_main_needs_a_prompt_or_a_safe_agent_but_not_both(root: Path, args: list[str]) -> None:
+    assert recall_worker.main(["--root", str(root), "--session", SESSION, *args]) == 1
+    assert not root.exists()
