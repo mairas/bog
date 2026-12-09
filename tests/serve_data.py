@@ -4,8 +4,10 @@ entries and subagent runs, one of them given an auto-recall, one where bog deliv
 not active, one with hundreds of subagent runs, one whose transcript is gone
 and whose subagent delivery has no run, a summary, a superseded, a retired and a missing memory, and enough sessions
 for "Show older". A sessions directory holds a Claude Code instance busy in
-one session and one idle in another; from the command line both name pid 1,
-which is always alive, with its start time, so they count as running.
+one session and idle ones in two others, the running session among them; the
+session where bog delivered nothing was active minutes ago but has none, so it
+is closed. From the command line every instance names pid 1, which is always
+alive, with its start time, so they count as running.
 
 Times are relative to the moment it runs, so the running session shows Live
 and its pending search "waiting for result" for five minutes after a build:
@@ -75,6 +77,7 @@ def build(directory: Path, now: datetime, process: tuple[int, str] = (INSTANCE_P
     sessions.mkdir()
     _instance(sessions, process, 1, PCB, "/work/example/pcb-notes", "idle")
     _instance(sessions, process, 2, SIGNAL, "/work/example/signal-dash", "busy")
+    _instance(sessions, process, 3, HARBOR, "/work/example/harbor-api", "idle")
     m = _memories(root, now)
     _harbor(root, projects, now, m)
     _chart(root, projects, now)

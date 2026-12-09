@@ -621,7 +621,10 @@ def test_the_synthetic_data_reaches_every_state_of_the_page(work: Path) -> None:
     labels = {row.session: row.label for row in page.rows}
     assert labels[serve_data.CHART] == "nothing-delivered" and labels[serve_data.PCB] == "not-active"
     live = {row.session: row.running for row in page.rows if row.running}
-    assert live == {serve_data.PCB: "idle", serve_data.SIGNAL: "busy"}
+    assert live == {serve_data.HARBOR: "idle", serve_data.PCB: "idle", serve_data.SIGNAL: "busy"}
+    assert page.sees_instances
+    chart = next(row for row in page.rows if row.session == serve_data.CHART)
+    assert NOW - datetime.fromisoformat(chart.last_active) < timedelta(minutes=5)
 
     harbor = o.feed(serve_data.HARBOR, NOW)
     assert harbor is not None
