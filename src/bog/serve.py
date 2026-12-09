@@ -297,11 +297,18 @@ def redirect_file(directory: Path, url: str) -> Path:
     return path
 
 
-def run(root: Path, projects: Path, port: int, browser: bool, opener: Callable[[str], bool] = webbrowser.open) -> int:
+def run(
+    root: Path,
+    projects: Path,
+    port: int,
+    browser: bool,
+    opener: Callable[[str], bool] = webbrowser.open,
+    sessions: Path | None = None,
+) -> int:
     """Serves until Ctrl-C. A port in use is an error, not a fallback: a tab
     left open across a restart then reaches this server, and the token never
-    reaches whatever holds the port."""
-    observer = observe.load(root, projects)
+    reaches whatever holds the port. Without `sessions` no session shows as running."""
+    observer = observe.load(root, projects, sessions)
     token = secrets.token_urlsafe(32)
     try:
         server = Server(observer, token, port)

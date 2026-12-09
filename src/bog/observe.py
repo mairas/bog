@@ -30,7 +30,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import cast
 
-from bog import transcripts
+from bog import running, transcripts
 from bog.injection_log import INJECTION_LOG
 from bog.mask import withhold
 from bog.state import LOG_DIR
@@ -136,6 +136,7 @@ class Header:
     auto_subagent_runs: int  # of the runs, those delivered to a subagent
     auto_delivered: int
     transcript: bool  # False: explicit recalls, saves and runs are not known
+    running: str | None  # busy or idle while a Claude Code instance holds the session
 
 
 @dataclass(frozen=True)
@@ -168,6 +169,7 @@ class SessionRow:
     transcript: bool
     counts: Counts | None
     label: str | None
+    running: str | None  # busy or idle while a Claude Code instance holds the session
 
 
 class ProjectsUnreadable(Exception):
@@ -402,9 +404,13 @@ class Observer:
         never_store: Iterable[re.Pattern[str]] = (),
         *,
         monotonic: Callable[[], float] = time.monotonic,
+        sessions: Path | None = None,
+        starts: running.Starts = running.process_starts,
     ) -> None:
         self.root = root
         self.projects = projects
+        self._sessions = sessions  # None: no instance is looked for
+        self._starts = starts
         self.shown_projects = _home_shortened(projects)
         self.never_store = tuple(never_store)
         self._monotonic = monotonic
@@ -426,6 +432,9 @@ class Observer:
         self._captured_counts: tuple[Version, dict[str, int]] | None = None
         self._counter = _Worker()
         self._refresher = _Worker()
+        self._running: dict[str, str] = {}
+        self._running_at: float | None = None
+        self._running_lock = threading.Lock()
 
     def settle(self) -> None:
         """Wait for the background counts and store refresh queued so far."""
@@ -441,15 +450,16 @@ class Observer:
         listing = self._list(fresh=True)
         log = self._read_log()
         captured = self._captured_by_session()
+        live = self._instances()
         rows: list[tuple[float, SessionRow]] = []
         folded = query.strip().casefold()
         for listed in listing.values():
             if not folded or listed.name.matches(folded):
-                rows.append((listed.mtime_ns / 1e9, self._row(listed, log, captured)))
+                rows.append((listed.mtime_ns / 1e9, self._row(listed, log, captured, live)))
         if not folded:
             for session, lines in log.by_session.items():
                 if session not in self._top_level:
-                    rows.append((lines[-1].at.timestamp(), self._log_row(session, lines, captured)))
+                    rows.append((lines[-1].at.timestamp(), self._log_row(session, lines, captured, live)))
         rows.sort(key=lambda r: (r[0], r[1].session), reverse=True)
         page = tuple(row for _, row in rows[offset : offset + limit])
         for row in page:
@@ -461,9 +471,10 @@ class Observer:
         listing = self._list(fresh=True)
         newest = max((listed.mtime_ns for listed in listing.values()), default=0)
         log_size = self._read_log_size()
-        return _digest(newest, len(listing), log_size, self._store_version(), _minute(now), self._counted)
+        live = sorted(self._instances().items())
+        return _digest(newest, len(listing), log_size, self._store_version(), _minute(now), self._counted, live)
 
-    def _row(self, listed: _Listed, log: _LogSnapshot, captured: dict[str, int]) -> SessionRow:
+    def _row(self, listed: _Listed, log: _LogSnapshot, captured: dict[str, int], live: dict[str, str]) -> SessionRow:
         name = listed.name
         lines = log.by_session.get(listed.session, [])
         parsed = self._parsed.get(listed.session)
@@ -484,9 +495,12 @@ class Observer:
             True,
             counts,
             _label(lines, counts, name.started, log.first_empty),
+            live.get(listed.session),
         )
 
-    def _log_row(self, session: str, lines: list[_LogLine], captured: dict[str, int]) -> SessionRow:
+    def _log_row(
+        self, session: str, lines: list[_LogLine], captured: dict[str, int], live: dict[str, str]
+    ) -> SessionRow:
         counts = Counts(sum(1 for line in lines if line.ids), captured.get(session, 0), 0)
         return SessionRow(
             session,
@@ -499,6 +513,7 @@ class Observer:
             False,
             counts,
             _label(lines, counts, lines[0].at, None),
+            live.get(session),
         )
 
     def _list(self, fresh: bool) -> dict[str, _Listed]:
@@ -688,16 +703,19 @@ class Observer:
                 except OSError:
                     continue
                 files.append((path.name, stat.st_size, stat.st_mtime_ns))
-        return _digest(session, files, log_size, self._store_version(), _minute(now))
+        return _digest(session, files, log_size, self._store_version(), _minute(now), self._instances().get(session))
 
     def _header(
         self, session: str, listed: _Listed | None, lines: list[_LogLine], snapshot: _Snapshot | None
     ) -> Header:
         delivered = sum(1 for line in lines if line.ids)
         in_subagents = sum(1 for line in lines if line.agent is not None)
+        live = self._instances().get(session)
         if listed is None:
             first, last = (_stamp(lines[0].at), _stamp(lines[-1].at)) if lines else (None, None)
-            return Header(session, None, None, None, None, first, last, len(lines), in_subagents, delivered, False)
+            return Header(
+                session, None, None, None, None, first, last, len(lines), in_subagents, delivered, False, live
+            )
         name = listed.name
         written = snapshot.written_at if snapshot is not None and snapshot.written_at else _from_ns(listed.mtime_ns)
         return Header(
@@ -712,6 +730,7 @@ class Observer:
             in_subagents,
             delivered,
             snapshot is not None,
+            live,
         )
 
     def _find(self, session: str) -> _Listed | None:
@@ -723,6 +742,18 @@ class Observer:
             return self._list(fresh=False).get(session)
         except ProjectsUnreadable:  # the list reports it; a feed from the log alone still shows
             return None
+
+    def _instances(self) -> dict[str, str]:
+        """The sessions a Claude Code instance runs, read again at most every
+        `RECONCILE_EVERY_S`, so a list or feed poll and its version share one `ps`."""
+        if self._sessions is None:
+            return {}
+        with self._running_lock:
+            at = self._monotonic()
+            if self._running_at is None or at - self._running_at >= RECONCILE_EVERY_S:
+                self._running = running.running(self._sessions, self._starts)
+                self._running_at = at
+            return self._running
 
     # --- memories
 
@@ -897,11 +928,11 @@ class _LogSnapshot:
 # --- helpers ------------------------------------------------------------------------------
 
 
-def load(root: Path, projects: Path) -> Observer:
+def load(root: Path, projects: Path, sessions: Path | None = None) -> Observer:
     """An observer with the user's never-store patterns, from the config under the root."""
     from bog import config
 
-    return Observer(root, projects, config.load(root / config.CONFIG_FILE).never_store)
+    return Observer(root, projects, config.load(root / config.CONFIG_FILE).never_store, sessions=sessions)
 
 
 def _home_shortened(path: Path) -> str:
