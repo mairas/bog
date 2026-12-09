@@ -773,6 +773,46 @@ def test_running_state_changes_both_versions_once_it_is_read_again(root: Path, p
     assert o.feed_version(SESSION_A, NOW) != idle_feed
 
 
+def test_a_page_and_a_header_say_whether_any_instance_is_seen(root: Path, projects: Path, instances: Path) -> None:
+    write(projects, prompted(SESSION_A), NOW - timedelta(minutes=1))
+    write(projects, prompted(SESSION_B), NOW - timedelta(hours=1))
+    instance(instances, 102, session=SESSION_B, status="idle")
+    o = observer(root, projects, sessions=instances, processes=Processes({102: STARTED}))
+    page = o.sessions(NOW)
+    assert page.sees_instances
+    assert {row.session: row.running for row in page.rows} == {SESSION_A: None, SESSION_B: "idle"}
+    feed = o.feed(SESSION_A, NOW)
+    assert feed is not None and feed.header.sees_instances and feed.header.running is None
+
+
+@pytest.mark.parametrize("state", ["no directory", "empty", "invalid", "stale"])
+def test_without_a_running_instance_none_is_seen(root: Path, projects: Path, instances: Path, state: str) -> None:
+    write(projects, prompted(SESSION_A), NOW - timedelta(minutes=1))
+    if state == "invalid":
+        instance(instances, 101, session=SESSION_A, procStart=None)
+    if state == "stale":
+        instance(instances, 101, session=SESSION_A)
+    o = observer(root, projects, sessions=None if state == "no directory" else instances, processes=Processes({}))
+    assert not o.sessions(NOW).sees_instances
+    feed = o.feed(SESSION_A, NOW)
+    assert feed is not None and not feed.header.sees_instances
+
+
+def test_another_session_s_instance_changes_a_feed_s_version(root: Path, projects: Path, instances: Path) -> None:
+    write(projects, prompted(SESSION_A), NOW - timedelta(minutes=1))
+    write(projects, prompted(SESSION_B), NOW - timedelta(hours=1))
+    clock = Clock()
+    o = observer(root, projects, clock=clock, sessions=instances, processes=Processes({102: STARTED}))
+    unseen = o.feed_version(SESSION_A, NOW)
+    instance(instances, 102, session=SESSION_B)
+    clock.at += observe.RECONCILE_EVERY_S
+    seen = o.feed_version(SESSION_A, NOW)
+    assert seen != unseen
+    (instances / "102.json").unlink()
+    clock.at += observe.RECONCILE_EVERY_S
+    assert o.feed_version(SESSION_A, NOW) == unseen
+
+
 def test_the_process_table_is_read_at_most_once_per_interval(root: Path, projects: Path, instances: Path) -> None:
     write(projects, prompted(SESSION_A), NOW)
     instance(instances, 101, session=SESSION_A)

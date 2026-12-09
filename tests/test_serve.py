@@ -523,7 +523,7 @@ def test_bog_serve_hands_its_sessions_directory_to_the_observer(monkeypatch: pyt
     assert seen == [work / "sessions"]
 
 
-def test_the_list_and_the_feed_say_whether_an_instance_runs_the_session(work: Path) -> None:
+def test_the_list_and_the_feed_say_whether_instances_run_and_are_seen(work: Path) -> None:
     root, projects, instances = work / "bog", work / "projects", work / "sessions"
     projects.mkdir()
     instances.mkdir()
@@ -537,6 +537,8 @@ def test_the_list_and_the_feed_say_whether_an_instance_runs_the_session(work: Pa
         fed = json.loads(r.request(f"/api/sessions/{SESSION_A}").body)
     assert dig(listed, "rows", 0, "running") == "busy"
     assert dig(fed, "header", "running") == "busy"
+    assert dig(listed, "sees_instances") is True
+    assert dig(fed, "header", "sees_instances") is True
 
 
 def test_the_browser_opens_through_a_private_redirect_file_and_ctrl_c_stops_the_server(
