@@ -597,7 +597,14 @@ def test_the_synthetic_data_reaches_every_state_of_the_page(work: Path) -> None:
     assert {m.status for e in entries for m in e.memories} == {"current", "superseded", "retired", "missing"}
     runs = [item for item in harbor.items if isinstance(item, observe.RunView)]
     assert [r.running for r in runs if not r.entries] == [False, False, True]
+    [given] = [r for r in runs if any(e.badge == "auto" for e in r.entries)]
+    assert [(e.badge, e.action) for e in given.entries] == [
+        ("explicit", "search"),
+        ("auto", "tools"),
+        ("explicit", "get"),
+    ]
     assert harbor.header.auto_runs > harbor.header.auto_delivered > 0
+    assert harbor.header.auto_subagent_runs == 1
 
     signal_feed = o.feed(serve_data.SIGNAL, NOW)
     assert signal_feed is not None
@@ -607,3 +614,5 @@ def test_the_synthetic_data_reaches_every_state_of_the_page(work: Path) -> None:
     assert notes is not None and ("captured", "summary") in {(e.badge, e.action) for e in entries_of(notes)}
     gone = o.feed(serve_data.GONE, NOW)
     assert gone is not None and not gone.header.transcript
+    orphans = [i for i in gone.items if isinstance(i, observe.FeedEntry) and i.agent_type]
+    assert [(e.action, e.agent_type) for e in orphans] == [("tools", "general-purpose")]

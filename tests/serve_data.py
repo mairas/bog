@@ -1,8 +1,8 @@
 """A synthetic root and projects directory for `bog serve` that reach every
 state of its page: a running session with auto, explicit and captured
-entries and subagent runs, one where bog delivered nothing, one where bog was
-not active, one with hundreds of subagent runs, one whose transcript is gone,
-a summary, a superseded, a retired and a missing memory, and enough sessions
+entries and subagent runs, one of them given an auto-recall, one where bog delivered nothing, one where bog was
+not active, one with hundreds of subagent runs, one whose transcript is gone
+and whose subagent delivery has no run, a summary, a superseded, a retired and a missing memory, and enough sessions
 for "Show older".
 
 Times are relative to the moment it runs, so the running session shows Live
@@ -284,6 +284,11 @@ def _log(root: Path, at: datetime, sid: str, event: str, ids: tuple[int, ...] = 
     injection_log.append(root, at, sid, "p1", event, ids, ms if event == "SessionStart" else 12, since)
 
 
+def _agent_log(root: Path, at: datetime, sid: str, agent: str, ids: tuple[int, ...]) -> None:
+    """A delivery to a general-purpose subagent after its tools."""
+    injection_log.append(root, at, sid, "p1", "PostToolBatch", ids, 14, None, agent=agent, agent_type="general-purpose")
+
+
 def _harbor(root: Path, projects: Path, now: datetime, m: dict[str, Memory]) -> None:
     start = now - timedelta(hours=5)
     s = _session(
@@ -345,6 +350,22 @@ def _harbor(root: Path, projects: Path, now: datetime, m: dict[str, Memory]) -> 
     _at(run, review_start + timedelta(minutes=6))
     run.text("No findings.")
     _end_run(run, path, review_start + timedelta(minutes=6))
+
+    implement_start = now - timedelta(hours=3, minutes=30)
+    _at(s, implement_start - STEP)
+    description = "Invalidate the tide cache on station list updates"
+    s.call("Agent", description=description, subagent_type="general-purpose", prompt="p")
+    run, path = _run(main_path, 5, implement_start, "general-purpose", description)
+    _at(run, implement_start + timedelta(seconds=40))
+    tid = run.call(MCP + "search", query="station list update")
+    run.result(tid, _search_result([m["saved"]], now))
+    _agent_log(
+        root, implement_start + timedelta(minutes=1, seconds=10), HARBOR, "a0005", (m["cache6h"].id, m["stdlib"].id)
+    )
+    _at(run, implement_start + timedelta(minutes=3))
+    tid = run.call(MCP + "get", id=str(m["cache6h"].id))
+    run.result(tid, _get_result(m["cache6h"], now, None))
+    _end_run(run, path, implement_start + timedelta(minutes=6))
 
     _at(s, now - timedelta(hours=2, minutes=32))
     s.result(s.call("Bash", command='bog transcripts search "station ids"'), "2 sessions match.")
@@ -429,6 +450,7 @@ def _gone(root: Path, now: datetime, m: dict[str, Memory]) -> None:
     at = now - timedelta(days=3)
     _log(root, at, GONE, "SessionStart", (m["cache6h"].id,), 44)
     _log(root, at + timedelta(minutes=4), GONE, "PostToolBatch", (m["tide_int"].id,), 3900)
+    _agent_log(root, at + timedelta(minutes=7), GONE, "a0001", (m["paging"].id,))
 
 
 def _filler(projects: Path, now: datetime) -> None:

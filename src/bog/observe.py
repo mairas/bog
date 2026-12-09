@@ -87,7 +87,8 @@ class MemoryLine:
 @dataclass(frozen=True)
 class FeedEntry:
     """A recall or a capture. `key` names it across polls; `state` is done,
-    waiting (no result yet, its transcript written lately), no-result or error."""
+    waiting (no result yet, its transcript written lately), no-result or error.
+    `agent_type` is set on an auto-recall delivered to a subagent."""
 
     key: str
     at: str
@@ -98,11 +99,13 @@ class FeedEntry:
     state: str
     memories: tuple[MemoryLine, ...]
     type: str = "entry"
+    agent_type: str | None = None
 
 
 @dataclass(frozen=True)
 class RunView:
-    """A subagent run, at its start, with the recalls and saves it made."""
+    """A subagent run, at its start, with the recalls and saves it made and
+    the auto-recalls it was given, in time order."""
 
     key: str
     agent_type: str | None
@@ -127,6 +130,7 @@ class Header:
     started: str | None
     last_active: str | None
     auto_runs: int
+    auto_subagent_runs: int  # of the runs, those delivered to a subagent
     auto_delivered: int
     transcript: bool  # False: explicit recalls, saves and runs are not known
 
@@ -185,6 +189,7 @@ class Delivery:
     session: str
     at: str
     event: str
+    agent_type: str | None  # set for a delivery to a subagent
 
 
 @dataclass(frozen=True)
@@ -264,6 +269,8 @@ class _LogLine:
     ids: tuple[int, ...]
     hook_ms: int | None
     since_prompt_ms: int | None
+    agent: str | None = None  # the subagent delivered to
+    agent_type: str | None = None
 
 
 @dataclass
@@ -313,11 +320,25 @@ def _log_line(n: int, raw: bytes) -> _LogLine | None:
     except ValueError:
         return None
     found = tuple(i for i in cast(list[object], ids) if isinstance(i, int))
-    return _LogLine(n, when, session, event, found, _int(fields.get("hook_ms")), _int(fields.get("since_prompt_ms")))
+    return _LogLine(
+        n,
+        when,
+        session,
+        event,
+        found,
+        _int(fields.get("hook_ms")),
+        _int(fields.get("since_prompt_ms")),
+        _str(fields.get("agent")),
+        _str(fields.get("agent_type")),
+    )
 
 
 def _int(value: object) -> int | None:
     return value if isinstance(value, int) and not isinstance(value, bool) else None
+
+
+def _str(value: object) -> str | None:
+    return value if isinstance(value, str) and value else None
 
 
 @dataclass
@@ -582,15 +603,22 @@ class Observer:
             resolved = store.many(wanted, reconcile=False) if store else {}
             captured = store.captured(session, reconcile=False, retired=self._retired) if store else []
         timeline: list[tuple[datetime, Item]] = []
+        given: dict[str, list[tuple[datetime, FeedEntry]]] = {}
+        run_ids = {run.agent_id for run in runs}
         for line in lines:
-            if line.ids:
+            if not line.ids:
+                continue
+            if line.agent is not None and line.agent in run_ids:
+                given.setdefault(line.agent, []).append((line.at, _auto(line, resolved)))
+            else:
                 timeline.append((line.at, _auto(line, resolved)))
         for stored in captured:
             timeline.append((stored.memory.created, _captured(stored)))
         for call in main:
             timeline.append((call.at, self._explicit(call, resolved)))
         for run in runs:
-            entries = tuple(self._explicit(call, resolved) for call in run.calls)
+            made = [(call.at, self._explicit(call, resolved)) for call in run.calls]
+            entries = tuple(e for _, e in sorted([*made, *given.get(run.agent_id, ())], key=lambda e: e[0]))
             description = self._cut(run.description, TARGET_MAX_CHARS) if run.description else None
             started, ended = (_stamp(t) if t else None for t in (run.started, run.ended))
             view = RunView(f"run:{run.agent_id}", run.agent_type, description, started, ended, run.running, entries)
@@ -660,9 +688,10 @@ class Observer:
         self, session: str, listed: _Listed | None, lines: list[_LogLine], snapshot: _Snapshot | None
     ) -> Header:
         delivered = sum(1 for line in lines if line.ids)
+        in_subagents = sum(1 for line in lines if line.agent is not None)
         if listed is None:
             first, last = (_stamp(lines[0].at), _stamp(lines[-1].at)) if lines else (None, None)
-            return Header(session, None, None, None, None, first, last, len(lines), delivered, False)
+            return Header(session, None, None, None, None, first, last, len(lines), in_subagents, delivered, False)
         name = listed.name
         written = snapshot.written_at if snapshot is not None and snapshot.written_at else _from_ns(listed.mtime_ns)
         return Header(
@@ -674,6 +703,7 @@ class Observer:
             _stamp(name.started) if name.started else None,
             _stamp(written),
             len(lines),
+            in_subagents,
             delivered,
             snapshot is not None,
         )
@@ -729,7 +759,10 @@ class Observer:
             {k: list(v) if isinstance(v, tuple) else v for k, v in memory.source.items()},
             session if isinstance(session, str) else None,
             chain,
-            tuple(Delivery(line.session, _stamp(line.at), EVENTS.get(line.event, line.event)) for line in lines),
+            tuple(
+                Delivery(line.session, _stamp(line.at), EVENTS.get(line.event, line.event), line.agent_type)
+                for line in lines
+            ),
         )
 
     def search(self, query: str) -> SearchResult:
@@ -905,11 +938,18 @@ def _copied(calls: TranscriptCalls, now: datetime) -> list[_CallCopy]:
 
 
 def _auto(line: _LogLine, resolved: dict[int, Stored]) -> FeedEntry:
-    """At session start the hook's own time; at a prompt or after tools, how long after the prompt."""
-    latency = line.hook_ms if line.event == SESSION_START or line.since_prompt_ms is None else line.since_prompt_ms
+    """At session start the hook's own time; at a prompt or after tools, how
+    long after the prompt; for a subagent none, since the prompt was the parent's."""
+    if line.agent is not None:
+        latency = None
+    elif line.event == SESSION_START or line.since_prompt_ms is None:
+        latency = line.hook_ms
+    else:
+        latency = line.since_prompt_ms
     action = EVENTS.get(line.event, line.event)
     memories = tuple(_line(i, resolved) for i in line.ids)
-    return FeedEntry(f"log:{line.n}", _stamp(line.at), AUTO, action, None, latency, DONE, memories)
+    key = f"log:{line.n}"
+    return FeedEntry(key, _stamp(line.at), AUTO, action, None, latency, DONE, memories, agent_type=line.agent_type)
 
 
 def _captured(stored: Stored) -> FeedEntry:

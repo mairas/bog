@@ -177,6 +177,7 @@ def test_a_worker_done_before_the_first_batch_is_injected_there(env: Env, claude
         SESSION,
     )
     assert isinstance(line["since_prompt_ms"], int) and isinstance(line["hook_ms"], int)
+    assert "agent" not in line and "agent_type" not in line
 
 
 def test_in_sync_mode_the_prompt_hook_injects_the_matches_itself(env: Env, spawned: list[list[str]]) -> None:
@@ -730,7 +731,10 @@ def test_a_listed_subagents_later_batch_delivers_from_its_own_inbox(env: Env, st
     assert ledger.load(env.directory()).held() == set(), "the parent's ledger is the parent's"
     turn = hooks._turn(agent_dir(env))  # pyright: ignore[reportPrivateUsage]
     assert turn is not None and turn.used_chars == len(text)
-    assert [(e["event"], e["ids"]) for e in env.log()] == [("UserPromptSubmit", []), ("PostToolBatch", [gasket.id])]
+    [_, line] = env.log()
+    assert (line["event"], line["ids"], line["prompt_id"]) == ("PostToolBatch", [gasket.id], "p-1")
+    assert (line["agent"], line["agent_type"], line["since_prompt_ms"]) == (AGENT, "general-purpose", None)
+    assert isinstance(line["hook_ms"], int)
     assert inbox.ready(agent_dir(env)) == []
 
 

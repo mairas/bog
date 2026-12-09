@@ -617,7 +617,7 @@
   /** Where a session opens: at an entry the URL highlights, at the bottom while it runs, else at the top. */
   function place(box) {
     feed.placed = true;
-    const target = view.hl ? box.querySelector(`.entry[data-at="${CSS.escape(view.hl)}"]`) : null;
+    const target = view.hl ? box.querySelector(`[data-at="${CSS.escape(view.hl)}"]`) : null;
     if (target) {
       feed.following = false;
       target.scrollIntoView({ block: "center" });
@@ -640,8 +640,9 @@
     const times = [`Started ${dayTime(started)}`];
     if (last) times.push(`last activity ${lastTime(last, started)}`);
     times.push(`session ${hd.session}`);
+    const inSubs = hd.auto_subagent_runs ? ` (${hd.auto_subagent_runs} in subagents)` : "";
     const auto = hd.auto_runs
-      ? `Auto-recall ran ${plural(hd.auto_runs, "time", "times")}, delivered ${hd.auto_delivered}.`
+      ? `Auto-recall ran ${plural(hd.auto_runs, "time", "times")}${inSubs}, delivered ${hd.auto_delivered}.`
       : "No bog hook ran in this session.";
     return h(
       "div",
@@ -693,10 +694,12 @@
   function what(e, nestedAt) {
     const [cls, word] = BADGES[e.badge] || ["s", e.badge];
     const arg = argument(e);
+    // Inside its run the run names the subagent; on the timeline the entry must.
+    const agent = !nestedAt && e.agent_type ? ` · subagent ${e.agent_type}` : "";
     return h(
       "div",
       { class: "what rv", tabindex: "-1", "data-rk": e.key },
-      h("span", { class: `badge ${cls}`, text: `${word} · ${ACTIONS[e.action] || e.action}` }),
+      h("span", { class: `badge ${cls}`, text: `${word} · ${ACTIONS[e.action] || e.action}${agent}` }),
       arg !== null && h("span", { class: "mono", text: arg }),
       e.latency_ms !== null && h("span", { class: "meta", text: latency(e.latency_ms, e.action) }),
       nestedAt && h("span", { class: "meta mono", text: clock(nestedAt) })
@@ -716,11 +719,12 @@
     return h("ul", { class: "mems" }, e.memories.map((m) => memLine(m, e.at, `${e.key}|${m.id}`, expanded)));
   }
 
+  const highlighted = (e) => Boolean(view.hl) && e.badge === "auto" && e.at === view.hl;
+
   function entryEl(e, at) {
-    const hl = view.hl && e.badge === "auto" && e.at === view.hl;
     return h(
       "article",
-      { class: hl ? "entry hl" : "entry", "data-at": e.badge === "auto" ? e.at : null },
+      { class: highlighted(e) ? "entry hl" : "entry", "data-at": e.badge === "auto" ? e.at : null },
       h("time", { class: "mono", datetime: e.at, text: at ? clock(at) : "" }),
       h("div", {}, what(e, null), memories(e, feed.expanded))
     );
@@ -744,7 +748,14 @@
       ? h(
           "div",
           { class: "nested" },
-          run.entries.map((e) => h("div", {}, what(e, date(e.at)), memories(e, feed.expanded)))
+          run.entries.map((e) =>
+            h(
+              "div",
+              { class: highlighted(e) ? "hl" : null, "data-at": e.badge === "auto" ? e.at : null },
+              what(e, date(e.at)),
+              memories(e, feed.expanded)
+            )
+          )
         )
       : null;
     return h(
@@ -1050,8 +1061,10 @@
           "div",
           { class: "links" },
           m.delivered.map((d) =>
-            link(`${sessionName(d.session)} · ${dayTime(new Date(d.at)).toLowerCase()} · ${EVENTS[d.event] || d.event}`, () =>
-              go({ session: d.session, hl: d.at, q: null })
+            link(
+              `${sessionName(d.session)} · ${dayTime(new Date(d.at)).toLowerCase()} · ${EVENTS[d.event] || d.event}` +
+                (d.agent_type ? ` · subagent ${d.agent_type}` : ""),
+              () => go({ session: d.session, hl: d.at, q: null })
             )
           )
         )

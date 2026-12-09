@@ -268,10 +268,24 @@ def _log(
     batch: int | None = None,
 ) -> None:
     """An injection-log line for a recall hook's run; one that showed nothing
-    has no ids, so a run that delivered nothing differs from one that never ran."""
-    since = round((time.time() - turn.submitted) * MS_PER_S)
+    has no ids, so a run that delivered nothing differs from one that never ran.
+    A subagent's line names the agent and has no time since the parent's prompt."""
+    agent = _text(payload, "agent_id")
+    since = None if agent else round((time.time() - turn.submitted) * MS_PER_S)
     session = cast(str, payload["session_id"])
-    injection_log.append(root, datetime.now(UTC), session, turn.prompt_id, event, shown, _ms(started), since, batch)
+    injection_log.append(
+        root,
+        datetime.now(UTC),
+        session,
+        turn.prompt_id,
+        event,
+        shown,
+        _ms(started),
+        since,
+        batch,
+        agent=agent,
+        agent_type=_text(payload, "agent_type"),
+    )
 
 
 def _load_settings(root: Path) -> Config:
