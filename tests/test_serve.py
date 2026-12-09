@@ -10,14 +10,15 @@ import os
 import signal
 import socket
 import stat
+import subprocess
 import threading
 from collections.abc import Generator, Iterator
 from contextlib import contextmanager, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
-from urllib.parse import unquote, urlsplit
+from urllib.parse import urlsplit
 
 import pytest
 
@@ -546,10 +547,8 @@ def test_the_browser_opens_through_a_private_redirect_file_and_ctrl_c_stops_the_
     projects.mkdir()
     seen: dict[str, object] = {}
 
-    def opener(argument: str) -> bool:
+    def opener(path: Path) -> bool:
         try:
-            seen["argument"] = argument
-            path = Path(unquote(urlsplit(argument).path))
             seen["path"] = path
             seen["file_mode"] = stat.S_IMODE(path.stat().st_mode)
             seen["dir_mode"] = stat.S_IMODE(path.parent.stat().st_mode)
@@ -569,24 +568,121 @@ def test_the_browser_opens_through_a_private_redirect_file_and_ctrl_c_stops_the_
     code = serve.run(root, projects, 0, browser=True, opener=opener)
     out, _ = capsys.readouterr()
     assert code == 0
-    argument = seen["argument"]
-    assert isinstance(argument, str) and argument.startswith("file://")
     url = seen["url"]
     assert isinstance(url, str)
     token = url.split("#token=", 1)[1]
-    assert len(token) >= 40 and token not in argument
+    path = seen["path"]
+    assert isinstance(path, Path)
+    assert len(token) >= 40 and token not in str(path)
     assert url in out
     assert seen["file_mode"] == 0o600 and seen["dir_mode"] == 0o700
     assert seen["page"] == 200
-    path = seen["path"]
-    assert isinstance(path, Path) and not path.exists() and not path.parent.exists()
+    assert not path.exists() and not path.parent.exists()
     assert not root.exists()
+
+
+def test_a_failed_browser_launch_leaves_the_server_serving(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    projects = work / "projects"
+    projects.mkdir()
+    seen: dict[str, int] = {}
+
+    def fetch(url: str) -> None:
+        try:
+            parts = urlsplit(url)
+            conn = http.client.HTTPConnection("127.0.0.1", parts.port, timeout=10)
+            conn.request("GET", parts.path, headers={"Sec-Fetch-Site": "none", **NAVIGATE})
+            seen["page"] = conn.getresponse().status
+            conn.close()
+        finally:
+            os.kill(os.getpid(), signal.SIGINT)
+
+    def opener(path: Path) -> bool:
+        try:
+            url = path.read_text().split("url=", 1)[1].split('"', 1)[0]
+        except BaseException:
+            os.kill(os.getpid(), signal.SIGINT)
+            raise
+        threading.Timer(0.1, fetch, args=(url,)).start()
+        return False
+
+    code = serve.run(work / "bog", projects, 0, browser=True, opener=opener)
+    out, _ = capsys.readouterr()
+    assert code == 0 and seen["page"] == 200
+    assert "/#token=" in out
+
+
+FIREFOX = "/Applications/Firefox.app"
+
+
+@dataclass
+class Launcher:
+    """Stands in for subprocess.run: answers osascript with an app path and records every call."""
+
+    lookup_code: int = 0
+    open_code: int = 0
+    calls: list[tuple[list[str], str | None]] = field(default_factory=list[tuple[list[str], str | None]])
+
+    def __call__(self, argv: list[str], *, input: str | None = None, **_: object) -> subprocess.CompletedProcess[str]:
+        self.calls.append((argv, input))
+        if argv[0].endswith("osascript"):
+            return subprocess.CompletedProcess(
+                argv, self.lookup_code, stdout=f"{FIREFOX}\n" if not self.lookup_code else ""
+            )
+        return subprocess.CompletedProcess(argv, self.open_code, stdout="")
+
+
+@pytest.fixture
+def page(work: Path) -> Path:
+    return serve.redirect_file(work, f"http://127.0.0.1:8765/#token={TOKEN}")
+
+
+def on(monkeypatch: pytest.MonkeyPatch, platform: str, launcher: Launcher) -> list[str]:
+    opened: list[str] = []
+
+    def browse(url: str) -> bool:
+        opened.append(url)
+        return True
+
+    monkeypatch.setattr(serve.sys, "platform", platform)
+    monkeypatch.setattr(serve.subprocess, "run", launcher)
+    monkeypatch.setattr(serve.webbrowser, "open", browse)
+    return opened
+
+
+def test_on_macos_the_redirect_file_opens_as_a_document_in_the_default_browser(
+    page: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    launcher = Launcher()
+    opened = on(monkeypatch, "darwin", launcher)
+    assert serve.open_page(page) is True
+    assert opened == []
+    assert [argv for argv, _ in launcher.calls][-1] == ["/usr/bin/open", "-a", FIREFOX, str(page)]
+    for argv, given in launcher.calls:
+        assert all(TOKEN not in arg for arg in argv)
+        assert given is None or TOKEN not in given
+
+
+@pytest.mark.parametrize(("lookup_code", "open_code", "launches"), [(1, 0, 0), (0, 1, 1)])
+def test_on_macos_a_failed_lookup_or_launch_returns_false(
+    page: Path, monkeypatch: pytest.MonkeyPatch, lookup_code: int, open_code: int, launches: int
+) -> None:
+    launcher = Launcher(lookup_code=lookup_code, open_code=open_code)
+    on(monkeypatch, "darwin", launcher)
+    assert serve.open_page(page) is False
+    assert sum(argv[0] == "/usr/bin/open" for argv, _ in launcher.calls) == launches
+
+
+def test_elsewhere_webbrowser_opens_the_file_uri(page: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    launcher = Launcher()
+    opened = on(monkeypatch, "linux", launcher)
+    assert serve.open_page(page) is True
+    assert opened == [page.as_uri()] and launcher.calls == []
 
 
 def test_no_browser_prints_the_url_and_opens_nothing(work: Path, capsys: pytest.CaptureFixture[str]) -> None:
     projects = work / "projects"
     projects.mkdir()
-    opened: list[str] = []
+    opened: list[Path] = []
 
     def stop_soon() -> None:
         threading.Timer(0.3, lambda: os.kill(os.getpid(), signal.SIGINT)).start()
