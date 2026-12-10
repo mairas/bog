@@ -47,6 +47,7 @@ of the wrong shape, is refused with the file and the key named.
     [retention]                       # what the sweep prunes, at most once a day
     session_hours = 24                # a closed session's state, but for its span
                                       # state, this long after its last activity
+    log_days = 365                    # JSON log lines older than this
 """
 
 from __future__ import annotations
@@ -85,6 +86,8 @@ DEFAULT_SWEEP_CAP = 20
 DEFAULT_SPAN_CHARS = 200_000
 DEFAULT_SPAN_MINUTES = 240
 DEFAULT_SESSION_HOURS = 24
+# Long enough for `bog serve` to show auto-recall for as long as Claude Code keeps transcripts.
+DEFAULT_LOG_DAYS = 365
 
 
 @dataclass(frozen=True)
@@ -137,6 +140,7 @@ class Extract:
 @dataclass(frozen=True)
 class Retention:
     session_hours: int = DEFAULT_SESSION_HOURS
+    log_days: int = DEFAULT_LOG_DAYS
 
 
 @dataclass(frozen=True)
@@ -360,6 +364,7 @@ def _retention(value: object) -> Retention:
     _known(table, (f.name for f in fields(Retention)), "retention.")
     default = Retention()
     counts = {
-        key: _positive_int(table.get(key, getattr(default, key)), f"retention.{key}") for key in ("session_hours",)
+        key: _positive_int(table.get(key, getattr(default, key)), f"retention.{key}")
+        for key in ("session_hours", "log_days")
     }
     return Retention(**counts)

@@ -51,6 +51,7 @@ live = true
 
 [retention]
 session_hours = 48
+log_days = 30
 """
 
 
@@ -79,7 +80,7 @@ def test_a_missing_file_is_the_defaults(work: Path) -> None:
     assert config.remote == "origin"
     assert config.sweep == Sweep(since=None, quiet_minutes=30, every_minutes=15, cap=20)
     assert config.extract == Extract(skip_tools=(), quiet_minutes=30, span_chars=200_000, span_minutes=240, live=True)
-    assert config.retention == Retention(session_hours=24)
+    assert config.retention == Retention(session_hours=24, log_days=365)
 
 
 def test_live_capture_can_be_turned_off(work: Path) -> None:
@@ -107,7 +108,7 @@ def test_every_setting_is_read(work: Path, monkeypatch: pytest.MonkeyPatch) -> N
     assert config.remote == "upstream"
     assert config.sweep == Sweep(datetime(2026, 3, 1, 9, 0, tzinfo=UTC), 45, 10, 8)
     assert config.extract == Extract(("mcp__notes__*", "WebSearch"), 20, 50_000, 90, live=True)
-    assert config.retention == Retention(session_hours=48)
+    assert config.retention == Retention(session_hours=48, log_days=30)
 
 
 def test_a_partial_file_keeps_the_other_defaults(work: Path) -> None:
@@ -220,6 +221,7 @@ def test_a_single_quoted_pattern_keeps_its_backslashes(work: Path) -> None:
         ("extract = 1\n", "extract must be a table"),
         ("[retention]\nsession_hours = 0\n", "retention.session_hours must be a positive integer"),
         ("[retention]\nsession_hours = 1.5\n", "retention.session_hours must be a positive integer"),
+        ("[retention]\nlog_days = 0\n", "retention.log_days must be a positive integer"),
         ("[retention]\nkeep = 3\n", "unknown key retention.keep"),
         ("retention = 1\n", "retention must be a table"),
     ],

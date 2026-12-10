@@ -4,7 +4,10 @@ instance directories and a stubbed process table; never the user's
 
 from __future__ import annotations
 
+import json
 import os
+import threading
+import time
 from collections.abc import Collection
 from datetime import timedelta
 from pathlib import Path
@@ -12,7 +15,7 @@ from pathlib import Path
 import pytest
 
 from bog import extract, hooks, ledger, retention, running
-from bog.state import SPAN_FILE, STATE_DIR, claim, load_span, session_dir
+from bog.state import LOG_DIR, SPAN_FILE, STATE_DIR, append_json_line, claim, load_span, session_dir
 from bog.store.store import Store
 from tests.conftest import NOW, StubClaude
 from tests.test_extract import SCOPE, SETTINGS, drafted, session, stdin, transcript
@@ -252,3 +255,137 @@ def test_a_pruned_session_that_resumes_rebuilds_its_ledger_and_extracts_only_new
         extract.extract(store, path, SCOPE, SETTINGS, lambda: NOW, force=True)
     [call] = claude_stub.calls()
     assert "log the pump cycles" in stdin(call) and "bilge relay" not in stdin(call)
+
+
+# --- trimming the JSON logs ---------------------------------------------------
+
+YEAR = timedelta(days=365)
+BLOCKED_S = 0.3
+
+
+def at(days: float) -> str:
+    return (NOW - timedelta(days=days)).isoformat()
+
+
+def lines(path: Path) -> list[str]:
+    return path.read_text().splitlines()
+
+
+def test_lines_older_than_the_window_go_and_the_rest_keep_their_order(work: Path) -> None:
+    path = work / "injections.jsonl"
+    kept = [
+        json.dumps({"at": at(10), "n": 2}),
+        "not json at all",
+        json.dumps({"at": "yesterday", "n": 4}),
+        json.dumps({"n": 5}),
+        json.dumps([1, 2]),
+        json.dumps({"at": "2026-03-09T12:00:00", "n": 7}),
+        json.dumps({"at": at(364), "n": 8}),
+    ]
+    old = [json.dumps({"at": at(400), "n": 1}), json.dumps({"at": at(366), "n": 6})]
+    path.write_text("\n".join([old[0], *kept[:4], old[1], *kept[4:]]) + "\n")
+    assert retention.trim_json_log(path, NOW - YEAR) == 2
+    assert lines(path) == kept
+    assert path.stat().st_mode & 0o777 == 0o600
+
+
+def test_a_log_with_nothing_old_is_not_rewritten(work: Path) -> None:
+    path = work / "sweep.jsonl"
+    path.write_text(json.dumps({"at": at(1)}) + "\n")
+    inode = path.stat().st_ino
+    assert retention.trim_json_log(path, NOW - YEAR) == 0
+    assert path.stat().st_ino == inode
+
+
+def test_a_missing_json_log_is_not_an_error(work: Path) -> None:
+    assert retention.trim_json_log(work / "absent" / "failures.jsonl", NOW - YEAR) == 0
+    assert not (work / "absent").exists()
+
+
+def test_an_append_that_waits_on_the_trim_lands_after_it(work: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    path = work / LOG_DIR / "injections.jsonl"
+    append_json_line(path, {"at": at(400), "n": 1})
+    append_json_line(path, {"at": at(1), "n": 2})
+    replace = os.replace
+    appender = threading.Thread(target=append_json_line, args=(path, {"at": at(0), "n": 3}))
+    seen: list[list[str]] = []
+
+    def replace_while_an_append_waits(src: str | Path, dst: str | Path) -> None:
+        appender.start()
+        time.sleep(BLOCKED_S)
+        seen.append(lines(path))
+        replace(src, dst)
+
+    monkeypatch.setattr(retention.os, "replace", replace_while_an_append_waits)
+    assert retention.trim_json_log(path, NOW - YEAR) == 1
+    appender.join()
+    assert [json.loads(line)["n"] for line in seen[0]] == [1, 2], "the append waited for the trim"
+    assert [json.loads(line)["n"] for line in lines(path)] == [2, 3]
+
+
+# --- cutting the text logs ----------------------------------------------------
+
+LIMIT = retention.TEXT_LOG_BYTES
+
+
+def test_a_text_log_over_the_limit_keeps_its_last_lines_within_it(work: Path) -> None:
+    path = work / "worker.log"
+    line = b"x" * 99 + b"\n"
+    path.write_bytes(b"first partial line without end" + line * (LIMIT // len(line) + 50))
+    assert retention.cut_text_log(path)
+    data = path.read_bytes()
+    assert len(data) <= LIMIT and len(data) > LIMIT - len(line)
+    assert data.startswith(line) and data.endswith(b"\n") and len(data) % len(line) == 0
+
+
+def test_a_cut_that_falls_on_a_line_boundary_keeps_the_whole_window(work: Path) -> None:
+    path = work / "sweep.log"
+    line = b"y" * 1023 + b"\n"
+    path.write_bytes(b"z" * 10 + b"\n" + line * (LIMIT // len(line)))
+    assert retention.cut_text_log(path)
+    assert path.read_bytes() == line * (LIMIT // len(line))
+
+
+def test_a_cut_keeps_the_file_a_running_worker_writes_to(work: Path) -> None:
+    path = work / "extract.log"
+    path.write_bytes(b"w" * 9 + b"\n" + b"v" * LIMIT + b"\n" + b"tail\n")
+    with path.open("ab") as worker:
+        assert retention.cut_text_log(path)
+        worker.write(b"after\n")
+    assert path.read_bytes() == b"tail\nafter\n", "a line longer than the window goes whole"
+
+
+def test_a_text_log_within_the_limit_is_untouched(work: Path) -> None:
+    path = work / "worker.log"
+    path.write_bytes(b"a\n" * (LIMIT // 2))
+    assert not retention.cut_text_log(path)
+    assert path.read_bytes() == b"a\n" * (LIMIT // 2)
+
+
+def test_a_missing_text_log_is_not_an_error(work: Path) -> None:
+    assert not retention.cut_text_log(work / "absent.log")
+
+
+# --- every log ----------------------------------------------------------------
+
+
+def test_trim_logs_trims_each_json_log_and_cuts_each_text_log(root: Path) -> None:
+    logs = root / LOG_DIR
+    logs.mkdir()
+    names = ("injections.jsonl", "sweep.jsonl", "failures.jsonl")
+    for name in names:
+        (logs / name).write_text(json.dumps({"at": at(400)}) + "\n" + json.dumps({"at": at(1)}) + "\n")
+    for name in ("worker.log", "extract.log", "sweep.log"):
+        (logs / name).write_bytes(b"old\n" + b"n" * LIMIT + b"\nnew\n")
+    (logs / "other.jsonl").write_text(json.dumps({"at": at(400)}) + "\n")
+    retention.trim_logs(root, NOW, YEAR)
+    for name in names:
+        assert lines(logs / name) == [json.dumps({"at": at(1)})]
+    for name in ("worker.log", "extract.log", "sweep.log"):
+        assert (logs / name).read_bytes() == b"new\n"
+    assert lines(logs / "other.jsonl") == [json.dumps({"at": at(400)})], "only bog's own logs"
+
+
+def test_trim_logs_without_a_log_directory_is_not_an_error(root: Path) -> None:
+    retention.trim_logs(root, NOW, YEAR)
+    assert not (root / LOG_DIR).exists()
