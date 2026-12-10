@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from bog import injection_log, observe, render
+from bog import injection_log, observe, render, retention
 from bog import transcripts as t
 from bog.mask import WITHHELD
 from bog.store.files import Memory
@@ -367,6 +367,25 @@ def test_a_malformed_log_line_is_skipped(root: Path, projects: Path) -> None:
     with (root / "log" / "injections.jsonl").open("a") as f:
         f.write('{"trunc')
     assert rows(observer(root, projects).sessions(NOW)) == [SESSION_B, SESSION_A]
+
+
+def test_appends_after_a_trim_replaced_the_log_are_all_read(root: Path, projects: Path) -> None:
+    clock = Clock()
+    seen = observer(root, projects, clock=clock)
+    for minute in range(2):
+        logged(root, START + timedelta(minutes=minute), SESSION_A, "SessionStart", (1,))
+    logged(root, NOW, SESSION_B, "SessionStart", (2,))
+    assert rows(seen.sessions(NOW)) == [SESSION_B, SESSION_A]
+    log = root / "log" / "injections.jsonl"
+    before = log.stat().st_size
+    assert retention.trim_json_log(log, NOW - timedelta(hours=1)) == 2
+    trimmed = log.stat().st_size
+    appended = [f"dddddddd-0000-4000-8000-{n:012d}" for n in range(6)]
+    for n, sid in enumerate(appended):
+        logged(root, NOW + timedelta(seconds=n), sid, "SessionStart", (3,))
+    assert log.stat().st_size - trimmed > before - trimmed  # the log is now longer than when it was last read
+    clock.at += 3600
+    assert set(rows(seen.sessions(NOW + timedelta(minutes=1)))) == {SESSION_B, *appended}
 
 
 # --- the feed ------------------------------------------------------------------------
