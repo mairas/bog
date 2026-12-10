@@ -157,6 +157,19 @@ def test_when_no_instance_file_has_a_shape_it_knows_nothing_is_pruned(root: Path
     assert processes.asked == []
 
 
+@pytest.mark.parametrize("alive", [{}, {101: STARTED}], ids=["dead", "live"])
+def test_when_any_instance_file_has_a_shape_it_does_not_know_nothing_is_pruned(
+    root: Path, instances: Path, alive: dict[int, str]
+) -> None:
+    directory = make_session(root)
+    age(directory, 25)
+    before = contents(directory)
+    instance(instances, 101, session=SESSION_B)
+    (instances / "102.json").write_text(json.dumps({"process": 102, "session": SESSION_A, "state": "idle"}))
+    assert prune(root, instances, Processes({**alive, 102: STARTED})) is None
+    assert contents(directory) == before
+
+
 def test_a_session_open_in_a_non_interactive_instance_is_untouched(root: Path, instances: Path) -> None:
     directory = make_session(root)
     age(directory, 25)

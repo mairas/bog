@@ -6,8 +6,8 @@ activity, the newest modification time of anything in its directory,
 subagent runs included, once no running Claude Code instance of any
 entrypoint has it open (`bog.running.open_sessions`, over the instance files
 beside the transcripts). When the running instances cannot be checked, nothing
-is pruned: the instance directory exists but cannot be read, it holds
-instance files and none parse as an instance, or the process table cannot
+is pruned: the instance directory exists but cannot be read, one of its
+instance files does not parse as an instance, or the process table cannot
 be read. A session whose claim is held is skipped, and the claim is held
 while it is pruned.
 

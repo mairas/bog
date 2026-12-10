@@ -8,8 +8,9 @@ Claude Code's internal format, not a documented interface. For the running
 markers (`running`), a file missing a field, or one that cannot be read,
 counts as nothing running, so a change to the format leaves only the markers
 gone. For pruning (`open_sessions`), a directory that cannot be read, or
-whose instance files none parse, raises instead, so a change to the format
-stops pruning rather than letting it remove an open session's state.
+an instance file that does not parse, raises instead, so a change to the
+format stops pruning rather than letting it remove an open session's state.
+A file caught mid-write raises too; the next day's pass reads it whole.
 """
 
 from __future__ import annotations
@@ -35,8 +36,8 @@ class ProcessTableUnreadable(Exception):
 
 
 class InstancesUnreadable(Exception):
-    """The instance directory could not be read, or none of its files parse
-    as an instance: which sessions are open is unknown."""
+    """The instance directory could not be read, or one of its files does
+    not parse as an instance: which sessions are open is unknown."""
 
 
 class _Instance(NamedTuple):
@@ -98,17 +99,20 @@ def running(directory: Path = SESSIONS_ROOT, starts: Starts = process_starts) ->
 def open_sessions(directory: Path, starts: Starts) -> set[str]:
     """Sessions with a live instance of any entrypoint. A missing directory
     is no instance running. Raises InstancesUnreadable when the directory
-    cannot be read, or holds instance files and none parse as an instance;
-    whatever `starts` raises reaches the caller."""
+    cannot be read or any of its instance files does not parse as an
+    instance; whatever `starts` raises reaches the caller."""
     try:
         paths = _paths(directory)
     except FileNotFoundError:
         return set()
     except OSError as e:
         raise InstancesUnreadable(f"{directory}: {type(e).__name__}: {e}") from None
-    instances = [i for i in map(_read, paths) if i is not None]
-    if paths and not instances:
-        raise InstancesUnreadable(f"{directory}: none of {len(paths)} instance files parse")
+    instances: list[_Instance] = []
+    for path in paths:
+        found = _read(path)
+        if found is None:
+            raise InstancesUnreadable(f"{path}: not an instance file bog recognises")
+        instances.append(found)
     return set(_live(instances, starts))
 
 
