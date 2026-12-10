@@ -17,6 +17,7 @@ from bog.eval import exposure as x
 from bog.eval import injectors as inj
 from bog.eval import replay as r
 from bog.eval.store_adapter import Adapter
+from bog.eval.touched import Contexts
 from bog.store.files import Memory
 from bog.store.store import Draft, Store
 from bog.transcripts import CHARS_PER_TOKEN
@@ -69,12 +70,13 @@ def replay(
     priors: list[x.Prior] | None = None,
     session_start: bool = False,
     latency: inj.Latency | None = None,
+    contexts: Contexts | None = None,
 ) -> inj.Replay:
     adapter = Adapter(store)
     log = x.build(session, priors=priors, adapter=adapter, key="legacy_id" if priors else None)
     return inj.Replay(
         adapter,
-        CONTEXT,
+        contexts or Contexts(CONTEXT),
         session,
         log,
         inj.Variant(name, "haiku", settings, session_start),
@@ -175,6 +177,33 @@ def test_a_requery_runs_after_every_nth_batch_up_to_its_maximum(
         ([inj.ARM_REQUERY], 1, [later.id]),
     ]
     assert "Bash: step 0" in str(claude_stub.calls()[1]["stdin"]), "a requery sees the turn so far"
+
+
+def test_a_requery_after_the_first_call_into_another_repo_has_its_scope(
+    work: Path, store: Store, claude_stub: StubClaude
+) -> None:
+    beta = "repo:example-org/beta"
+    text = "Pump gasket torque"
+    closer = store.save(Draft("learning", text, text, "", (), created=START - timedelta(days=1)), NOW)
+    worked = store.save(Draft("learning", text, text, "", (beta,), created=START - timedelta(days=2)), NOW)
+    s = T()
+    s.prompt("pump gasket leaking again")
+    s.tool("Bash", "output 0", command="step 0")
+    s.result(s.call("Edit", file_path="/work/beta/src/pump.py"))
+    s.tool("Bash", "output 2", command="step 2")
+    session = r.load_session(s.write(work / "s1.jsonl"))
+    turn = session.turns[0]
+    claude_stub.queue(*[queries("pump gasket")] * 4)
+    # Nothing fits the budget, so no delivery makes a later run hold the memories.
+    settings = replace(WORKER, requery_every=1, requery_max=3, budget_tokens=1)
+    contexts = Contexts(CONTEXT, session.entries, {"/work/beta/src": [beta]})
+    record = replay(work, store, session, settings, contexts=contexts).turn(turn)
+    assert [(run.position, run.found) for run in record.runs] == [
+        (turn.start, [closer.id, worked.id]),
+        (turn.batches[0].done, [closer.id, worked.id]),
+        (turn.batches[1].done, [worked.id, closer.id]),
+        (turn.batches[2].done, [worked.id, closer.id]),
+    ]
 
 
 def test_what_the_session_holds_is_not_delivered_but_a_prior_exposure_is(

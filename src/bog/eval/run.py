@@ -8,11 +8,12 @@ import json
 import os
 import re
 from collections.abc import Iterator
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from datetime import timedelta
 from pathlib import Path
 from typing import cast
 
+from bog.context import Context
 from bog.eval import replay as r
 from bog.eval.exposure import Prior, load_priors
 from bog.eval.instructions import Loaded
@@ -28,6 +29,7 @@ from bog.eval.results import (
     strings,
 )
 from bog.eval.store_adapter import Adapter
+from bog.eval.touched import Contexts
 from bog.store.files import LAYERS
 from bog.store.store import Store
 
@@ -157,6 +159,10 @@ class Manifest:
     scopes: dict[str, list[str]]  # by session, detected when the run was made
     halves: dict[str, str]  # by session
     turns: list[Sampled]
+    # By session, the scopes of each directory it worked in, resolved when
+    # the run was made; None in a run made before they were kept.
+    touched: dict[str, dict[str, list[str]]] | None = None
+    skip_tools: list[str] = field(default_factory=list[str])  # extract.skip_tools when the run was made
 
 
 def _string_map(raw: Json, key: str) -> dict[str, object]:
@@ -166,12 +172,36 @@ def _string_map(raw: Json, key: str) -> dict[str, object]:
     return cast(dict[str, object], value)
 
 
+def _strings_list(value: object) -> list[str] | None:
+    if not isinstance(value, list) or not all(isinstance(x, str) for x in cast(list[object], value)):
+        return None
+    return cast(list[str], value)
+
+
+def _touched(raw: Json) -> dict[str, dict[str, list[str]]] | None:
+    if raw.get("touched") is None:
+        return None
+    touched: dict[str, dict[str, list[str]]] = {}
+    for session, dirs in _string_map(raw, "touched").items():
+        if not isinstance(dirs, dict):
+            raise Malformed(f"touched directories of {session} are not an object")
+        found: dict[str, list[str]] = {}
+        for d, scopes in cast(dict[str, object], dirs).items():
+            listed = _strings_list(scopes)
+            if listed is None:
+                raise Malformed(f"scopes of {d} in {session} are not strings")
+            found[d] = listed
+        touched[session] = found
+    return touched
+
+
 def _manifest(raw: Json) -> Manifest:
     scopes: dict[str, list[str]] = {}
     for session, found in _string_map(raw, "scopes").items():
-        if not isinstance(found, list) or not all(isinstance(x, str) for x in cast(list[object], found)):
+        listed = _strings_list(found)
+        if listed is None:
             raise Malformed(f"scopes of {session} are not strings")
-        scopes[session] = cast(list[str], found)
+        scopes[session] = listed
     halves = {k: v for k, v in _string_map(raw, "halves").items() if isinstance(v, str)}
     turns = [_sampled(json.dumps(t)) for t in objects(raw, "turns") or []]
     return Manifest(
@@ -187,6 +217,8 @@ def _manifest(raw: Json) -> Manifest:
         scopes,
         halves,
         turns,
+        _touched(raw),
+        strings(raw, "skip_tools") or [],
     )
 
 
@@ -233,6 +265,14 @@ class Run:
 
     def adapter(self, store: Store) -> Adapter:
         return Adapter(store, tuple(self.manifest.layers), timedelta(minutes=self.manifest.lag_minutes))
+
+    def contexts(self, session: r.Session) -> Contexts:
+        """The session's recall context at each position, from the scopes
+        the run was made with."""
+        m = self.manifest
+        own = Context(tuple(m.scopes.get(session.session_id, [])))
+        touched = None if m.touched is None else m.touched.get(session.session_id, {})
+        return Contexts(own, session.entries, touched, tuple(m.skip_tools))
 
     def instructions(self) -> dict[str, Loaded] | None:
         path = self.path(INSTRUCTIONS)

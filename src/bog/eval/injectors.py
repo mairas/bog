@@ -18,9 +18,15 @@ the next prompt if it is done by then, as bog's inbox does; the next prompt
 cancels it otherwise.
 
 Every read is as of the time the arm runs, of the memories the adapter makes
-available then. What the session holds, and so recall leaves out before its
-cap: the bog ids its transcript shows in context (its ledger's view) and what
-this variant delivered earlier in the segment. Prior exposures are not
+available then. The worker and requery arms recall in the context at the
+entry they run after (touched.Contexts): the session's own scopes and those
+of the directories the transcript shows it working in by then, as the
+recall worker reads them; session-start and sync use the session's own
+scopes, as their hooks do.
+
+What the session holds, and so recall leaves out before its cap: the bog
+ids its transcript shows in context (its ledger's view) and what this
+variant delivered earlier in the segment. Prior exposures are not
 held: the ledger only reads bog ids, so a memory another system showed can
 be delivered again, and the report counts it as a duplicate.
 
@@ -58,7 +64,6 @@ from typing import cast
 
 from bog import claude, render
 from bog.config import Recall
-from bog.context import Context
 from bog.eval import replay as r
 from bog.eval.exposure import ExposureLog
 from bog.eval.judge import context_started
@@ -79,6 +84,7 @@ from bog.eval.results import (
     field as required,
 )
 from bog.eval.store_adapter import Adapter
+from bog.eval.touched import Contexts
 from bog.ledger import ID_RE
 from bog.prompts import REGISTRY_FILE, bundled
 from bog.recall import QUERIES_PROMPT, Held, Request, recall, search
@@ -324,7 +330,7 @@ class Replay:
     """One session's recall under one variant, a turn at a time."""
 
     adapter: Adapter
-    context: Context
+    contexts: Contexts
     session: r.Session
     log: ExposureLog
     variant: Variant
@@ -351,7 +357,7 @@ class Replay:
         at = opening_time(self.session, position)
         text = session_start(
             self.adapter.store,
-            self.context,
+            self.contexts.own,
             at,
             frozenset(self.held(position)),
             at=at,
@@ -378,7 +384,7 @@ class Replay:
         found = recall(
             self.adapter.store,
             request,
-            self.context,
+            self.contexts.at(position),
             settings,
             self.variant.model,
             self.recall_held(position, earlier),
@@ -462,7 +468,7 @@ class Replay:
             memories = search(
                 self.adapter.store,
                 turn.prompt,
-                self.context,
+                self.contexts.own,
                 settings,
                 self.recall_held(turn.start, [*held, *deliveries]),
                 at=prompt_time,

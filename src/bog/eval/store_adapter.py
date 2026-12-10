@@ -12,8 +12,9 @@ system's ids name.
   the turn's one time, so a successor still inside the lag hides its
   predecessor as well as itself; the judge's pool and recall miss it alike.
 - The pool: memories available at the turn's start whose scope matches the
-  session's (repo, umbrella, language or tool) or is `everywhere`, less
-  what the session holds of its own (recall.Held).
+  context it is given (repo, umbrella, language or tool) or is
+  `everywhere`, less what the session holds of its own (recall.Held). The
+  judge gives the context at the turn's prompt (touched.Contexts).
 - External ids: an import keeps another system's id in `source` under a key
   the harness is given, so exposures that system recorded can be matched to
   bog's memories.

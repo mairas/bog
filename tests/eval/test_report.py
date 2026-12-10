@@ -17,6 +17,7 @@ from bog.eval import report as rep
 from bog.eval import stats
 from bog.eval.run import Sampled
 from bog.eval.store_adapter import Adapter
+from bog.eval.touched import Contexts
 from bog.prompts import bundled
 from bog.store.files import Memory
 from bog.store.store import Draft, Store
@@ -25,7 +26,7 @@ from tests.eval.builder import START, T
 
 REPO = "repo:example-org/widget"
 ELSEWHERE = "repo:example-org/gadget"
-CONTEXT = Context((REPO,))
+CONTEXT = Contexts(Context((REPO,)))
 SYNC = Recall(mode="sync", cap=5, budget_tokens=500)
 
 
