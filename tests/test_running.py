@@ -196,3 +196,34 @@ def test_process_starts_when_ps_hangs_is_nothing(monkeypatch: pytest.MonkeyPatch
 
     monkeypatch.setattr(subprocess, "run", hang)
     assert running.process_starts([os.getpid()]) == {}
+
+
+def test_checked_starts_without_ps_raise(monkeypatch: pytest.MonkeyPatch, work: Path) -> None:
+    monkeypatch.setenv("PATH", str(work))
+    with pytest.raises(running.ProcessTableUnreadable):
+        running.checked_process_starts([os.getpid()])
+
+
+def test_checked_starts_when_ps_hangs_raise(monkeypatch: pytest.MonkeyPatch) -> None:
+    def hang(*args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
+        raise subprocess.TimeoutExpired("ps", running.PS_TIMEOUT_S)
+
+    monkeypatch.setattr(subprocess, "run", hang)
+    with pytest.raises(running.ProcessTableUnreadable):
+        running.checked_process_starts([os.getpid()])
+
+
+def test_checked_starts_of_a_dead_process_are_nothing_not_a_failure() -> None:
+    dead = subprocess.Popen(["true"])
+    dead.wait()
+    assert running.checked_process_starts([dead.pid]) == {}
+
+
+def test_a_process_table_that_cannot_be_read_reaches_the_caller(sessions: Path) -> None:
+    instance(sessions, 101)
+
+    def unreadable(pids: Collection[int]) -> dict[int, str]:
+        raise running.ProcessTableUnreadable("ps timed out")
+
+    with pytest.raises(running.ProcessTableUnreadable):
+        running.running(sessions, unreadable)

@@ -68,6 +68,10 @@ Only sessions whose last message is no earlier than `sweep.since` are swept; uns
 
 A failed background job is shown once per session, at its start, while it is outstanding. It stays outstanding until the same job succeeds or `bog failures clear` dismisses it; `bog failures` lists them. A quota, auth or availability failure pauses the background workers until the reset time the error names, else for an hour; injection at session start goes on.
 
+## Retention
+
+Once a day the sweep prunes what bog keeps for each session and trims its logs. A session's state under `~/.bog/state/sessions/` (its ledger, its latest prompt, scopes, recall not yet delivered, subagent runs) is removed 24 hours after its last activity once no running Claude Code instance has it open, read from `~/.claude/sessions` beside the transcripts; an instance of any kind counts, an IDE extension's or the SDK's included. Only its extraction watermark stays, so that resuming the session, or `bog extract-history`, does not send spans already extracted to the model again; a resumed session rebuilds the rest from its transcript. When the running instances cannot be checked, nothing is pruned that day: `~/.claude/sessions` exists but cannot be read, it holds an instance file bog does not recognise, or the process table cannot be read. So a change to Claude Code's instance-file format stops pruning until bog is updated, rather than pruning open sessions. It is recorded as a failure: `bog failures`, and the session-start notice while it is the latest failure, say that bog cannot tell which sessions are open, so pruning has stopped, and why. It stays outstanding until a later day's pass completes. Without a `~/.claude/sessions` directory, no session counts as open. Lines in `~/.bog/log/injections.jsonl`, `sweep.jsonl` and `failures.jsonl` are kept for a year, so `bog serve` shows auto-recall for as long as Claude Code keeps a session's transcript; `worker.log`, `extract.log` and `sweep.log` are each cut to their last 1 MB.
+
 ## Configuration
 
 bog reads `~/.bog/config.toml`. Every key is optional; [`src/bog/config.py`](src/bog/config.py) documents the schema and its defaults.
@@ -124,6 +128,12 @@ span_chars = 200000             # or its text is this long,
 span_minutes = 240              # or its first entry is this old
 live = true                     # live capture, the default; false: only `bog extract`
                                 # and `bog extract-history` extract
+
+# What the sweep prunes, once a day.
+[retention]
+session_hours = 24              # a closed session's state, all but its extraction
+                                # watermark, this long after its last activity
+log_days = 365                  # JSON log lines older than this
 ```
 
 ## Renamed and moved projects

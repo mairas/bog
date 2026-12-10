@@ -1,6 +1,10 @@
 """bog's own files beside the store: state under `state/`, logs under `log/`,
 directories 0700 and files 0600; and the extractor's span state.
 
+A line is appended to a JSON log holding a shared lock on the log
+directory's append lock, which a trim holds exclusively while it replaces
+the file, so no line appended during a trim is lost.
+
 A span is a session's entries after the last one extracted. It is due for
 extraction when the session compacted during it, when its condensed text
 reaches a size, when its first entry reaches an age, or when the session
@@ -59,6 +63,8 @@ REBUILD_FILE = "extract-rebuild.json"
 # Under state/: held exclusively to start a rebuild, shared by a span's last check and its write.
 REBUILD_LOCK_FILE = "extract-rebuild.lock"
 COMPACTION, SIZE, AGE, QUIET = "compaction", "size", "age", "quiet"
+# Beside JSON logs: shared by each append, exclusive while a trim replaces a log.
+APPEND_LOCK_FILE = "append.lock"
 
 
 def private_dir(path: Path) -> Path:
@@ -97,14 +103,26 @@ def read_json(path: Path) -> dict[str, object] | None:
     return cast(dict[str, object], value) if isinstance(value, dict) else None
 
 
-def append_json_line(path: Path, value: object) -> None:
-    """One line, appended in a single write, so concurrent writers' lines do not interleave."""
-    private_dir(path.parent)
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, PRIVATE_FILE)
+@contextmanager
+def append_lock(directory: Path, *, exclusive: bool) -> Generator[None]:
+    fd = os.open(private_dir(directory) / APPEND_LOCK_FILE, os.O_RDWR | os.O_CREAT, PRIVATE_FILE)
     try:
-        os.write(fd, (json.dumps(value) + "\n").encode("utf-8"))
+        fcntl.flock(fd, fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH)
+        yield
     finally:
         os.close(fd)
+
+
+def append_json_line(path: Path, value: object) -> None:
+    """One line, appended in a single write, so concurrent writers' lines do
+    not interleave. The file is opened under the append lock, so a line
+    waiting on a trim lands in the file the trim leaves."""
+    with append_lock(path.parent, exclusive=False):
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, PRIVATE_FILE)
+        try:
+            os.write(fd, (json.dumps(value) + "\n").encode("utf-8"))
+        finally:
+            os.close(fd)
 
 
 def safe_name(value: object) -> str | None:

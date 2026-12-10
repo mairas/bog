@@ -284,6 +284,7 @@ class _LogLine:
 class _Log:
     """The injection log, read from where the last read stopped."""
 
+    identity: tuple[int, int] | None = None  # the device and inode of the file read
     offset: int = 0
     n: int = 0
     by_session: dict[str, list[_LogLine]] = field(default_factory=dict[str, list[_LogLine]])
@@ -898,11 +899,12 @@ class Observer:
         """With the log lock held: read what was appended; the log's size."""
         path = self.root / LOG_DIR / INJECTION_LOG
         try:
-            size = path.stat().st_size
+            stat = path.stat()
+            size, identity = stat.st_size, (stat.st_dev, stat.st_ino)
         except FileNotFoundError:
-            size = 0
-        if size < self._log.offset:  # replaced by a shorter file
-            self._log = _Log()
+            size, identity = 0, None
+        if identity != self._log.identity or size < self._log.offset:  # replaced, as a trim does, or cut
+            self._log = _Log(identity)
         self._log.update(path, size)
         return size
 
