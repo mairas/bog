@@ -9,7 +9,9 @@ point, and a starting point is a prompt anywhere in a session, so spans are
 not all session openings. The prompts are ordered by time and cut into
 equal-count buckets; each bucket gives its share of the sample, drawn by the
 seed, at most one span a session so that no two spans overlap. The sample
-is pinned in the run's manifest with the config it was drawn under.
+is pinned in the run's manifest with the config it was drawn under, each span
+with its session's scopes and those of the directories it worked in
+(extract.touch), resolved then so that grading never asks git.
 
 Only transcripts are a source: the older sessions' file is U12's, so they
 are neither sampled nor counted, and the report says so.
@@ -21,11 +23,12 @@ search and reconcile meet the real memories. Extraction state (watermarks,
 claims, failures) is the scratch store's. The live store is read once, when
 the run is made, and never written.
 
-Grading: each extracted memory once (extract_grade). The report: per model,
-the quality rates, lessons, calls and wall-clock per span, provenance shares,
-duplicates and drops, and the history run's extrapolation, which is the
-per-span figures times the number of spans the eligible transcripts hold
-under the span rules, counted without a model call. It states figures only.
+Grading: each extracted memory once (extract_grade), with its span's scopes
+from the manifest. The report: per model, the quality rates, lessons, calls
+and wall-clock per span, provenance shares, duplicates and drops, and the
+history run's extrapolation, which is the per-span figures times the number
+of spans the eligible transcripts hold under the span rules, counted without
+a model call. It states figures only.
 
 Results are appended as they are made, so a rerun after an abort skips spans
 already extracted and memories already graded.
@@ -44,6 +47,7 @@ from pathlib import Path
 from typing import cast
 
 from bog import claude, config, extract, state, sweep
+from bog.context import ProjectScopes
 from bog.eval import extract_grade as g
 from bog.eval import replay as r
 from bog.eval.results import (
@@ -99,6 +103,9 @@ class SampledSpan:
     session: str
     path: str
     scope: list[str]  # the session's repo and dir scopes when the run was made
+    # The repo and dir scopes of the directories the span worked in, as
+    # extract.touch resolved them when the run was made; none in an older run.
+    touched: list[str]
     bucket: int
     after: str | None  # the entry before its first prompt; None at the session's start
     end: str
@@ -140,6 +147,7 @@ def _span(raw: Json) -> SampledSpan:
         string(raw, "session"),
         string(raw, "path"),
         strings(raw, "scope") or [],
+        strings(raw, "touched") or [],
         integer(raw, "bucket"),
         optional_string(raw, "after"),
         string(raw, "end"),
@@ -368,8 +376,10 @@ def create(
             candidates += starts(info.path, entries)
             cwds[info.session_id] = info.cwd
     sample: list[SampledSpan] = []
+    resolved = ProjectScopes(settings)
     for bucket, start in draw(candidates, spans, buckets, seed):
         span = _read(read_entries(Path(start.path)), start.after, settings, now)
+        extract.touch(span, resolved, settings.extract.skip_tools)
         scope = sweep.scope_of(cwds[start.session], settings)
         if scope is None:
             raise UsageError(f"{sweep.NO_GIT}, so a session's scope is unknown")
@@ -378,6 +388,7 @@ def create(
                 start.session,
                 start.path,
                 list(scope),
+                list(span.touched),
                 bucket,
                 start.after,
                 span.end,
@@ -501,7 +512,7 @@ def grade_sample(pilot: Pilot, judge_model: str, effort: str | None, now: dateti
                     memory = store.get(memory_id)
                     if memory is None:
                         raise UsageError(f"bog:{memory_id} is missing from the {model} scratch store")
-                    grader.grade(model, store, memory, span.scope, items)
+                    grader.grade(model, store, memory, span.scope, items, touched=span.touched)
                     graded += 1
     return graded
 

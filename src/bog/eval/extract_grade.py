@@ -8,7 +8,8 @@ criteria, each pass or fail with a one-line reason:
 - scope: its scopes fit where a later session would need it.
 
 One call per memory. The system prompt holds the instructions, the session's
-project scopes and the whole span as the extractor rendered it to the draft
+project scopes, the repositories the span worked in besides them (the scopes
+extract.touch resolved, when there are any) and the whole span as the extractor rendered it to the draft
 call (each entry cut at ENTRY_CHARS); the CLI caches it across calls, so a
 span's memories after the first read the span from the cache. The message
 holds the memory, the uuids it cites, and what the store held on the subject
@@ -34,7 +35,7 @@ from typing import cast
 from bog import claude
 from bog.eval.judge import DEFAULT_EFFORT, DEFAULT_MODEL
 from bog.eval.results import TIME_FORMAT, Json, Malformed, Results, calls_from, integer, optional_string, string
-from bog.extract import CANDIDATES, EXTRACTED_LAYER, SUMMARY_CHARS, TITLE_CHARS, Item
+from bog.extract import CANDIDATES, EXTRACTED_LAYER, SUMMARY_CHARS, TITLE_CHARS, Item, elsewhere
 from bog.prompts import Prompt
 from bog.provenance import SESSION
 from bog.store.files import Memory
@@ -179,12 +180,14 @@ def _cites(memory: Memory) -> tuple[str, ...]:
     return (cites,) if isinstance(cites, str) else cites
 
 
-def context(prompt: str, scope: Sequence[str], items: Sequence[Item]) -> str:
+def context(prompt: str, scope: Sequence[str], touched: Sequence[str], items: Sequence[Item]) -> str:
     """The system prompt: the instructions, then the session and span. The CLI
     caches the system prompt across calls, so a span's memories after the first
     read the span from the cache."""
+    others = elsewhere(scope, touched)
+    worked = f"Repositories the span worked in: {', '.join(others)}\n" if others else ""
     return (
-        f"{prompt}\n\n<session>\nThe session's project: {', '.join(scope) or 'none'}\n</session>\n\n"
+        f"{prompt}\n\n<session>\nThe session's project: {', '.join(scope) or 'none'}\n{worked}</session>\n\n"
         f"<span>\n{chr(10).join(_entry(item) for item in items)}\n</span>\n"
     )
 
@@ -225,14 +228,22 @@ class Grader:
         return self.results.get(self.key(model, memory_id))
 
     def grade(
-        self, model: str, store: Store, memory: Memory, scope: Sequence[str], items: Sequence[Item]
+        self,
+        model: str,
+        store: Store,
+        memory: Memory,
+        scope: Sequence[str],
+        items: Sequence[Item],
+        *,
+        touched: Sequence[str] = (),
     ) -> GradeRecord:
-        """`items` are the span's entries as the extractor read them."""
+        """`items` are the span's entries as the extractor read them; `touched`
+        the scopes of the directories the span worked in (`extract.touch`)."""
         recorded = self.done(model, memory.id)
         if recorded is not None:
             return recorded
         answer = claude.ask(
-            context(self.prompt.text, scope, items),
+            context(self.prompt.text, scope, touched, items),
             message(memory, existing(store, memory)),
             parse_grade,
             self.model,

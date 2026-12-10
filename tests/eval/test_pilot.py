@@ -5,6 +5,7 @@ judge, and reported with the history run's extrapolation."""
 from __future__ import annotations
 
 import json
+import shutil
 import signal
 import stat
 from collections.abc import Generator, Iterator
@@ -24,6 +25,7 @@ from bog.store.files import Memory
 from bog.store.store import Draft, Store
 from tests.conftest import NOW, StubClaude
 from tests.eval.builder import START, T
+from tests.test_context import repo
 
 SESSIONS = 8
 UUIDS_PER_SESSION = 1000
@@ -287,6 +289,71 @@ def test_a_prompt_written_twice_is_one_start_after_the_entry_before_it() -> None
 
 
 # --- extraction, grading and the report -------------------------------------------------
+
+
+ADMIN = ["repo:example-org/admin", "dir:~/w/admin"]
+BOAT_OPS = ["repo:example-org/boat-ops", "dir:~/w/boat-ops"]
+
+
+def worked_elsewhere(s: Setup, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """Every session rewritten to run in the repo admin and edit a file in
+    the repo boat-ops: the directory boat-ops is in."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test Author")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "author@example.com")
+    w = s.work / "home" / "w"
+    for name in ("admin", "boat-ops"):
+        (repo(w / name, origin=f"git@git.example:example-org/{name}.git") / "src").mkdir()
+    for k in range(SESSIONS):
+        t = T(cwd=str(w / "admin"), session=f"s{k}", start=START + timedelta(days=k))
+        t.n = k * UUIDS_PER_SESSION
+        t.prompt(f"{SECRET_PROMPT} {k}")
+        t.tool("Edit", file_path=str(w / "boat-ops" / "src" / "relay.py"))
+        t.text(f"answer {k}")
+        t.write(s.projects / "-alpha" / f"s{k}.jsonl")
+    return w / "boat-ops"
+
+
+def test_a_sampled_span_records_the_repositories_it_worked_in_and_the_judge_is_told_them(
+    setup: Setup, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    elsewhere = worked_elsewhere(setup, monkeypatch)
+    assert new(setup, "p1", "--spans", "1", "--buckets", "1", "--models", "sonnet") == EXIT_OK
+    (span,) = opened(setup).manifest.sample
+    assert (span.scope, span.touched) == (ADMIN, [*ADMIN, *BOAT_OPS])
+    # Grading reads the manifest's resolution, not the disk.
+    shutil.rmtree(elsewhere)
+    claude_stub.queue(drafted(lesson("alpha", [first_prompt(span)])), verdicts())
+    assert go(setup) == EXIT_OK
+    judged = cast(str, claude_stub.calls()[-1]["system"]).split("<session>\n")[1].split("</session>")[0]
+    assert judged == (
+        "The session's project: repo:example-org/admin, dir:~/w/admin\n"
+        "Repositories the span worked in: repo:example-org/boat-ops, dir:~/w/boat-ops\n"
+    )
+
+
+def test_a_span_that_worked_only_in_its_own_directory_tells_the_judge_its_project_alone(
+    setup: Setup, claude_stub: StubClaude
+) -> None:
+    assert new(setup, "p1", "--spans", "1", "--buckets", "1", "--models", "sonnet") == EXIT_OK
+    (span,) = opened(setup).manifest.sample
+    claude_stub.queue(drafted(lesson("alpha", [first_prompt(span)])), verdicts())
+    assert go(setup) == EXIT_OK
+    judged = cast(str, claude_stub.calls()[-1]["system"]).split("<session>\n")[1].split("</session>")[0]
+    assert judged == f"The session's project: {', '.join(span.scope) or 'none'}\n"
+
+
+def test_a_manifest_from_before_touched_scopes_loads_with_none(setup: Setup) -> None:
+    assert new(setup, "p1", "--spans", "2", "--buckets", "2") == EXIT_OK
+    path = opened(setup).dir / p.MANIFEST
+    raw = json.loads(path.read_text())
+    for span in raw["sample"]:
+        del span["touched"]
+    path.write_text(json.dumps(raw))
+    sample = opened(setup).manifest.sample
+    assert len(sample) == 2 and all(span.touched == [] for span in sample)
 
 
 def run_happy_path(setup: Setup, claude_stub: StubClaude, *more: str) -> int:

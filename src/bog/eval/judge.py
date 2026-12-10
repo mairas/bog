@@ -9,7 +9,10 @@ Two stages, each one model call per turn:
    pool as it read when that turn started (session_pool), and the ways the
    turn's own pool differs from it: memories added, memories that read
    differently at the turn, and the ids of listed ones that are not
-   candidates.
+   candidates. A turn's pool matches the context at its prompt
+   (touched.Contexts): the session's own scopes and those of the
+   directories it worked in by then, so a repo the session moved into adds
+   its memories from the next turn on, as memories added.
 2. grade: memories in full, as they read when the turn started, against the
    turn and hindsight; per memory, short assessments of topicality, validity
    at the turn and novelty, a grade, a stale-or-misleading flag and the
@@ -54,7 +57,6 @@ from pathlib import Path
 from typing import cast
 
 from bog import claude
-from bog.context import Context
 from bog.eval import replay as r
 from bog.eval.exposure import ExposureLog
 from bog.eval.instructions import Loaded, instruction_files
@@ -72,6 +74,7 @@ from bog.eval.results import (
     string,
 )
 from bog.eval.store_adapter import Adapter
+from bog.eval.touched import Contexts
 from bog.prompts import Prompt
 from bog.recall import Held
 from bog.store.files import Memory, format_time
@@ -503,17 +506,19 @@ def held(session: r.Session, turn: r.Turn, log: ExposureLog) -> Held:
     return Held(frozenset(log.saves_in_context(turn.start)), session.session_id, context_started(session, turn.start))
 
 
-def pool(adapter: Adapter, context: Context, session: r.Session, turn: r.Turn, log: ExposureLog) -> list[Memory]:
+def pool(adapter: Adapter, contexts: Contexts, session: r.Session, turn: r.Turn, log: ExposureLog) -> list[Memory]:
     """The candidates: the memories available at the turn's start whose
-    scope matches the session's or is everywhere, less what it holds of its
-    own."""
+    scope matches the context at its prompt or is everywhere, less what the
+    session holds of its own."""
+    context = contexts.at(turn.start)
     return adapter.pool(context, session.session_id, turn_start(turn), held(session, turn, log))
 
 
-def session_pool(adapter: Adapter, context: Context, session: r.Session, log: ExposureLog) -> list[Memory]:
+def session_pool(adapter: Adapter, contexts: Contexts, session: r.Session, log: ExposureLog) -> list[Memory]:
     """Stage 1's list for every turn of the session: its first turn's pool,
-    so it holds nothing from after any turn's start."""
-    return pool(adapter, context, session, session.turns[0], log)
+    so it holds nothing from after any turn's start; what a later turn's
+    wider context adds reaches stage 1 as memories added."""
+    return pool(adapter, contexts, session, session.turns[0], log)
 
 
 # --- the judge ------------------------------------------------------------------------

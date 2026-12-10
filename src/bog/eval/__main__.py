@@ -13,6 +13,10 @@
         [--projects DIR] [--store DIR] [--config PATH] [--models M...]
     pilot RUN [--judge-model M] [--judge-effort E]
 
+`new` fixes what later passes read of the disk: each session's own scopes
+and the scopes of every directory its transcript shows it working in
+(touched.resolve), so replays and judging never run git.
+
 Every command takes --runs DIR (default ~/.bog/eval/runs). Output names
 runs, sessions by count and figures only, never transcript or memory text.
 Exit status: 0 when everything ran; 1 when a turn or stage failed and the
@@ -32,7 +36,7 @@ from functools import partial
 from pathlib import Path
 
 from bog import claude, config
-from bog.context import Context, detect
+from bog.context import ProjectScopes, detect
 from bog.eval import exposure as x
 from bog.eval import injectors as inj
 from bog.eval import judge as j
@@ -56,6 +60,7 @@ from bog.eval.run import (
     write_private,
 )
 from bog.eval.store_adapter import DEFAULT_LAG, Adapter
+from bog.eval.touched import resolve
 from bog.prompts import bundled
 from bog.store.files import LAYERS
 from bog.store.store import Store
@@ -90,10 +95,6 @@ def _log(run: Run, session: r.Session, adapter: Adapter, priors: dict[str, list[
     return x.build(session, run.hidden(), priors.get(session.session_id), adapter, run.manifest.source_key)
 
 
-def _context(run: Run, session: r.Session) -> Context:
-    return Context(tuple(run.manifest.scopes.get(session.session_id, [])))
-
-
 # --- new ------------------------------------------------------------------------------
 
 
@@ -110,6 +111,9 @@ def cmd_new(args: argparse.Namespace) -> int:
     pinned = load_instructions(Path(args.instructions)) if args.instructions else None
     instructions: dict[str, Loaded] = {}
     scopes: dict[str, list[str]] = {}
+    touched: dict[str, dict[str, list[str]]] = {}
+    skip = settings.extract.skip_tools
+    projects = ProjectScopes(settings)
     strata: dict[str, set[str]] = {}
     for t in turns:
         strata.setdefault(t.session, set()).add(t.stratum)
@@ -120,6 +124,7 @@ def cmd_new(args: argparse.Namespace) -> int:
             raise UsageError(f"{t.path} holds another session than {t.session}")
         cwd = session.cwds[0] if session.cwds else None
         scopes[t.session] = list(detect(effective_cwd(cwd), settings).scopes) if cwd else []
+        touched[t.session] = resolve(session.entries, skip, projects)
         if pinned is None:
             instructions[t.session] = instruction_files(cwd, Path.home())
         elif t.session not in pinned:
@@ -141,6 +146,8 @@ def cmd_new(args: argparse.Namespace) -> int:
         scopes,
         halves,
         turns,
+        touched,
+        list(skip),
     )
     Run.create(args.runs, args.run, manifest, pinned if pinned is not None else instructions)
     by_half = {h: sum(1 for v in halves.values() if v == h) for h in r.HALVES}
@@ -163,10 +170,10 @@ def cmd_judge(args: argparse.Namespace) -> int:
         judge = _judge(run, adapter, args.model, args.effort, args.retry_failed)
         for session, turns in run.sessions(args.half):
             log = _log(run, session, adapter, priors)
-            context = _context(run, session)
-            listed = j.session_pool(adapter, context, session, log)
+            contexts = run.contexts(session)
+            listed = j.session_pool(adapter, contexts, session, log)
             for _, turn in turns:
-                candidates = j.pool(adapter, context, session, turn, log)
+                candidates = j.pool(adapter, contexts, session, turn, log)
                 for rec in judge.judge_turn(session, turn, candidates, listed):
                     counts[rec.status] += 1
     print(f"judge {args.run} ({args.half}): {counts[j.OK]} stages ok, {counts[j.FAILED]} failed")
@@ -214,7 +221,7 @@ def cmd_inject(args: argparse.Namespace) -> int:
         for session, turns in run.sessions(args.half):
             log = _log(run, session, adapter, priors)
             replay = inj.Replay(
-                adapter, _context(run, session), session, log, variant, latency, queries, run.manifest.seed
+                adapter, run.contexts(session), session, log, variant, latency, queries, run.manifest.seed
             )
             for sampled, turn in turns:
                 record = results.get((session.session_id, turn.index))

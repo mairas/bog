@@ -18,6 +18,7 @@ from bog.eval import replay as r
 from bog.eval.instructions import Loaded
 from bog.eval.results import Results
 from bog.eval.store_adapter import Adapter
+from bog.eval.touched import Contexts
 from bog.prompts import bundled
 from bog.store.files import Memory
 from bog.store.store import Draft, Store
@@ -25,7 +26,7 @@ from tests.conftest import NOW, StubClaude
 from tests.eval.builder import START, T
 
 REPO = "repo:example-org/widget"
-CONTEXT = Context((REPO,))
+CONTEXT = Contexts(Context((REPO,)))
 OTHER = r.Hidden(("mcp__notes__",), ("## Notes for project",))
 
 
@@ -399,6 +400,23 @@ def test_the_pool_leaves_out_own_saves_until_a_compaction_drops_them(work: Path,
     log = x.build(session)
     in_pool = [[m.id for m in j.pool(adapter, CONTEXT, session, t, log)] for t in session.turns]
     assert in_pool == [[], [], [mine.id]]
+
+
+def test_a_turn_after_work_in_another_repo_pools_its_memories(work: Path, store: Store, project: Path) -> None:
+    beta = "repo:example-org/beta"
+    own = save(store, "Own")
+    other = save(store, "Beta's", "", beta)
+    s = T(cwd=str(project))
+    s.prompt("fix the beta driver")
+    s.result(s.call("Edit", file_path="/work/beta/pump.py"))
+    s.prompt("next")
+    session = r.load_session(s.write(work / "s1.jsonl"))
+    adapter = Adapter(store, lag=timedelta(0))
+    log = x.build(session)
+    contexts = Contexts(CONTEXT.own, session.entries, {"/work/beta": [beta]})
+    in_pool = [[m.id for m in j.pool(adapter, contexts, session, t, log)] for t in session.turns]
+    assert in_pool == [[own.id], [own.id, other.id]]
+    assert [m.id for m in j.session_pool(adapter, contexts, session, log)] == [own.id]
 
 
 def test_results_ignore_a_line_of_another_shape(work: Path) -> None:

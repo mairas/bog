@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import stat
 from collections.abc import Iterator
 from datetime import timedelta
@@ -8,14 +9,17 @@ from pathlib import Path
 
 import pytest
 
+from bog.context import Context
+from bog.eval import replay as r
 from bog.eval.__main__ import EXIT_ABORT, EXIT_OK, EXIT_USAGE, main
-from bog.eval.run import Run
+from bog.eval.run import MANIFEST, Run, UsageError
 from bog.eval.store_adapter import Adapter
 from bog.importer import import_file
 from bog.store.files import Memory
-from bog.store.store import Store
+from bog.store.store import Draft, Store
 from tests.conftest import NOW, StubClaude
 from tests.eval.builder import START, T, stamp
+from tests.test_context import repo
 
 SECRET_PROMPT = "pump gasket leaking on my-boat.local"
 TITLE = "Pump gasket torque on the widget"
@@ -250,3 +254,100 @@ def test_one_session_per_stratum_cannot_be_split(setup: Setup, capsys: pytest.Ca
     setup.turns.write_text(first + "\n")
     assert new(setup) == EXIT_USAGE
     assert "cannot be in both halves" in capsys.readouterr().err
+
+
+# --- repositories a session worked in -----------------------------------------------
+
+BETA = "repo:example-org/beta"
+BETA_TITLE = "Beta driver timing"
+
+
+class Worked:
+    def __init__(self, setup: Setup, alpha: Path, beta: Path, sessions: dict[str, Path]) -> None:
+        self.setup, self.alpha, self.beta, self.sessions = setup, alpha, beta, sessions
+
+
+@pytest.fixture
+def worked(setup: Setup, work: Path, monkeypatch: pytest.MonkeyPatch) -> Worked:
+    """Two sessions in the repo alpha whose first turn edits a file in the
+    repo beta, and a memory scoped to beta."""
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", "/dev/null")
+    monkeypatch.setenv("GIT_CONFIG_NOSYSTEM", "1")
+    for role in ("AUTHOR", "COMMITTER"):
+        monkeypatch.setenv(f"GIT_{role}_NAME", "Test Author")
+        monkeypatch.setenv(f"GIT_{role}_EMAIL", "author@example.com")
+    home = work / "home" / "w"
+    alpha = repo(home / "alpha", origin="git@git.example:example-org/alpha.git")
+    beta = repo(home / "beta", origin="git@git.example:example-org/beta.git")
+    (beta / "src").mkdir()
+    lines: list[str] = []
+    sessions: dict[str, Path] = {}
+    for k, session in enumerate(("s1", "s2")):
+        t = T(cwd=str(alpha), session=session, start=START + timedelta(hours=k))
+        t.prompt("fix the pump driver")
+        t.result(t.call("Edit", file_path=str(beta / "src" / "pump.py")))
+        t.prompt("how is the driver timed?")
+        sessions[session] = t.write(work / "worked" / f"{session}.jsonl")
+        for turn, stratum in ((0, "first"), (1, "pre-compaction")):
+            line = {"session": session, "path": str(sessions[session]), "turn": turn, "stratum": stratum}
+            lines.append(json.dumps({**line, "probability": 0.5}))
+    setup.turns.write_text("\n".join(lines) + "\n")
+    with Store(setup.store_dir) as store:
+        store.save(Draft("learning", BETA_TITLE, BETA_TITLE, "", (BETA,), created=START - timedelta(days=3)), NOW)
+    return Worked(setup, alpha, beta, sessions)
+
+
+def test_new_records_the_directories_a_session_worked_in(worked: Worked) -> None:
+    assert new(worked.setup) == EXIT_OK
+    touched = Run.open(worked.setup.runs, "r1").manifest.touched
+    assert touched is not None
+    assert BETA in touched["s1"][str(worked.beta / "src")]
+
+
+def test_a_replayed_context_reads_the_manifest_not_the_disk(worked: Worked) -> None:
+    assert new(worked.setup) == EXIT_OK
+    shutil.rmtree(worked.beta)
+    run = Run.open(worked.setup.runs, "r1")
+    session = r.load_session(worked.sessions["s1"])
+    first, second = session.turns
+    contexts = run.contexts(session)
+    assert BETA not in contexts.at(first.start).scopes
+    assert BETA in contexts.at(second.start).scopes
+
+
+def test_the_judge_pools_a_worked_in_repos_memory_from_the_next_turn_on(
+    worked: Worked, claude_stub: StubClaude
+) -> None:
+    assert new(worked.setup) == EXIT_OK
+    claude_stub.queue(shortlist(), shortlist(), shortlist(), shortlist())
+    assert main(worked.setup.args("judge", "r1")) == EXIT_OK
+    calls = claude_stub.calls()
+    assert len(calls) == 4
+    seen = [BETA_TITLE in str(c["system"]) + str(c["stdin"]) for c in calls]
+    assert seen == [False, True, False, True]
+
+
+def test_a_manifest_without_the_map_gives_the_sessions_own_context(worked: Worked) -> None:
+    assert new(worked.setup) == EXIT_OK
+    run = Run.open(worked.setup.runs, "r1")
+    path = run.dir / MANIFEST
+    raw = json.loads(path.read_text())
+    del raw["touched"], raw["skip_tools"]
+    path.write_text(json.dumps(raw))
+    run = Run.open(worked.setup.runs, "r1")
+    assert run.manifest.touched is None
+    session = r.load_session(worked.sessions["s1"])
+    own = Context(tuple(run.manifest.scopes["s1"]))
+    contexts = run.contexts(session)
+    assert {contexts.at(k) for k in range(len(session.entries))} == {own}
+
+
+@pytest.mark.parametrize("touched", ["x", {"s1": ["x"]}, {"s1": {"/d": "x"}}, {"s1": {"/d": [1]}}])
+def test_a_malformed_map_makes_the_manifest_unreadable(worked: Worked, touched: object) -> None:
+    assert new(worked.setup) == EXIT_OK
+    path = Run.open(worked.setup.runs, "r1").dir / MANIFEST
+    raw = json.loads(path.read_text())
+    raw["touched"] = touched
+    path.write_text(json.dumps(raw))
+    with pytest.raises(UsageError, match="manifest is unreadable"):
+        Run.open(worked.setup.runs, "r1")
