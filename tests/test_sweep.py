@@ -15,7 +15,7 @@ from pathlib import Path
 
 import pytest
 
-from bog import claude, failures, summarize, sweep, transcripts
+from bog import claude, config, failures, summarize, sweep, transcripts
 from bog.state import LOG_DIR, STATE_DIR
 from bog.store.files import Memory
 from bog.store.store import Store, StoreError
@@ -836,3 +836,115 @@ def test_a_session_parked_behind_its_last_entry_is_extracted_and_takes_a_cap_slo
     assert report is not None and report.extracted == 1
     assert extracted(env) == ["s-grown"]
     assert through(env, "s-grown") == grown.entries[-1]["uuid"] and not state.load_span(env.root, "s-grown").parked
+
+
+# --- retention ----------------------------------------------------------------
+
+
+def old_session(env: Env, sid: str = "s-closed") -> Path:
+    from bog.state import SPAN_FILE, session_dir
+
+    directory = session_dir(env.root, sid)
+    directory.mkdir(parents=True)
+    (directory / "request.json").write_text("{}")
+    (directory / SPAN_FILE).write_text("{}")
+    at = (NOW - timedelta(hours=25)).timestamp()
+    for path in (directory / "request.json", directory / SPAN_FILE, directory):
+        os.utime(path, (at, at))
+    return directory
+
+
+def old_log_line(env: Env) -> Path:
+    path = env.root / LOG_DIR / "injections.jsonl"
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(json.dumps({"at": (NOW - timedelta(days=400)).isoformat()}) + "\n")
+    return path
+
+
+def retention_stamp(env: Env) -> dict[str, object] | None:
+    from bog.state import read_json
+
+    return read_json(env.root / STATE_DIR / sweep.RETENTION_STAMP)
+
+
+def test_a_sweep_with_no_retention_stamp_prunes_trims_and_writes_it(env: Env, claude_stub: StubClaude) -> None:
+    directory = old_session(env)
+    log = old_log_line(env)
+    env.run()
+    assert sorted(p.name for p in directory.iterdir()) == ["extract.json"]
+    assert log.read_text() == ""
+    assert retention_stamp(env) == {"at": NOW.isoformat()}
+
+
+def test_a_sweep_within_a_day_of_the_stamp_does_not_prune(env: Env, claude_stub: StubClaude) -> None:
+    env.run(NOW - timedelta(hours=23))
+    directory = old_session(env)
+    log = old_log_line(env)
+    env.run()
+    assert sorted(p.name for p in directory.iterdir()) == ["extract.json", "request.json"]
+    assert log.read_text() != ""
+    env.run(NOW + timedelta(hours=1))
+    assert sorted(p.name for p in directory.iterdir()) == ["extract.json"]
+    assert retention_stamp(env) == {"at": (NOW + timedelta(hours=1)).isoformat()}
+
+
+def test_retention_runs_while_background_work_is_paused(env: Env, claude_stub: StubClaude) -> None:
+    failures.pause(env.root, NOW, "usage limit reached")
+    directory = old_session(env)
+    report = env.run()
+    assert report is not None and report.stopped == "paused"
+    assert sorted(p.name for p in directory.iterdir()) == ["extract.json"]
+
+
+def test_a_session_open_in_claude_code_beside_the_transcripts_is_not_pruned(env: Env, claude_stub: StubClaude) -> None:
+    from tests.test_running import STARTED, Processes, instance
+
+    directory = old_session(env)
+    instances = env.transcripts.parent / "sessions"
+    instances.mkdir()
+    instance(instances, 101, session="s-closed")
+    processes = Processes({101: STARTED})
+    sweep.run(env.root, env.transcripts, lambda: NOW, processes)
+    assert sorted(p.name for p in directory.iterdir()) == ["extract.json", "request.json"]
+    assert processes.asked == [{101}]
+
+
+def test_a_failed_retention_is_recorded_and_the_sweep_goes_on(
+    env: Env, claude_stub: StubClaude, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from bog import retention
+
+    trim, broken = retention.trim_logs, [True]
+
+    def trim_logs(root: Path, now: datetime, keep: timedelta) -> None:
+        if broken:
+            raise OSError(errno.EACCES, "Permission denied")
+        trim(root, now, keep)
+
+    monkeypatch.setattr(retention, "trim_logs", trim_logs)
+    env.session("s-quiet", conversation(env.project))
+    claude_stub.queue(FIRST)
+    report = env.run()
+    assert report is not None and report.summarized == 1
+    [failure] = failures.outstanding(env.root)
+    assert (failure.job, failure.unit) == (sweep.RETENTION_JOB, sweep.RUN_UNIT)
+    assert "Permission denied" in failure.detail
+
+    broken.clear()
+    claude_stub.queue()
+    env.run(NOW + timedelta(hours=1))
+    assert failures.outstanding(env.root) != [], "retried a day later, not at the next sweep"
+    env.run(NOW + timedelta(days=1))
+    assert failures.outstanding(env.root) == []
+
+
+def test_an_invalid_config_skips_retention_until_it_is_fixed(env: Env, claude_stub: StubClaude) -> None:
+    directory = old_session(env)
+    env.config("[retention]\nsession_hours = 0\n")
+    with pytest.raises(config.ConfigError, match=r"retention\.session_hours"):
+        env.run()
+    assert retention_stamp(env) is None
+    assert sorted(p.name for p in directory.iterdir()) == ["extract.json", "request.json"]
+    env.config(LIVE_OFF)
+    env.run(NOW + timedelta(minutes=15))
+    assert sorted(p.name for p in directory.iterdir()) == ["extract.json"]

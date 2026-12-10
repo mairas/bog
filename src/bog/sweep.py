@@ -45,6 +45,15 @@ watermark start past sessions not yet summarized. Each
 session handled is appended to `log/sweep.jsonl`. Writes, backoff and
 pauses take the time they happen, not the run's start: a session can be
 resumed while the run is under way.
+
+Before any of that, at most once a day and even while background work is
+paused, the sweep applies retention (`bog.retention`): it prunes closed
+sessions' state, judging which sessions are open from Claude Code's
+instance files beside the transcript root, and trims the logs. The stamp in
+`state/retention.json` is written before it runs, so a failed pass is
+tried again the next day; the failure is recorded under the retention job
+and the sweep's own work goes on. A config that cannot be read is left to
+the sweep's own failure, and retention runs once it is fixed.
 """
 
 from __future__ import annotations
@@ -61,7 +70,7 @@ from functools import partial
 from pathlib import Path
 from typing import cast
 
-from bog import claude, config, extract, failures, summarize
+from bog import claude, config, extract, failures, retention, running, summarize
 from bog.context import detect
 from bog.mask import scrub
 from bog.scopes import DIR_PREFIX, REPO_PREFIX
@@ -92,6 +101,11 @@ MAX_ATTEMPTS = 5
 BACKOFF_BASE = timedelta(hours=1)  # doubled after each failed attempt
 # Timeouts since the transcript changed before one counts as a failed attempt rather than a run-stopping abort.
 TIMEOUTS_BEFORE_FAILED = 2
+RETENTION_JOB = "retention"
+RETENTION_STAMP = "retention.json"
+RETENTION_EVERY = timedelta(days=1)
+# Claude Code's instance files, beside its transcript root.
+INSTANCES_DIR = "sessions"
 NO_SCOPE = "no-scope"
 NO_GIT = "git did not run"
 ELIGIBLE = "eligible"
@@ -256,7 +270,12 @@ def _fail(root: Path, sid: str, entry: Entry, last: datetime, detail: str, now: 
     return f"attempt {entry.attempts} of {MAX_ATTEMPTS}"
 
 
-def run(root: Path, transcripts: Path, clock: summarize.Clock) -> Report | None:
+def run(
+    root: Path,
+    transcripts: Path,
+    clock: summarize.Clock,
+    starts: running.Starts = running.checked_process_starts,
+) -> Report | None:
     """None when another sweep holds the lock."""
     fd = os.open(private_dir(root / STATE_DIR) / LOCK_FILE, os.O_RDWR | os.O_CREAT, PRIVATE_FILE)
     try:
@@ -264,9 +283,35 @@ def run(root: Path, transcripts: Path, clock: summarize.Clock) -> Report | None:
             fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return None
+        _retain(root, transcripts.parent / INSTANCES_DIR, clock(), starts)
         return _run(root, transcripts, clock)
     finally:
         os.close(fd)
+
+
+def _retain(root: Path, instances: Path, now: datetime, starts: running.Starts) -> None:
+    """Retention, when a day has passed since it last ran; a failure is recorded, not raised."""
+    stamp = root / STATE_DIR / RETENTION_STAMP
+    last = (read_json(stamp) or {}).get("at")
+    try:
+        due = not isinstance(last, str) or now - datetime.fromisoformat(last) >= RETENTION_EVERY
+    except (ValueError, TypeError):
+        due = True
+    if not due:
+        return
+    try:
+        settings = config.load(root / config.CONFIG_FILE).retention
+    except config.ConfigError:
+        return  # the sweep records it, and retention runs once the config is fixed
+    write_json(stamp, {"at": now.isoformat()})
+    try:
+        retention.trim_logs(root, now, timedelta(days=settings.log_days))
+        retention.prune_sessions(root, instances, now, timedelta(hours=settings.session_hours), starts)
+    except Exception as e:
+        detail = f"retention error: {type(e).__name__}: {e}"
+        failures.record(root, RETENTION_JOB, RUN_UNIT, detail, now, _never_store(root))
+        return
+    failures.succeed(root, RETENTION_JOB, RUN_UNIT)
 
 
 def _run(root: Path, transcripts: Path, clock: summarize.Clock) -> Report:
