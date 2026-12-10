@@ -64,7 +64,7 @@ session, pausing background work.
 from __future__ import annotations
 
 import re
-from collections.abc import Callable, Collection, Iterator
+from collections.abc import Callable, Collection, Iterator, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -419,14 +419,18 @@ def known_lines(store: Store, span: Span) -> str:
     return "\n".join(lines)
 
 
+def elsewhere(scope: Sequence[str], touched: Sequence[str]) -> list[str]:
+    """The touched scopes that are not the session's own."""
+    own = {fold(s) for s in scope}
+    return [s for s in touched if fold(s) not in own]
+
+
 def draft_message(
     scope: tuple[str, ...], touched: tuple[str, ...], known: str, text: str, part: int, parts: int
 ) -> str:
-    own = {fold(s) for s in scope}
-    elsewhere = [s for s in touched if fold(s) not in own]
     return (
         f"<session>\nThe session's project: {', '.join(scope) or 'none'}\n"
-        f"Repositories the span worked in: {', '.join(elsewhere) or 'none'}\n</session>\n\n"
+        f"Repositories the span worked in: {', '.join(elsewhere(scope, touched)) or 'none'}\n</session>\n\n"
         f"<already-in-bog>\n{known}\n</already-in-bog>\n\n"
         f'<span part="{part} of {parts}">\n{text}</span>\n'
     )

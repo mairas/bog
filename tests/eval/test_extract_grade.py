@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import cast
@@ -107,6 +108,39 @@ def test_the_judge_sees_the_whole_span_and_which_entries_the_memory_cites(
     assert "Relay coils need a flyback diode" in message.split("<memory")[1]
 
 
+CHART = ("repo:example-org/chart", "dir:~/w/chart")
+
+
+def test_the_judge_is_told_the_repositories_the_span_worked_in_besides_its_project(
+    store: Store, grader: g.Grader, now: datetime, claude_stub: StubClaude
+) -> None:
+    claude_stub.queue(verdicts())
+    grader.grade("haiku", store, lesson(store, now), SCOPE, ITEMS, touched=(*SCOPE, *CHART))
+    assert element(system(claude_stub), "session") == (
+        "The session's project: repo:example-org/boat-ops\n"
+        "Repositories the span worked in: repo:example-org/chart, dir:~/w/chart\n"
+    )
+
+
+@pytest.mark.parametrize("touched", [(), SCOPE, ("repo:Example-Org/Boat-Ops",)])
+def test_a_span_that_worked_only_in_its_own_project_names_no_other_repository(
+    store: Store, grader: g.Grader, now: datetime, claude_stub: StubClaude, touched: tuple[str, ...]
+) -> None:
+    claude_stub.queue(verdicts())
+    grader.grade("haiku", store, lesson(store, now), SCOPE, ITEMS, touched=touched)
+    assert element(system(claude_stub), "session") == "The session's project: repo:example-org/boat-ops\n"
+
+
+def test_a_session_with_no_project_is_told_the_repositories_its_span_worked_in(
+    store: Store, grader: g.Grader, now: datetime, claude_stub: StubClaude
+) -> None:
+    claude_stub.queue(verdicts())
+    grader.grade("haiku", store, lesson(store, now), (), ITEMS, touched=CHART)
+    assert element(system(claude_stub), "session") == (
+        "The session's project: none\nRepositories the span worked in: repo:example-org/chart, dir:~/w/chart\n"
+    )
+
+
 def test_memories_from_one_span_share_the_system_prompt_that_holds_the_span(
     store: Store, grader: g.Grader, now: datetime, claude_stub: StubClaude
 ) -> None:
@@ -202,6 +236,21 @@ def test_a_graded_memory_is_not_graded_again(work: Path, store: Store, now: date
     assert resumed.done("haiku", memory.id) == first
     assert resumed.grade("haiku", store, memory, SCOPE, ITEMS) == first
     assert claude_stub.calls() == []
+
+
+def test_a_grade_under_the_prompt_before_touched_repositories_is_not_reused(
+    work: Path, store: Store, now: datetime, claude_stub: StubClaude
+) -> None:
+    memory = lesson(store, now)
+    prompt = bundled(g.PROMPT_NAME, work / "prompts.jsonl")
+    results = g.grade_results(work / "grades.jsonl")
+    old = replace(prompt, version="extract-grade-3")
+    claude_stub.queue(verdicts(), verdicts())
+    g.Grader(results, old).grade("haiku", store, memory, SCOPE, ITEMS)
+    current = g.Grader(results, prompt)
+    assert current.done("haiku", memory.id) is None
+    assert current.grade("haiku", store, memory, SCOPE, ITEMS).prompt_version == prompt.version
+    assert len(claude_stub.calls()) == 2
 
 
 def test_another_judge_model_grades_afresh(work: Path, store: Store, now: datetime, claude_stub: StubClaude) -> None:
