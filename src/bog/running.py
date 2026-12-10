@@ -27,10 +27,24 @@ PS_TIMEOUT_S = 5
 Starts = Callable[[Collection[int]], Mapping[int, str]]
 
 
+class ProcessTableUnreadable(Exception):
+    """`ps` could not run or timed out: which processes live is unknown."""
+
+
 def process_starts(pids: Collection[int]) -> dict[int, str]:
+    """As `checked_process_starts`, but a process table that cannot be read
+    is no process alive, so a reader that only shows markers shows none."""
+    try:
+        return checked_process_starts(pids)
+    except ProcessTableUnreadable:
+        return {}
+
+
+def checked_process_starts(pids: Collection[int]) -> dict[int, str]:
     """Each live pid's start time as `ps -o lstart` prints it; a pid that is
     not alive is absent. One `ps` for every pid; the C locale and UTC give
-    the format and zone Claude Code writes `procStart` in."""
+    the format and zone Claude Code writes `procStart` in. Raises
+    ProcessTableUnreadable when `ps` cannot run or times out."""
     if not pids:
         return {}
     try:
@@ -41,8 +55,8 @@ def process_starts(pids: Collection[int]) -> dict[int, str]:
             timeout=PS_TIMEOUT_S,
             env={**os.environ, "LC_ALL": "C", "TZ": "UTC0"},
         )
-    except (OSError, subprocess.TimeoutExpired):
-        return {}
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise ProcessTableUnreadable(f"ps: {type(e).__name__}: {e}") from None
     # ps exits 1 when a pid is gone; the live ones are still listed.
     starts: dict[int, str] = {}
     for line in result.stdout.splitlines():
@@ -55,7 +69,8 @@ def process_starts(pids: Collection[int]) -> dict[int, str]:
 def running(directory: Path = SESSIONS_ROOT, starts: Starts = process_starts) -> dict[str, str]:
     """Sessions with a live interactive instance, each `busy` while any of its
     instances runs a turn, else `idle`. A file whose pid is gone, or now names
-    a process started at another time, is stale."""
+    a process started at another time, is stale. Whatever `starts` raises
+    reaches the caller."""
     try:
         paths = [Path(entry.path) for entry in os.scandir(directory) if entry.name.endswith(".json")]
     except OSError:

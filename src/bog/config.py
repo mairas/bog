@@ -43,6 +43,10 @@ of the wrong shape, is refused with the file and the key named.
     span_minutes = 240                # or its first entry is this old
     live = true                       # live capture: hooks and the sweep extract
                                       # as sessions go on; false turns it off
+
+    [retention]                       # what the sweep prunes, at most once a day
+    session_hours = 24                # a closed session's state, but for its span
+                                      # state, this long after its last activity
 """
 
 from __future__ import annotations
@@ -80,6 +84,7 @@ DEFAULT_SWEEP_CAP = 20
 # Starting values for when a span is due; the extraction pilot tunes them.
 DEFAULT_SPAN_CHARS = 200_000
 DEFAULT_SPAN_MINUTES = 240
+DEFAULT_SESSION_HOURS = 24
 
 
 @dataclass(frozen=True)
@@ -130,6 +135,11 @@ class Extract:
 
 
 @dataclass(frozen=True)
+class Retention:
+    session_hours: int = DEFAULT_SESSION_HOURS
+
+
+@dataclass(frozen=True)
 class Config:
     models: Models = Models()
     never_store: tuple[re.Pattern[str], ...] = ()
@@ -138,6 +148,7 @@ class Config:
     recall: Recall = Recall()
     sweep: Sweep = Sweep()
     extract: Extract = Extract()
+    retention: Retention = Retention()
 
 
 class ConfigError(ValueError):
@@ -171,7 +182,7 @@ def load(path: Path) -> Config:
 
 
 def _config(data: dict[str, object]) -> Config:
-    _known(data, ("never_store", "models", "umbrellas", "remote", "recall", "sweep", "extract"), "")
+    _known(data, ("never_store", "models", "umbrellas", "remote", "recall", "sweep", "extract", "retention"), "")
     never_store = _patterns(data.get("never_store", []))
     return Config(
         models=_models(data.get("models", {})),
@@ -181,6 +192,7 @@ def _config(data: dict[str, object]) -> Config:
         recall=_recall(data.get("recall", {})),
         sweep=_sweep(data.get("sweep", {})),
         extract=_extract(data.get("extract", {})),
+        retention=_retention(data.get("retention", {})),
     )
 
 
@@ -341,3 +353,13 @@ def _extract(value: object) -> Extract:
     if not isinstance(live, bool):
         raise ConfigError("extract.live must be true or false")
     return Extract(skip_tools=_strings(table.get("skip_tools", []), "extract.skip_tools"), live=live, **counts)
+
+
+def _retention(value: object) -> Retention:
+    table = _table(value, "retention")
+    _known(table, (f.name for f in fields(Retention)), "retention.")
+    default = Retention()
+    counts = {
+        key: _positive_int(table.get(key, getattr(default, key)), f"retention.{key}") for key in ("session_hours",)
+    }
+    return Retention(**counts)
