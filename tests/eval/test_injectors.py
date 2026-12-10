@@ -206,6 +206,53 @@ def test_a_requery_after_the_first_call_into_another_repo_has_its_scope(
     ]
 
 
+BETA = "repo:example-org/beta"
+
+
+def into_beta_then(work: Path, *steps: str) -> tuple[r.Session, Contexts]:
+    """A first turn that edits in another repo, then a second turn; steps
+    put a compaction ("compact") or a tool call ("bash") in the second."""
+    s = T()
+    s.prompt("open the beta checkout")
+    s.result(s.call("Edit", file_path="/work/beta/src/pump.py"))
+    s.prompt("pump gasket leaking again")
+    for step in steps:
+        if step == "compact":
+            s.compact("summary")
+        else:
+            s.tool("Bash", "ok", command="ls")
+    session = r.load_session(s.write(work / "s1.jsonl"))
+    return session, Contexts(CONTEXT, session.entries, {"/work/beta/src": [BETA]})
+
+
+def test_the_sync_arm_keeps_the_sessions_own_scopes_after_a_call_into_another_repo(
+    work: Path, store: Store, claude_stub: StubClaude
+) -> None:
+    text = "Pump gasket torque"
+    closer = store.save(Draft("learning", text, text, "", (), created=START - timedelta(days=1)), NOW)
+    worked = store.save(Draft("learning", text, text, "", (BETA,), created=START - timedelta(days=2)), NOW)
+    session, contexts = into_beta_then(work, "bash")
+    turn = session.turns[1]
+    claude_stub.queue(queries("beta checkout"), queries("pump gasket"))
+    worker = replay(work, store, session, WORKER, contexts=contexts).turn(turn)
+    assert [run.found for run in worker.runs] == [[worked.id, closer.id]], "the worker has the touched scope"
+    claude_stub.queue()
+    sync = replay(work, store, session, replace(SYNC, cap=1), contexts=contexts).turn(turn)
+    assert [(d.arms, d.ids) for d in sync.deliveries] == [([inj.ARM_SYNC], [closer.id])]
+
+
+def test_session_start_keeps_the_sessions_own_scopes_after_a_call_into_another_repo(
+    work: Path, store: Store, claude_stub: StubClaude
+) -> None:
+    beta_work = save(store, "Open work on the beta valve", BETA, kind="checkpoint")
+    session, contexts = into_beta_then(work, "compact", "bash")
+    turn = session.turns[1]
+    assert BETA in contexts.at(session.segments[1].position).scopes
+    claude_stub.queue()
+    record = replay(work, store, session, replace(SYNC, cap=0), session_start=True, contexts=contexts).turn(turn)
+    assert all(beta_work.id not in d.ids for d in record.deliveries)
+
+
 def test_what_the_session_holds_is_not_delivered_but_a_prior_exposure_is(
     work: Path, store: Store, claude_stub: StubClaude
 ) -> None:
