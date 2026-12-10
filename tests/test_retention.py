@@ -66,7 +66,7 @@ def age(path: Path, hours: float) -> None:
     os.utime(path, (at, at))
 
 
-def prune(root: Path, instances: Path, starts: running.Starts | None = None) -> int | None:
+def prune(root: Path, instances: Path, starts: running.Starts | None = None) -> int:
     return retention.prune_sessions(root, instances, NOW, KEEP, starts or Processes({}))
 
 
@@ -128,7 +128,8 @@ def test_when_the_process_check_fails_nothing_is_pruned(root: Path, instances: P
     def unreadable(pids: Collection[int]) -> dict[int, str]:
         raise running.ProcessTableUnreadable("ps timed out")
 
-    assert prune(root, instances, unreadable) is None
+    with pytest.raises(running.ProcessTableUnreadable):
+        prune(root, instances, unreadable)
     assert contents(directory) == before
 
 
@@ -139,7 +140,8 @@ def test_when_the_instance_directory_cannot_be_read_nothing_is_pruned(root: Path
     before = contents(directory)
     instances.chmod(0)
     try:
-        assert prune(root, instances) is None
+        with pytest.raises(running.InstancesUnreadable):
+            prune(root, instances)
     finally:
         instances.chmod(0o700)
     assert contents(directory) == before
@@ -152,7 +154,8 @@ def test_when_no_instance_file_has_a_shape_it_knows_nothing_is_pruned(root: Path
     (instances / "101.json").write_text(json.dumps({"process": 101, "session": SESSION_A, "state": "idle"}))
     (instances / "102.json").write_text("{not json")
     processes = Processes({101: STARTED})
-    assert prune(root, instances, processes) is None
+    with pytest.raises(running.InstancesUnreadable):
+        prune(root, instances, processes)
     assert contents(directory) == before
     assert processes.asked == []
 
@@ -166,7 +169,8 @@ def test_when_any_instance_file_has_a_shape_it_does_not_know_nothing_is_pruned(
     before = contents(directory)
     instance(instances, 101, session=SESSION_B)
     (instances / "102.json").write_text(json.dumps({"process": 102, "session": SESSION_A, "state": "idle"}))
-    assert prune(root, instances, Processes({**alive, 102: STARTED})) is None
+    with pytest.raises(running.InstancesUnreadable):
+        prune(root, instances, Processes({**alive, 102: STARTED}))
     assert contents(directory) == before
 
 

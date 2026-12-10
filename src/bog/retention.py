@@ -8,8 +8,8 @@ entrypoint has it open (`bog.running.open_sessions`, over the instance files
 beside the transcripts). When the running instances cannot be checked, nothing
 is pruned: the instance directory exists but cannot be read, one of its
 instance files does not parse as an instance, or the process table cannot
-be read. A session whose claim is held is skipped, and the claim is held
-while it is pruned.
+be read; the sweep records that as a retention failure. A session whose
+claim is held is skipped, and the claim is held while it is pruned.
 
 Pruning keeps the span state, the extractor's watermark, so that a resumed
 session or a history run does not send spans already extracted to the
@@ -49,8 +49,10 @@ def prune_sessions(
     now: datetime,
     keep: timedelta,
     starts: running.Starts = running.checked_process_starts,
-) -> int | None:
-    """The number of sessions pruned; None when whether they are open could not be told."""
+) -> int:
+    """The number of sessions pruned. Raises InstancesUnreadable or
+    ProcessTableUnreadable, having pruned nothing, when whether they are open
+    cannot be told."""
     base = root / STATE_DIR / SESSIONS_DIR
     try:
         entries = sorted(base.iterdir())
@@ -67,10 +69,7 @@ def prune_sessions(
     ]
     if not idle:
         return 0
-    try:
-        open_sessions = running.open_sessions(instances, starts)
-    except (running.ProcessTableUnreadable, running.InstancesUnreadable):
-        return None
+    open_sessions = running.open_sessions(instances, starts)
     pruned = 0
     for directory in idle:
         if directory.name in open_sessions:

@@ -938,6 +938,30 @@ def test_a_failed_retention_is_recorded_and_the_sweep_goes_on(
     assert failures.outstanding(env.root) == []
 
 
+def test_an_instance_check_that_fails_is_recorded_and_cleared_once_it_works(env: Env, claude_stub: StubClaude) -> None:
+    from tests.test_running import STARTED, Processes
+
+    directory = old_session(env)
+    instances = env.transcripts.parent / "sessions"
+    instances.mkdir()
+    unknown = instances / "101.json"
+    unknown.write_text(json.dumps({"process": 101, "session": "s-closed", "state": "idle"}))
+    processes = Processes({101: STARTED})
+    sweep.run(env.root, env.transcripts, lambda: NOW, processes)
+    assert sorted(p.name for p in directory.iterdir()) == ["extract.json", "request.json"]
+    [failure] = failures.outstanding(env.root)
+    assert (failure.job, failure.unit) == (sweep.RETENTION_JOB, sweep.RUN_UNIT)
+    assert "cannot tell which sessions are open, so pruning has stopped" in failure.detail
+    assert "101.json" in failure.detail
+
+    unknown.unlink()
+    sweep.run(env.root, env.transcripts, lambda: NOW + timedelta(hours=1), processes)
+    assert failures.outstanding(env.root) != [], "retried a day later, not at the next sweep"
+    sweep.run(env.root, env.transcripts, lambda: NOW + timedelta(days=1), processes)
+    assert failures.outstanding(env.root) == []
+    assert sorted(p.name for p in directory.iterdir()) == ["extract.json"]
+
+
 def test_an_invalid_config_skips_retention_until_it_is_fixed(env: Env, claude_stub: StubClaude) -> None:
     directory = old_session(env)
     env.config("[retention]\nsession_hours = 0\n")

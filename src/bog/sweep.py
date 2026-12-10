@@ -52,7 +52,9 @@ sessions' state, judging which sessions are open from Claude Code's
 instance files beside the transcript root, and trims the logs. The stamp in
 `state/retention.json` is written before it runs, so a failed pass is
 tried again the next day; the failure is recorded under the retention job
-and the sweep's own work goes on. A config that cannot be read is left to
+and the sweep's own work goes on. An instance check that fails is recorded
+the same way, as bog not being able to tell which sessions are open; the
+next pass that completes clears it. A config that cannot be read is left to
 the sweep's own failure, and retention runs once it is fixed.
 """
 
@@ -307,6 +309,10 @@ def _retain(root: Path, instances: Path, now: datetime, starts: running.Starts) 
     try:
         retention.trim_logs(root, now, timedelta(days=settings.log_days))
         retention.prune_sessions(root, instances, now, timedelta(hours=settings.session_hours), starts)
+    except (running.InstancesUnreadable, running.ProcessTableUnreadable) as e:
+        detail = f"bog cannot tell which sessions are open, so pruning has stopped: {e}"
+        failures.record(root, RETENTION_JOB, RUN_UNIT, detail, now, _never_store(root))
+        return
     except Exception as e:
         detail = f"retention error: {type(e).__name__}: {e}"
         failures.record(root, RETENTION_JOB, RUN_UNIT, detail, now, _never_store(root))
