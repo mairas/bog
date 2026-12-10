@@ -3,10 +3,12 @@ while, and bog's logs are trimmed.
 
 A session's state is pruned `retention.session_hours` after its last
 activity, the newest modification time of anything in its directory,
-subagent runs included, once no running Claude Code instance has it open
-(`bog.running`, over the instance files beside the transcripts). When
-instance files exist but the process table cannot be read, nothing is
-pruned. A session whose claim is held is skipped, and the claim is held
+subagent runs included, once no running Claude Code instance of any
+entrypoint has it open (`bog.running.open_sessions`, over the instance files
+beside the transcripts). When the running instances cannot be checked, nothing
+is pruned: the instance directory exists but cannot be read, it holds
+instance files and none parse as an instance, or the process table cannot
+be read. A session whose claim is held is skipped, and the claim is held
 while it is pruned.
 
 Pruning keeps the span state, the extractor's watermark, so that a resumed
@@ -66,8 +68,8 @@ def prune_sessions(
     if not idle:
         return 0
     try:
-        open_sessions = running.running(instances, starts)
-    except running.ProcessTableUnreadable:
+        open_sessions = running.open_sessions(instances, starts)
+    except (running.ProcessTableUnreadable, running.InstancesUnreadable):
         return None
     pruned = 0
     for directory in idle:

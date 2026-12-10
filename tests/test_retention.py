@@ -132,6 +132,40 @@ def test_when_the_process_check_fails_nothing_is_pruned(root: Path, instances: P
     assert contents(directory) == before
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory without permission")
+def test_when_the_instance_directory_cannot_be_read_nothing_is_pruned(root: Path, instances: Path) -> None:
+    directory = make_session(root)
+    age(directory, 25)
+    before = contents(directory)
+    instances.chmod(0)
+    try:
+        assert prune(root, instances) is None
+    finally:
+        instances.chmod(0o700)
+    assert contents(directory) == before
+
+
+def test_when_no_instance_file_has_a_shape_it_knows_nothing_is_pruned(root: Path, instances: Path) -> None:
+    directory = make_session(root)
+    age(directory, 25)
+    before = contents(directory)
+    (instances / "101.json").write_text(json.dumps({"process": 101, "session": SESSION_A, "state": "idle"}))
+    (instances / "102.json").write_text("{not json")
+    processes = Processes({101: STARTED})
+    assert prune(root, instances, processes) is None
+    assert contents(directory) == before
+    assert processes.asked == []
+
+
+def test_a_session_open_in_a_non_interactive_instance_is_untouched(root: Path, instances: Path) -> None:
+    directory = make_session(root)
+    age(directory, 25)
+    instance(instances, 101, session=SESSION_A, entrypoint="sdk-py")
+    before = contents(directory)
+    assert prune(root, instances, Processes({101: STARTED})) == 0
+    assert contents(directory) == before
+
+
 def test_without_instance_files_the_process_table_is_not_asked(root: Path, work: Path) -> None:
     directory = make_session(root)
     age(directory, 25)

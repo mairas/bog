@@ -1,12 +1,15 @@
-"""Which sessions have a running interactive Claude Code instance, and whether
-it is mid-turn.
+"""Which sessions have a running Claude Code instance, and whether it is
+mid-turn.
 
 Claude Code writes `<pid>.json` under `~/.claude/sessions` for each instance
 it runs, naming the session it holds now (the name follows `/clear` and a
 resume), its entrypoint, the process's start time in UTC and its status. That is
-Claude Code's internal format, not a documented interface: a file missing a
-field, or one that cannot be read, counts as nothing running, so a change to
-the format leaves only the running markers gone.
+Claude Code's internal format, not a documented interface. For the running
+markers (`running`), a file missing a field, or one that cannot be read,
+counts as nothing running, so a change to the format leaves only the markers
+gone. For pruning (`open_sessions`), a directory that cannot be read, or
+whose instance files none parse, raises instead, so a change to the format
+stops pruning rather than letting it remove an open session's state.
 """
 
 from __future__ import annotations
@@ -16,7 +19,7 @@ import os
 import subprocess
 from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
-from typing import cast
+from typing import NamedTuple, cast
 
 from bog.transcripts import is_interactive
 
@@ -29,6 +32,19 @@ Starts = Callable[[Collection[int]], Mapping[int, str]]
 
 class ProcessTableUnreadable(Exception):
     """`ps` could not run or timed out: which processes live is unknown."""
+
+
+class InstancesUnreadable(Exception):
+    """The instance directory could not be read, or none of its files parse
+    as an instance: which sessions are open is unknown."""
+
+
+class _Instance(NamedTuple):
+    pid: int
+    session: str
+    started: str
+    status: str
+    entrypoint: str
 
 
 def process_starts(pids: Collection[int]) -> dict[int, str]:
@@ -72,28 +88,54 @@ def running(directory: Path = SESSIONS_ROOT, starts: Starts = process_starts) ->
     a process started at another time, is stale. Whatever `starts` raises
     reaches the caller."""
     try:
-        paths = [Path(entry.path) for entry in os.scandir(directory) if entry.name.endswith(".json")]
+        paths = _paths(directory)
     except OSError:
         return {}
-    candidates: list[tuple[int, str, str, str]] = []
-    for path in paths:
-        try:
-            data: object = json.loads(path.read_bytes())
-        except (OSError, ValueError):
-            continue
-        if (instance := _instance(data)) is not None:
-            candidates.append(instance)
-    if not candidates:
+    instances = [i for i in map(_read, paths) if i is not None and is_interactive(i.entrypoint)]
+    return _live(instances, starts)
+
+
+def open_sessions(directory: Path, starts: Starts) -> set[str]:
+    """Sessions with a live instance of any entrypoint. A missing directory
+    is no instance running. Raises InstancesUnreadable when the directory
+    cannot be read, or holds instance files and none parse as an instance;
+    whatever `starts` raises reaches the caller."""
+    try:
+        paths = _paths(directory)
+    except FileNotFoundError:
+        return set()
+    except OSError as e:
+        raise InstancesUnreadable(f"{directory}: {type(e).__name__}: {e}") from None
+    instances = [i for i in map(_read, paths) if i is not None]
+    if paths and not instances:
+        raise InstancesUnreadable(f"{directory}: none of {len(paths)} instance files parse")
+    return set(_live(instances, starts))
+
+
+def _paths(directory: Path) -> list[Path]:
+    return [Path(entry.path) for entry in os.scandir(directory) if entry.name.endswith(".json")]
+
+
+def _read(path: Path) -> _Instance | None:
+    try:
+        data: object = json.loads(path.read_bytes())
+    except (OSError, ValueError):
+        return None
+    return _instance(data)
+
+
+def _live(instances: list[_Instance], starts: Starts) -> dict[str, str]:
+    if not instances:
         return {}
-    alive = starts({pid for pid, *_ in candidates})
+    alive = starts({i.pid for i in instances})
     found: dict[str, str] = {}
-    for pid, session, started, status in candidates:
-        if _collapsed(alive.get(pid, "")) == started and found.get(session) != BUSY:
-            found[session] = BUSY if status == BUSY else IDLE
+    for i in instances:
+        if _collapsed(alive.get(i.pid, "")) == i.started and found.get(i.session) != BUSY:
+            found[i.session] = BUSY if i.status == BUSY else IDLE
     return found
 
 
-def _instance(data: object) -> tuple[int, str, str, str] | None:
+def _instance(data: object) -> _Instance | None:
     if not isinstance(data, dict):
         return None
     fields = cast(dict[str, object], data)
@@ -103,9 +145,9 @@ def _instance(data: object) -> tuple[int, str, str, str] | None:
         return None
     if not isinstance(session, str) or not session or not isinstance(started, str) or not isinstance(status, str):
         return None
-    if not isinstance(entrypoint, str) or not is_interactive(entrypoint):
+    if not isinstance(entrypoint, str):
         return None
-    return pid, session, _collapsed(started), status
+    return _Instance(pid, session, _collapsed(started), status, entrypoint)
 
 
 def _collapsed(text: str) -> str:
