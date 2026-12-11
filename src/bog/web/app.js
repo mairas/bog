@@ -636,19 +636,16 @@
     if (focus) focus.focus({ preventScroll: true });
   }
 
-  /** Where a session opens: at an entry the URL highlights, at the bottom while it runs, else at the top. */
+  /** Where a session opens: at an entry the URL highlights, else at its newest entries, following. */
   function place(box) {
     feed.placed = true;
     const target = view.hl ? box.querySelector(`[data-at="${CSS.escape(view.hl)}"]`) : null;
     if (target) {
       feed.following = false;
       target.scrollIntoView({ block: "center" });
-    } else if (isLive(feed.data.header, feed.data.header.sees_instances)) {
+    } else {
       feed.following = true;
       box.scrollTop = box.scrollHeight;
-    } else {
-      feed.following = false;
-      box.scrollTop = 0;
     }
     feed.scrollTop = box.scrollTop;
   }
