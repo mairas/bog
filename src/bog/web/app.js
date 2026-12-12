@@ -849,7 +849,7 @@
     if (expanded.has(key)) expanded.delete(key);
     else expanded.add(key);
     li.focus({ preventScroll: true });
-    rerender();
+    rerender(key);
   }
 
   function onMemKey(ev, box, expanded, rerender) {
@@ -864,8 +864,26 @@
     } else rove(ev, [...box.querySelectorAll(".rv")], row);
   }
 
-  $("feed").addEventListener("click", (ev) => onMemClick(ev, feed.expanded, () => renderFeed()));
-  $("feed").addEventListener("keydown", (ev) => onMemKey(ev, $("feed"), feed.expanded, () => renderFeed()));
+  /** Re-render the feed with the toggled row where it was, so a following feed does not jump to its bottom. */
+  function renderKeeping(key) {
+    const box = $("feed");
+    const rowTop = () => box.querySelector(`[data-rk="${CSS.escape(key)}"]`)?.getBoundingClientRect().top;
+    const before = rowTop();
+    renderFeed();
+    const after = rowTop();
+    if (before === undefined || after === undefined || !feedShown()) return;
+    box.scrollTop += after - before;
+    feed.scrollTop = box.scrollTop;
+    const following = atBottom(box);
+    if (following !== feed.following) {
+      feed.following = following;
+      renderNew();
+      renderLive();
+    }
+  }
+
+  $("feed").addEventListener("click", (ev) => onMemClick(ev, feed.expanded, renderKeeping));
+  $("feed").addEventListener("keydown", (ev) => onMemKey(ev, $("feed"), feed.expanded, renderKeeping));
 
   // --- the live indicator ----------------------------------------------------------------
 
