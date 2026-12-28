@@ -10,18 +10,24 @@ import os
 
 WORKER_ENV = "BOG_WORKER"
 ENTRYPOINT_ENV = "CLAUDE_CODE_ENTRYPOINT"
-# A session a person ran, as a transcript source; sdk-* and every other
-# entrypoint, or none, is not one.
-INTERACTIVE_ENTRYPOINTS = ("cli", "claude-desktop")
 # Programs built on the Agent SDK, which no person watches.
 SDK_ENTRYPOINT_PREFIX = "sdk-"
+# Claude Code serving its own tools to another program.
+MCP_ENTRYPOINT = "mcp"
+
+
+def is_interactive(entrypoint: str | None) -> bool:
+    """Whether a person ran the session, as a transcript source. The
+    unattended entrypoints are the ones named: an unknown one is a client
+    such as an IDE, whose sessions would otherwise be left out unnoticed."""
+    return bool(entrypoint) and entrypoint != MCP_ENTRYPOINT and not entrypoint.startswith(SDK_ENTRYPOINT_PREFIX)
 
 
 def inert_hook() -> bool:
     """A hook in a worker's own model call, or in an SDK run, does nothing.
     Every other entrypoint, or none, gets injection: injecting into a run
-    no person watches is harmless, while an interactive client missing from
-    a list, such as an IDE extension, would lose its recall."""
+    no person watches is harmless, while a client left out would lose its
+    recall."""
     if os.environ.get(WORKER_ENV) == "1":
         return True
     return os.environ.get(ENTRYPOINT_ENV, "").startswith(SDK_ENTRYPOINT_PREFIX)

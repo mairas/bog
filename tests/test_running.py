@@ -64,8 +64,8 @@ def test_a_live_instance_names_its_session_and_status(sessions: Path, status: st
     assert running.running(sessions, Processes({101: STARTED})) == {SESSION_A: status}
 
 
-@pytest.mark.parametrize("entrypoint", ["cli", "claude-desktop"])
-def test_both_interactive_entrypoints_count(sessions: Path, entrypoint: str) -> None:
+@pytest.mark.parametrize("entrypoint", ["cli", "claude-desktop", "some-future-client"])
+def test_every_interactive_entrypoint_counts(sessions: Path, entrypoint: str) -> None:
     instance(sessions, 101, entrypoint=entrypoint)
     assert running.running(sessions, Processes({101: STARTED})) == {SESSION_A: "idle"}
 
@@ -90,7 +90,7 @@ def test_start_times_match_whatever_their_spacing(sessions: Path) -> None:
     assert running.running(sessions, Processes({101: "Wed Dec 9 17:36:20  2026"})) == {SESSION_A: "idle"}
 
 
-@pytest.mark.parametrize("entrypoint", ["sdk-cli", "sdk-py", "", None])
+@pytest.mark.parametrize("entrypoint", ["sdk-cli", "sdk-py", "mcp", "", None])
 def test_a_run_no_person_started_is_ignored(sessions: Path, entrypoint: str | None) -> None:
     instance(sessions, 101, entrypoint=entrypoint)
     assert running.running(sessions, Processes({101: STARTED})) == {}
