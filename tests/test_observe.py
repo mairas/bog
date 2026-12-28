@@ -120,7 +120,9 @@ def test_every_interactive_session_is_listed_newest_first_with_its_bog_label(roo
     write(projects, auto, NOW - timedelta(hours=3))
     write(projects, explicit, NOW - timedelta(hours=2))
     write(projects, quiet, NOW - timedelta(hours=1))
-    write(projects, session("dddddddd-0000-4000-8000-000000000004", entrypoint="sdk-cli"), NOW)
+    unattended = session("dddddddd-0000-4000-8000-000000000004", entrypoint="sdk-cli")
+    unattended.prompt("summarize the session")
+    write(projects, unattended, NOW)
     memory = save(root, draft("Parser"))
     logged(root, START - timedelta(days=1), "eeeeeeee-0000-4000-8000-000000000005", "SessionStart")
     logged(root, START, SESSION_A, "SessionStart", (memory.id,))
@@ -141,6 +143,13 @@ def test_every_interactive_session_is_listed_newest_first_with_its_bog_label(roo
     assert stamp_of(first.started or "") == START + timedelta(seconds=10)
     assert stamp_of(first.last_active) == NOW - timedelta(hours=1)
     assert [r.label for r in page.rows] == ["not-active", None, None, "nothing-delivered"]
+
+
+def test_a_session_of_a_client_bog_does_not_know_is_listed(root: Path, projects: Path) -> None:
+    s = session(SESSION_A, entrypoint="some-future-client")
+    s.prompt("fix the parser")
+    write(projects, s, NOW)
+    assert rows(observer(root, projects).sessions(NOW)) == [SESSION_A]
 
 
 def test_counts_are_null_until_the_transcript_is_parsed_and_change_the_version(root: Path, projects: Path) -> None:
