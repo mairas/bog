@@ -210,6 +210,14 @@ def test_while_background_work_is_paused_no_hook_starts_an_extractor(env: Env, s
     assert started == []
 
 
+def test_a_client_bog_does_not_know_starts_an_extractor(env: Env, started: list[list[str]]) -> None:
+    env.monkeypatch.setenv(ENTRYPOINT_ENV, "some-future-client")
+    env.prompt()
+    env.grow(SPAN_CHARS)
+    env.hook("Stop")
+    assert len(started) == 1
+
+
 def test_a_run_no_person_watches_starts_no_extractor(env: Env, started: list[list[str]]) -> None:
     env.monkeypatch.setenv(ENTRYPOINT_ENV, "mcp")
     every_hook(env)

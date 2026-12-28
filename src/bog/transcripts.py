@@ -19,7 +19,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import TypeGuard, cast
 
-from bog.entrypoints import INTERACTIVE_ENTRYPOINTS
+from bog.entrypoints import is_interactive
 from bog.mask import mask, withhold
 
 CHARS_PER_TOKEN = 2.5
@@ -590,10 +590,6 @@ def repo_name(cwd: str) -> str:
 def offline_resolver(session_id: str, cwd: str) -> str | None:
     """A project resolution that needs no service: the repo directory's name."""
     return repo_name(cwd) or None
-
-
-def is_interactive(entrypoint: str | None) -> bool:
-    return entrypoint in INTERACTIVE_ENTRYPOINTS
 
 
 def static_exclusion(info: Info) -> str | None:

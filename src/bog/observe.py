@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import cast
 
 from bog import running, transcripts
+from bog.entrypoints import is_interactive
 from bog.injection_log import INJECTION_LOG
 from bog.mask import withhold
 from bog.state import LOG_DIR
@@ -554,7 +555,7 @@ class Observer:
 
     def _name(self, path: Path, size: int) -> _Named:
         info: Info = transcripts.scan_head(path)
-        interactive = transcripts.is_interactive(info.entrypoint)
+        interactive = is_interactive(info.entrypoint)
         final = info.entrypoint is not None and (
             not interactive or info.first_prompt is not None or size >= transcripts.HEAD_MAX_BYTES
         )

@@ -353,6 +353,7 @@ def build_listing_root(work: Path) -> tuple[Path, Path]:
     write_session(root, "-work-alpha", "s-sdk", quiet_session(entrypoint="sdk-cli"))
     write_session(root, "-work-alpha", "s-sdkts", quiet_session(entrypoint="sdk-ts"))
     write_session(root, "-work-alpha", "s-desktop", quiet_session(entrypoint="claude-desktop"))
+    write_session(root, "-work-alpha", "s-ide", quiet_session(entrypoint="some-future-client"))
     write_session(root, "-work-alpha", "s-mcp", quiet_session(entrypoint="mcp"))
     noep = quiet_session()
     for e in noep.entries:
@@ -398,6 +399,7 @@ def test_listing_classifies_every_top_level_transcript(work: Path, now: datetime
         "s-sdkts": ("non-interactive-entrypoint", None),
         "s-mcp": ("non-interactive-entrypoint", None),
         "s-desktop": ("eligible", "alpha"),
+        "s-ide": ("eligible", "alpha"),
         "s-noep": ("no-entrypoint", None),
         "s-scratch": ("scratchpad-cwd", None),
         "s-tmpscratch": ("scratchpad-cwd", None),
@@ -474,14 +476,6 @@ def test_a_session_names_its_transcript_by_id_or_by_path(work: Path) -> None:
     assert t.transcript_of(str(path), work / "elsewhere") == path
     assert t.transcript_of("s*", work) is None
     assert t.transcript_of("s2", work) is None
-
-
-@pytest.mark.parametrize(
-    ("entrypoint", "interactive"),
-    [("cli", True), ("claude-desktop", True), ("sdk-cli", False), ("sdk-ts", False), ("mcp", False), (None, False)],
-)
-def test_only_cli_and_desktop_sessions_are_interactive(entrypoint: str | None, interactive: bool) -> None:
-    assert t.is_interactive(entrypoint) is interactive
 
 
 def test_naive_timestamps_are_utc() -> None:

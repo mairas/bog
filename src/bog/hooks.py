@@ -50,7 +50,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar, cast
 
 from bog import inbox, injection_log, ledger
-from bog.entrypoints import ENTRYPOINT_ENV, INTERACTIVE_ENTRYPOINTS, inert_hook
+from bog.entrypoints import ENTRYPOINT_ENV, inert_hook, is_interactive
 from bog.state import (
     FAILURES_FILE,
     LOG_DIR,
@@ -396,7 +396,7 @@ def start_extractor(root: Path, session: str, transcript: Path, size: int, *, co
     the session; whether one started. The transcript's size is recorded first,
     so one that fails to start is tried again after the next span's growth."""
     entrypoint = os.environ.get(ENTRYPOINT_ENV)
-    if entrypoint and entrypoint not in INTERACTIVE_ENTRYPOINTS:
+    if entrypoint and not is_interactive(entrypoint):
         return False
     if rebuilding(root) is not None or _paused(root) or _claimed(root, session):
         return False

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import pytest
 
-from bog.entrypoints import ENTRYPOINT_ENV, WORKER_ENV, inert_hook
+from bog.entrypoints import ENTRYPOINT_ENV, WORKER_ENV, inert_hook, is_interactive
 
 
 @pytest.mark.parametrize("entrypoint", ["sdk-cli", "sdk-ts", "sdk-py"])
@@ -26,3 +26,13 @@ def test_a_hook_in_a_worker_is_inert_under_any_entrypoint(monkeypatch: pytest.Mo
     monkeypatch.setenv(WORKER_ENV, "1")
     monkeypatch.setenv(ENTRYPOINT_ENV, "cli")
     assert inert_hook()
+
+
+@pytest.mark.parametrize("entrypoint", ["cli", "claude-desktop", "claude-vscode", "orca", "some-future-client"])
+def test_a_client_bog_does_not_know_is_interactive_like_the_rest(entrypoint: str) -> None:
+    assert is_interactive(entrypoint)
+
+
+@pytest.mark.parametrize("entrypoint", ["sdk-cli", "sdk-ts", "sdk-some-future-kind", "mcp", "", None])
+def test_a_run_no_person_watches_is_not_interactive(entrypoint: str | None) -> None:
+    assert not is_interactive(entrypoint)

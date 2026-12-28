@@ -22,7 +22,7 @@ from collections.abc import Callable, Collection, Mapping
 from pathlib import Path
 from typing import NamedTuple, cast
 
-from bog.transcripts import is_interactive
+from bog.entrypoints import is_interactive
 
 SESSIONS_ROOT = Path.home() / ".claude" / "sessions"
 BUSY, IDLE = "busy", "idle"

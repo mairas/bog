@@ -84,7 +84,8 @@ def conversation(cwd: Path | str, last: float = 40, prompts: int = 3, entrypoint
 
 
 def git(cwd: Path, *args: str) -> None:
-    subprocess.run(["git", "-C", str(cwd), *args], check=True, capture_output=True)
+    identity = ("-c", "user.name=Test", "-c", "user.email=test@example.com")
+    subprocess.run(["git", "-C", str(cwd), *identity, *args], check=True, capture_output=True)
 
 
 # --- happy paths --------------------------------------------------------------
